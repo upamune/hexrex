@@ -345,8 +345,8 @@ static void df2_prepare_opening(dflash2_state_t *ds, const int32_t *prompt, uint
         {55645, 2083, 1094, 310, 4528}, /* Implement -> We need to implement */
     };
     ds->opening_len = 0u;
-    if (!ds->adaptive_tree || !prompt || n < 13u || memcmp(prompt, head, sizeof(head)) ||
-        memcmp(prompt + n - 5u, tail, sizeof(tail)))
+    if (!ds->adaptive_tree || !prompt || n < 13u || memcmp(prompt, head, sizeof(head)) != 0 ||
+        memcmp(prompt + n - 5u, tail, sizeof(tail)) != 0)
         return;
     for (size_t i = 0; i < sizeof(lead) / sizeof(lead[0]); ++i) {
         if (prompt[4] != lead[i][0]) continue;

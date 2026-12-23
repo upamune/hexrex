@@ -308,7 +308,7 @@ static int test_opening_tree(void) {
         if (!ok) continue;
         if (tree.num_rows != (cap < 17u ? cap + 1u : 18u) || tree.tokens[0] != DF2_THINK_OPEN ||
             tree.parent_idx[0] != -1 || tree.depth[0] || tree.pos_ids[0] != n || tree.tokens[4] != 5272 ||
-            memcmp(tree.tokens + 5, prompt + 5, 3 * sizeof(int32_t)))
+            memcmp(tree.tokens + 5, prompt + 5, 3 * sizeof(int32_t)) != 0)
             return 1;
         if (cap >= 14u && (tree.parent_idx[10] != 9 || tree.parent_idx[14] != 9 || tree.tokens[10] == tree.tokens[14]))
             return 1;
