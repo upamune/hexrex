@@ -31,7 +31,7 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Verify clang-format across 37 C/H files
+      - name: Verify clang-format across 38 C/H files
         run: |
           bash scripts/ci_fast_apt.sh clang-format:clang-format
           make format-check
@@ -151,7 +151,7 @@ jobs:
           make PBT_CC="ccache gcc" PBT_PYTHON=".venv-pbt/bin/python" pbt
           ccache -s
 
-  # 5. Formal Verification (Quint 30,000 traces + Z3 SMT 5 QED theorems in parallel)
+  # 5. Formal Verification (Quint 40,000 traces across 4 specs + Z3 SMT 9 QED theorems in parallel)
   formal:
     name: Formal Verification (Quint + Z3 SMT)
     runs-on: ubuntu-24.04

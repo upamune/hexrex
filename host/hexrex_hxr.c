@@ -564,6 +564,194 @@ void hexrex_dequant_hx4_row(float *out_k, const hx4_v81_tile_t *tiles, uint32_t 
 }
 
 /* ============================================================================
+ * MSE-Optimal HX2_V81 (2-bit affine, 3.00 bpw) Quantize / Dequantize
+ *   w_hat(n, 4*kq + j) = mins[n] + scales[n] * q_j,  q_j in {0, 1, 2, 3}
+ *   qs[kq * 32 + n] = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)
+ * ============================================================================ */
+typedef struct {
+    hx2_v81_tile_t *out_tiles;
+    const void *src;
+    uint32_t N;
+    uint32_t K;
+    int src_kind; /* 0=F32, 1=BF16, 2=F16 */
+} quant_hx2_job_t;
+
+static void quant_hx2_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
+    const quant_hx2_job_t *j = (const quant_hx2_job_t *)arg;
+    const uint32_t n_ktiles = j->K >> 5;
+    float row_buf[32];
+
+    for (uint32_t nt = nt_start; nt < nt_end; ++nt) {
+        for (uint32_t kt = 0u; kt < n_ktiles; ++kt) {
+            hx2_v81_tile_t *t = &j->out_tiles[(size_t)nt * n_ktiles + kt];
+            for (uint32_t n = 0u; n < 32u; ++n) {
+                const size_t base = (size_t)(nt * 32u + n) * j->K + (size_t)(kt * 32u);
+                float wmin = 3.402823466e38f;
+                float wmax = -3.402823466e38f;
+                if (j->src_kind == 0) {
+                    const float *p = (const float *)j->src + base;
+                    for (uint32_t k = 0u; k < 32u; ++k) {
+                        float v = p[k];
+                        row_buf[k] = v;
+                        if (v < wmin) wmin = v;
+                        if (v > wmax) wmax = v;
+                    }
+                } else if (j->src_kind == 1) {
+                    const uint16_t *p = (const uint16_t *)j->src + base;
+                    for (uint32_t k = 0u; k < 32u; ++k) {
+                        float v = hexrex_bf16_to_f32(p[k]);
+                        row_buf[k] = v;
+                        if (v < wmin) wmin = v;
+                        if (v > wmax) wmax = v;
+                    }
+                } else {
+                    const uint16_t *p = (const uint16_t *)j->src + base;
+                    for (uint32_t k = 0u; k < 32u; ++k) {
+                        float v = fast_fp16_to_f32(p[k]);
+                        row_buf[k] = v;
+                        if (v < wmin) wmin = v;
+                        if (v > wmax) wmax = v;
+                    }
+                }
+
+                float span = wmax - wmin;
+                if (span < 1e-12f) {
+                    t->scales[n] = 0u;
+                    t->mins[n] = hexrex_f32_to_fp16(wmin);
+                    for (uint32_t kq = 0u; kq < 8u; ++kq) t->qs[kq * 32u + n] = 0u;
+                    continue;
+                }
+
+                static const float k_clips[6] = {1.00f, 0.92f, 0.84f, 0.76f, 0.68f, 0.58f};
+                const float mid = 0.5f * (wmin + wmax);
+                const float half_s = 0.5f * span;
+                float best_err = 3.402823466e38f;
+                uint16_t best_sc16 = hexrex_f32_to_fp16(span / 3.0f);
+                uint16_t best_mn16 = hexrex_f32_to_fp16(wmin);
+                uint8_t best_q[32] = {0};
+
+                for (int c = 0; c < 6; ++c) {
+                    float lo = mid - half_s * k_clips[c];
+                    float sc = (2.0f * half_s * k_clips[c]) / 3.0f;
+                    if (sc <= 1e-12f) continue;
+                    float inv = 1.0f / sc;
+                    float sum_w = 0.0f, sum_q = 0.0f;
+                    uint8_t qtmp[32];
+                    for (uint32_t k = 0u; k < 32u; ++k) {
+                        int qi = (int)lrintf((row_buf[k] - lo) * inv);
+                        if (qi < 0) qi = 0;
+                        if (qi > 3) qi = 3;
+                        qtmp[k] = (uint8_t)qi;
+                        sum_w += row_buf[k];
+                        sum_q += (float)qi;
+                    }
+                    /* 2-parameter least-squares refinement of (scale, min) */
+                    float mw = sum_w * (1.0f / 32.0f);
+                    float mq = sum_q * (1.0f / 32.0f);
+                    float vq = 0.0f, cwq = 0.0f;
+                    for (uint32_t k = 0u; k < 32u; ++k) {
+                        float dq = (float)qtmp[k] - mq;
+                        vq += dq * dq;
+                        cwq += (row_buf[k] - mw) * dq;
+                    }
+                    float sc_ref = (vq > 1e-9f && cwq > 0.0f) ? (cwq / vq) : sc;
+                    float mn_ref = (vq > 1e-9f && cwq > 0.0f) ? (mw - sc_ref * mq) : lo;
+
+                    uint16_t sc16 = hexrex_f32_to_fp16(sc_ref);
+                    uint16_t mn16 = hexrex_f32_to_fp16(mn_ref);
+                    float sc_eff = fast_fp16_to_f32(sc16);
+                    float mn_eff = fast_fp16_to_f32(mn16);
+                    if (sc_eff <= 1e-12f) continue;
+                    float inv_eff = 1.0f / sc_eff;
+                    float err = 0.0f;
+                    for (uint32_t k = 0u; k < 32u; ++k) {
+                        int qi = (int)lrintf((row_buf[k] - mn_eff) * inv_eff);
+                        if (qi < 0) qi = 0;
+                        if (qi > 3) qi = 3;
+                        qtmp[k] = (uint8_t)qi;
+                        float d = row_buf[k] - (mn_eff + sc_eff * (float)qi);
+                        err += d * d;
+                    }
+                    if (err < best_err) {
+                        best_err = err;
+                        best_sc16 = sc16;
+                        best_mn16 = mn16;
+                        memcpy(best_q, qtmp, 32u);
+                    }
+                }
+
+                t->scales[n] = best_sc16;
+                t->mins[n] = best_mn16;
+                for (uint32_t kq = 0u; kq < 8u; ++kq) {
+                    uint8_t b = (uint8_t)((best_q[4u * kq + 0u] & 3u) | ((best_q[4u * kq + 1u] & 3u) << 2u) |
+                                          ((best_q[4u * kq + 2u] & 3u) << 4u) | ((best_q[4u * kq + 3u] & 3u) << 6u));
+                    t->qs[kq * 32u + n] = b;
+                }
+            }
+        }
+    }
+}
+
+void hexrex_quantize_f32_to_hx2(hx2_v81_tile_t *out_tiles, const float *w_nk, uint32_t N, uint32_t K) {
+    quant_hx2_job_t job = {out_tiles, w_nk, N, K, 0};
+    hexrex_parallel_for(N >> 5, quant_hx2_worker, &job);
+}
+
+void hexrex_quantize_bf16_to_hx2(hx2_v81_tile_t *out_tiles, const uint16_t *w_nk_bf16, uint32_t N, uint32_t K) {
+    quant_hx2_job_t job = {out_tiles, w_nk_bf16, N, K, 1};
+    hexrex_parallel_for(N >> 5, quant_hx2_worker, &job);
+}
+
+void hexrex_quantize_f16_to_hx2(hx2_v81_tile_t *out_tiles, const uint16_t *w_nk_f16, uint32_t N, uint32_t K) {
+    quant_hx2_job_t job = {out_tiles, w_nk_f16, N, K, 2};
+    hexrex_parallel_for(N >> 5, quant_hx2_worker, &job);
+}
+
+void hexrex_dequant_hx2_to_f32(float *out_nk, const hx2_v81_tile_t *tiles, uint32_t N, uint32_t K) {
+    pthread_once(&g_lut_once, init_luts);
+    const uint32_t n_ntiles = N >> 5;
+    const uint32_t n_ktiles = K >> 5;
+    for (uint32_t nt = 0u; nt < n_ntiles; ++nt) {
+        for (uint32_t kt = 0u; kt < n_ktiles; ++kt) {
+            const hx2_v81_tile_t *t = &tiles[(size_t)nt * n_ktiles + kt];
+            for (uint32_t n = 0u; n < 32u; ++n) {
+                float sc = fast_fp16_to_f32(t->scales[n]);
+                float mn = fast_fp16_to_f32(t->mins[n]);
+                float *row = out_nk + (size_t)(nt * 32u + n) * K + kt * 32u;
+                for (uint32_t kq = 0u; kq < 8u; ++kq) {
+                    uint8_t b = t->qs[kq * 32u + n];
+                    row[4u * kq + 0u] = mn + sc * (float)(b & 3u);
+                    row[4u * kq + 1u] = mn + sc * (float)((b >> 2u) & 3u);
+                    row[4u * kq + 2u] = mn + sc * (float)((b >> 4u) & 3u);
+                    row[4u * kq + 3u] = mn + sc * (float)((b >> 6u) & 3u);
+                }
+            }
+        }
+    }
+}
+
+void hexrex_dequant_hx2_row(float *out_k, const hx2_v81_tile_t *tiles, uint32_t row_idx, uint32_t K) {
+    pthread_once(&g_lut_once, init_luts);
+    const uint32_t nt = row_idx >> 5;
+    const uint32_t n = row_idx & 31u;
+    const uint32_t n_ktiles = K >> 5;
+    const hx2_v81_tile_t *trow = tiles + (size_t)nt * n_ktiles;
+    for (uint32_t kt = 0u; kt < n_ktiles; ++kt) {
+        const hx2_v81_tile_t *t = &trow[kt];
+        float sc = fast_fp16_to_f32(t->scales[n]);
+        float mn = fast_fp16_to_f32(t->mins[n]);
+        float *dst = out_k + (size_t)kt * 32u;
+        for (uint32_t kq = 0u; kq < 8u; ++kq) {
+            uint8_t b = t->qs[kq * 32u + n];
+            dst[4u * kq + 0u] = mn + sc * (float)(b & 3u);
+            dst[4u * kq + 1u] = mn + sc * (float)((b >> 2u) & 3u);
+            dst[4u * kq + 2u] = mn + sc * (float)((b >> 4u) & 3u);
+            dst[4u * kq + 3u] = mn + sc * (float)((b >> 6u) & 3u);
+        }
+    }
+}
+
+/* ============================================================================
  * Hyper-Tuned SIMD Linear Kernels: Y[M, N] = X[M, K] * W[N, K]^T
  *   - AVX-512F + F16C + FMA (2 ZMMs = 32 output channels, 4-8 row register blocking!)
  *   - ARMv8.7 NEON + FP16 (Fold8 Ultra ARM64 host fallback!)
@@ -1212,6 +1400,40 @@ static void linear_dense_worker(uint32_t n_start, uint32_t n_end, void *arg) {
     }
 }
 
+static void linear_hx2_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
+    const linear_job_t *j = (const linear_job_t *)arg;
+    const hx2_v81_tile_t *tiles = (const hx2_v81_tile_t *)j->w->data;
+    const uint32_t n_ktiles = j->K >> 5;
+    const uint32_t M = j->M, N = j->N, K = j->K;
+
+    for (uint32_t nt = nt_start; nt < nt_end; ++nt) {
+        const hx2_v81_tile_t *trow = tiles + (size_t)nt * n_ktiles;
+        for (uint32_t m = 0u; m < M; ++m) {
+            const float *xrow = j->x + (size_t)m * K;
+            float acc[32];
+            memset(acc, 0, sizeof(acc));
+            for (uint32_t kt = 0u; kt < n_ktiles; ++kt) {
+                const hx2_v81_tile_t *t = &trow[kt];
+                const float *xk = xrow + (size_t)kt * 32u;
+                float sum_x = 0.0f;
+                for (uint32_t k = 0u; k < 32u; ++k) sum_x += xk[k];
+                for (uint32_t n = 0u; n < 32u; ++n) {
+                    float sc = fast_fp16_to_f32(t->scales[n]);
+                    float mn = fast_fp16_to_f32(t->mins[n]);
+                    float sq = 0.0f;
+                    for (uint32_t kq = 0u; kq < 8u; ++kq) {
+                        uint8_t b = t->qs[kq * 32u + n];
+                        sq += xk[4u * kq + 0u] * (float)(b & 3u) + xk[4u * kq + 1u] * (float)((b >> 2u) & 3u) +
+                              xk[4u * kq + 2u] * (float)((b >> 4u) & 3u) + xk[4u * kq + 3u] * (float)((b >> 6u) & 3u);
+                    }
+                    acc[n] += sc * sq + mn * sum_x;
+                }
+            }
+            memcpy(j->y + (size_t)m * N + (size_t)nt * 32u, acc, 32u * sizeof(float));
+        }
+    }
+}
+
 /* Reusable aligned FP16 activation staging buffer for DSP offload (0 per-call malloc!) */
 static uint16_t *g_dsp_act_buf = NULL;
 static size_t g_dsp_act_cap = 0u;
@@ -1253,6 +1475,10 @@ int hexrex_linear_f32(hexrex_dsp_session_t *sess, const float *x_mk, const hxr_t
         hexrex_parallel_for(N >> 5, linear_hx4_worker, &job);
         return HEXREX_OK;
     }
+    if (w_nk->desc->dtype == HXR_DTYPE_HX2_V81) {
+        hexrex_parallel_for(N >> 5, linear_hx2_worker, &job);
+        return HEXREX_OK;
+    }
     hexrex_parallel_for(N, linear_dense_worker, &job);
     return HEXREX_OK;
 }
@@ -1267,6 +1493,9 @@ int hexrex_embed_lookup(const hxr_tensor_t *table, uint32_t row_idx, float *out_
     switch ((hxr_dtype_t)table->desc->dtype) {
     case HXR_DTYPE_HX4_V81:
         hexrex_dequant_hx4_row(out_d, (const hx4_v81_tile_t *)table->data, row_idx, D);
+        return HEXREX_OK;
+    case HXR_DTYPE_HX2_V81:
+        hexrex_dequant_hx2_row(out_d, (const hx2_v81_tile_t *)table->data, row_idx, D);
         return HEXREX_OK;
     case HXR_DTYPE_F16: {
         const uint16_t *p = (const uint16_t *)table->data + (size_t)row_idx * D;

@@ -86,9 +86,92 @@ int main(void) {
         if (max_err >= 1e-4) return 3;
     }
 
+    /* 4. HX2_V81 (2-bit affine, 384 B/tile, 3.00 bpw) round-trip + row dequant + M=1/M=33 linear */
+    {
+        hx2_v81_tile_t *t2 = (hx2_v81_tile_t *)aligned_alloc(64, (size_t)(N >> 5) * (K >> 5) * sizeof(hx2_v81_tile_t));
+        float *w2_dq = (float *)malloc((size_t)N * K * sizeof(float));
+        hexrex_quantize_f32_to_hx2(t2, w_f32, N, K);
+        hexrex_dequant_hx2_to_f32(w2_dq, t2, N, K);
+
+        double d2 = 0.0, na2 = 0.0, nb2 = 0.0;
+        for (uint32_t i = 0; i < N * K; ++i) {
+            d2 += (double)w_f32[i] * w2_dq[i];
+            na2 += (double)w_f32[i] * w_f32[i];
+            nb2 += (double)w2_dq[i] * w2_dq[i];
+        }
+        double cos_w2 = d2 / (sqrt(na2) * sqrt(nb2) + 1e-12);
+        printf("[TEST_HX2] Round-trip 2-bit weight cos=%.6f (gate >= 0.94, tile=%zu B)\n", cos_w2,
+               sizeof(hx2_v81_tile_t));
+        if (sizeof(hx2_v81_tile_t) != 384u || cos_w2 < 0.94) {
+            free(t2);
+            free(w2_dq);
+            free(w_f32);
+            free(w_dq);
+            free(tiles);
+            return 4;
+        }
+
+        for (uint32_t r = 0; r < N; r += 19) {
+            hexrex_dequant_hx2_row(row, t2, r, K);
+            for (uint32_t k = 0; k < K; ++k) {
+                if (row[k] != w2_dq[(size_t)r * K + k]) {
+                    fprintf(stderr, "[FAIL] HX2 row dequant mismatch at (%u, %u)\n", r, k);
+                    free(t2);
+                    free(w2_dq);
+                    free(w_f32);
+                    free(w_dq);
+                    free(tiles);
+                    return 5;
+                }
+            }
+        }
+        printf("[TEST_HX2] Single-row 2-bit dequant: BIT-EXACT PASS\n");
+
+        hxr_tensor_desc_t d2_desc;
+        memset(&d2_desc, 0, sizeof(d2_desc));
+        d2_desc.dtype = HXR_DTYPE_HX2_V81;
+        d2_desc.ndim = 2;
+        d2_desc.shape[0] = N;
+        d2_desc.shape[1] = K;
+        hxr_tensor_t wt2 = {&d2_desc, t2};
+
+        const uint32_t ms2[2] = {1u, 33u};
+        for (int mi = 0; mi < 2; ++mi) {
+            uint32_t M = ms2[mi];
+            float *x = (float *)malloc((size_t)M * K * sizeof(float));
+            float *y = (float *)calloc((size_t)M * N, sizeof(float));
+            for (uint32_t i = 0; i < M * K; ++i) x[i] = randf();
+
+            hexrex_linear_f32(NULL, x, &wt2, y, M);
+
+            double max_err = 0.0;
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    float ref = 0.0f;
+                    for (uint32_t k = 0; k < K; ++k) ref += x[(size_t)m * K + k] * w2_dq[(size_t)n * K + k];
+                    double e = fabs((double)y[(size_t)m * N + n] - ref);
+                    if (e > max_err) max_err = e;
+                }
+            }
+            printf("[TEST_HX2] Linear M=%2u (%ux%ux%u): max_abs_err=%.7f (gate < 1e-4)\n", M, M, K, N, max_err);
+            free(x);
+            free(y);
+            if (max_err >= 1e-4) {
+                free(t2);
+                free(w2_dq);
+                free(w_f32);
+                free(w_dq);
+                free(tiles);
+                return 6;
+            }
+        }
+        free(t2);
+        free(w2_dq);
+    }
+
     free(w_f32);
     free(w_dq);
     free(tiles);
-    printf("[TEST_HX4] ALL PHASE 1a HX4_V81 GATES PASSED!\n");
+    printf("[TEST_HX4] ALL PHASE 1a HX4_V81 + HX2_V81 GATES PASSED!\n");
     return 0;
 }

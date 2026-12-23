@@ -52,6 +52,12 @@ int main(int argc, char **argv) {
     int tree_nodes = 33; /* 33 draft nodes + 1 anchor = 34 rows (Fold8 Ultra Hexagon v81 default) */
     int nthreads = 4;
     int soak_runs = 1;
+    float temperature = 0.0f;
+    int top_k = 0;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float repeat_penalty = 1.0f;
+    uint64_t seed = 42ull;
     bool chat_wrap = false;
     bool use_cpu = false;
     bool print_ids = false;
@@ -79,6 +85,18 @@ int main(int argc, char **argv) {
             nthreads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--soak") == 0 && i + 1 < argc)
             soak_runs = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--temperature") == 0 && i + 1 < argc)
+            temperature = strtof(argv[++i], NULL);
+        else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc)
+            top_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc)
+            top_p = strtof(argv[++i], NULL);
+        else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc)
+            min_p = strtof(argv[++i], NULL);
+        else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc)
+            repeat_penalty = strtof(argv[++i], NULL);
+        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc)
+            seed = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--chat") == 0)
             chat_wrap = true;
         else if (strcmp(argv[i], "--cpu") == 0)
@@ -92,7 +110,9 @@ int main(int argc, char **argv) {
                 "Usage: %s --model <lfm3.hxr> [--tokenizer <tokenizer.json>] "
                 "[--draft <dflash2.hxr>] [--tree-nodes 33] [--prompt \"...\"] "
                 "[--tokens 124894,...] [--max-tokens 32] [--dump-logits out.bin] "
-                "[--chat] [--threads 4] [--soak 1] [--print-ids]\n",
+                "[--temperature 0.0] [--top-k 0] [--top-p 1.0] [--min-p 0.0] "
+                "[--repeat-penalty 1.0] [--seed 42] [--chat] [--threads 4] "
+                "[--soak 1] [--print-ids]\n",
                 argv[0]);
         return 1;
     }
@@ -161,13 +181,20 @@ int main(int argc, char **argv) {
 
     float *logits = (float *)malloc(LFM3_VOCAB * sizeof(float));
     int32_t *gen_ids = (int32_t *)malloc((size_t)(max_tokens + 64) * sizeof(int32_t));
+    int32_t *hist_ids = (int32_t *)malloc((size_t)(n_prompt + max_tokens + 64) * sizeof(int32_t));
     int32_t eos_id = tok ? hexrex_tok_eos_id(tok) : 124900;
+    const bool sampled_mode = (temperature > 0.0f || repeat_penalty > 1.0f);
 
     for (int run = 0; run < soak_runs; ++run) {
         lfm3_state_reset(&state);
 #ifdef HEXREX_WITH_DFLASH2
         if (use_draft) dflash2_state_reset(&dstate);
 #endif
+        hexrex_sampler_cfg_t sampler;
+        hexrex_sampler_init(&sampler, temperature, (uint32_t)(top_k > 0 ? top_k : 0), top_p, min_p, repeat_penalty,
+                            seed);
+        uint32_t hist_len = (uint32_t)n_prompt;
+        memcpy(hist_ids, prompt_ids, (size_t)n_prompt * sizeof(int32_t));
 
         double t_pre0 = hexrex_now_sec();
         int n_gen = 0;
@@ -193,22 +220,30 @@ int main(int argc, char **argv) {
                 }
             }
 
-            int32_t next_tok = lfm3_argmax(logits, LFM3_VOCAB);
+            int32_t next_tok = sampled_mode ? hexrex_sample_logits(logits, LFM3_VOCAB, &sampler, hist_ids, hist_len)
+                                            : lfm3_argmax(logits, LFM3_VOCAB);
             gen_ids[n_gen++] = next_tok;
+            hist_ids[hist_len++] = next_tok;
 
             double t_dec0 = hexrex_now_sec();
             uint32_t total_cycles = 0, total_accepted = 0;
             while (n_gen < max_tokens && next_tok != eos_id) {
                 int32_t out_chunk[32];
                 uint32_t n_acc = 0;
-                rc = dflash2_step_greedy(&model, &state, &draft, &dstate, next_tok, (uint32_t)tree_nodes, out_chunk,
-                                         &n_acc);
+                if (sampled_mode) {
+                    rc = dflash2_step_sampled(&model, &state, &draft, &dstate, next_tok, (uint32_t)tree_nodes, &sampler,
+                                              hist_ids, hist_len, out_chunk, &n_acc);
+                } else {
+                    rc = dflash2_step_greedy(&model, &state, &draft, &dstate, next_tok, (uint32_t)tree_nodes, out_chunk,
+                                             &n_acc);
+                }
                 if (rc != HEXREX_OK || n_acc == 0) break;
                 total_cycles++;
                 total_accepted += n_acc;
                 for (uint32_t a = 0; a < n_acc && n_gen < max_tokens; ++a) {
                     next_tok = out_chunk[a];
                     gen_ids[n_gen++] = next_tok;
+                    hist_ids[hist_len++] = next_tok;
                     if (next_tok == eos_id) break;
                 }
             }
@@ -217,20 +252,35 @@ int main(int argc, char **argv) {
 
             fprintf(stderr,
                     "[HEXREX DFLASH2 run=%d] prompt=%d gen=%d | prefill=%.2f tok/s (%.1f ms) | "
-                    "decode=%.2f tok/s (%.1f ms) | accept=%.2f tok/cycle (tree=%d) | "
+                    "decode=%.2f tok/s (%.1f ms) | accept=%.2f tok/cycle (tree=%d, temp=%.2f) | "
                     "ring_ops=%llu | PeakRSS=%.2f MiB | Temp=%.1f C\n",
                     run, n_prompt, n_gen, n_prompt / (pre_sec > 1e-9 ? pre_sec : 1e-9), pre_sec * 1e3,
                     (n_gen > 1 ? (n_gen - 1) : 1) / (dec_sec > 1e-9 ? dec_sec : 1e-9), dec_sec * 1e3, mean_accept,
-                    tree_nodes, (unsigned long long)hexrex_sess_get_ring_ops(dsp),
+                    tree_nodes, temperature, (unsigned long long)hexrex_sess_get_ring_ops(dsp),
                     hexrex_get_peak_rss_bytes() / 1048576.0, hexrex_get_soc_temp_c());
         } else
 #endif
         {
-            int rc = lfm3_forward_seq(&model, &state, prompt_ids, (uint32_t)n_prompt, false, false, logits);
+            const bool greedy_topk_fast =
+                (!sampled_mode && !dump_logits_path && state.dsp_ring_active && model.all_layers_ring_ready);
+            int32_t next_tok = 0;
+            int rc = HEXREX_OK;
+            if (greedy_topk_fast) {
+                hexrex_topk_row_t tk;
+                rc = lfm3_forward_seq_topk(&model, &state, prompt_ids, (uint32_t)n_prompt, false, 1u, &tk);
+                next_tok = tk.ids[0];
+            } else {
+                rc = lfm3_forward_seq(&model, &state, prompt_ids, (uint32_t)n_prompt, false, false, logits);
+                if (rc == HEXREX_OK) {
+                    next_tok = sampled_mode ? hexrex_sample_logits(logits, LFM3_VOCAB, &sampler, hist_ids, hist_len)
+                                            : lfm3_argmax(logits, LFM3_VOCAB);
+                }
+            }
             if (rc != HEXREX_OK) {
                 fprintf(stderr, "[ERROR] Prefill failed: %d\n", rc);
                 free(logits);
                 free(gen_ids);
+                free(hist_ids);
                 return 1;
             }
             double pre_sec = hexrex_now_sec() - t_pre0;
@@ -243,23 +293,32 @@ int main(int argc, char **argv) {
                 }
             }
 
-            int32_t next_tok = lfm3_argmax(logits, LFM3_VOCAB);
             gen_ids[n_gen++] = next_tok;
+            hist_ids[hist_len++] = next_tok;
 
             double t_dec0 = hexrex_now_sec();
             while (n_gen < max_tokens && next_tok != eos_id) {
-                rc = lfm3_forward_seq(&model, &state, &next_tok, 1u, false, false, logits);
-                if (rc != HEXREX_OK) break;
-                next_tok = lfm3_argmax(logits, LFM3_VOCAB);
+                if (greedy_topk_fast) {
+                    hexrex_topk_row_t tk;
+                    rc = lfm3_forward_seq_topk(&model, &state, &next_tok, 1u, false, 1u, &tk);
+                    if (rc != HEXREX_OK) break;
+                    next_tok = tk.ids[0];
+                } else {
+                    rc = lfm3_forward_seq(&model, &state, &next_tok, 1u, false, false, logits);
+                    if (rc != HEXREX_OK) break;
+                    next_tok = sampled_mode ? hexrex_sample_logits(logits, LFM3_VOCAB, &sampler, hist_ids, hist_len)
+                                            : lfm3_argmax(logits, LFM3_VOCAB);
+                }
                 gen_ids[n_gen++] = next_tok;
+                hist_ids[hist_len++] = next_tok;
             }
             dec_sec = hexrex_now_sec() - t_dec0;
 
             fprintf(stderr,
                     "[HEXREX LFM3 run=%d] prompt=%d gen=%d | prefill=%.2f tok/s (%.1f ms) | "
-                    "decode=%.2f tok/s (%.1f ms) | ring_ops=%llu | PeakRSS=%.2f MiB | Temp=%.1f C\n",
+                    "decode=%.2f tok/s (%.1f ms) | temp=%.2f | ring_ops=%llu | PeakRSS=%.2f MiB | Temp=%.1f C\n",
                     run, n_prompt, n_gen, n_prompt / (pre_sec > 1e-9 ? pre_sec : 1e-9), pre_sec * 1e3,
-                    (n_gen > 1 ? (n_gen - 1) : 1) / (dec_sec > 1e-9 ? dec_sec : 1e-9), dec_sec * 1e3,
+                    (n_gen > 1 ? (n_gen - 1) : 1) / (dec_sec > 1e-9 ? dec_sec : 1e-9), dec_sec * 1e3, temperature,
                     (unsigned long long)hexrex_sess_get_ring_ops(dsp), hexrex_get_peak_rss_bytes() / 1048576.0,
                     hexrex_get_soc_temp_c());
         }
@@ -282,6 +341,7 @@ int main(int argc, char **argv) {
 
     free(logits);
     free(gen_ids);
+    free(hist_ids);
 #ifdef HEXREX_WITH_DFLASH2
     if (use_draft) {
         dflash2_state_free(&dstate);

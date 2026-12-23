@@ -677,16 +677,27 @@ int main(void) {
 
     /* Populate Slot 1 DConv2 test data (M=2, D=64, group=16, NG=4) */
     const uint32_t dc_m = 2u, dc_d = 64u, dc_g = 16u, dc_ng = 4u;
-    const size_t s1_w_base = 0u;
+    const size_t s1_w_base = 0u, s1_w_hx2 = 4096u;
     const size_t s1_a_x = 0u, s1_a_kc = 2048u, s1_a_out = 4096u, s1_a_copy = 6144u;
     const size_t s1_a_commit = 8192u, s1_a_cstate = 12288u, s1_a_tbx = 16384u;
     const size_t s1_a_kcache = 20480u, s1_a_vcache = 24576u, s1_a_tk = 28672u, s1_a_tv = 32768u;
+    const size_t s1_a_topk = 36864u, s1_a_logits = 40960u, s1_a_topk_dual = 45056u, s1_a_hx2_out = 49152u;
     float *s1_base = (float *)(w1_slab + s1_w_base);
     float *s1_x = (float *)(a1_slab + s1_a_x);
     float *s1_kc = (float *)(a1_slab + s1_a_kc);
     for (uint32_t i = 0u; i < 4u * dc_d; ++i) s1_base[i] = 0.25f + 0.001f * (float)i;
     for (uint32_t i = 0u; i < dc_m * dc_d; ++i) s1_x[i] = 0.5f - 0.004f * (float)i;
     for (uint32_t i = 0u; i < dc_m * 4u * dc_ng; ++i) s1_kc[i] = 0.1f * (float)((int)(i % 7u) - 3);
+
+    /* Deterministic HX2_V81 64x64 weight tiles (2x2 tiles = 1536 B) in Slot 1 weights */
+    hx2_v81_tile_t *s1_hx2 = (hx2_v81_tile_t *)(w1_slab + s1_w_hx2);
+    for (uint32_t ti = 0u; ti < 4u; ++ti) {
+        for (uint32_t j = 0u; j < 256u; ++j) s1_hx2[ti].qs[j] = (uint8_t)((ti * 37u + j * 11u) & 0xFFu);
+        for (uint32_t n = 0u; n < 32u; ++n) {
+            s1_hx2[ti].scales[n] = hexrex_f32_to_fp16(0.08f + 0.002f * (float)n);
+            s1_hx2[ti].mins[n] = hexrex_f32_to_fp16(-0.12f - 0.001f * (float)n);
+        }
+    }
 
     /* Populate Slot 1 COMMIT_TREE_HVX test data (commit 2 accepted nodes: 0, 2 into cur_pos=1) */
     float *cs1 = (float *)(a1_slab + s1_a_cstate);
@@ -719,7 +730,8 @@ int main(void) {
     cdesc->accepted_nodes[1] = 2u;
 
     const uint32_t slot1_f = HEXREX_FLAG_ARENA_SLOTS(1u, 1u);
-    hexrex_cmd_t s1_cmds[5];
+    const uint32_t xslot_f = HEXREX_FLAG_ARENA_SLOTS(1u, 0u); /* Slot 1 acts -> Slot 0 weights! */
+    hexrex_cmd_t s1_cmds[8];
     memset(s1_cmds, 0, sizeof(s1_cmds));
     /* 0: BIND_ARENA slot 1 */
     s1_cmds[0].opcode = HEXREX_OP_BIND_ARENA;
@@ -746,18 +758,50 @@ int main(void) {
     s1_cmds[2].a_va = s1_a_out;
     s1_cmds[2].c_va = s1_a_copy;
     s1_cmds[2].sync_out_bytes = dc_m * dc_d * (uint32_t)sizeof(float);
-    /* 3: COMMIT_TREE_HVX on slot 1 (commit 2 accepted nodes at cur_pos=1, full flush to host) */
-    s1_cmds[3].opcode = HEXREX_OP_COMMIT_TREE_HVX;
-    s1_cmds[3].flags = slot1_f | HEXREX_FLAG_SKIP_CACHE_INVAL;
-    s1_cmds[3].m = 2u;
-    s1_cmds[3].aux0 = 1u;
-    s1_cmds[3].a_va = s1_a_commit;
-    /* 4: UNBIND_ARENA slot 1 (leaving slot 0 untouched!) */
-    s1_cmds[4].opcode = HEXREX_OP_UNBIND_ARENA;
-    s1_cmds[4].aux0 = 1u;
+    /* 3: Cross-Slot LM_HEAD_TOPK_HVX (Slot 1 acts -> Slot 0 real LFM3 FP16 weights, TOPK_ONLY) */
+    s1_cmds[3].opcode = HEXREX_OP_LM_HEAD_TOPK_HVX;
+    s1_cmds[3].flags = xslot_f | HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_SKIP_CACHE_INVAL;
+    s1_cmds[3].m = dc_m;
+    s1_cmds[3].n = dc_d;
+    s1_cmds[3].k = dc_d;
+    s1_cmds[3].aux0 = 8u;
+    s1_cmds[3].a_va = s1_a_x;
+    s1_cmds[3].b_va = w_conv_out_off;
+    s1_cmds[3].c_va = s1_a_topk;
+    s1_cmds[3].sync_out_bytes = dc_m * (uint32_t)sizeof(hexrex_topk_row_t);
+    /* 4: Cross-Slot LM_HEAD_TOPK_HVX (Slot 1 acts -> Slot 0 weights, DUAL_OUT: full logits + Top-K) */
+    s1_cmds[4].opcode = HEXREX_OP_LM_HEAD_TOPK_HVX;
+    s1_cmds[4].flags = xslot_f | HEXREX_FLAG_LM_DUAL_OUT | HEXREX_FLAG_SKIP_CACHE_INVAL;
+    s1_cmds[4].m = dc_m;
+    s1_cmds[4].n = dc_d;
+    s1_cmds[4].k = dc_d;
+    s1_cmds[4].aux0 = 8u;
+    s1_cmds[4].a_va = s1_a_x;
+    s1_cmds[4].b_va = w_conv_out_off;
+    s1_cmds[4].c_va = s1_a_logits;
+    s1_cmds[4].d_va = s1_a_topk_dual;
+    /* 5: Slot 1 MATMUL_HX2_HMX (2-bit affine 3.00 bpw, M=2, N=64, K=64) */
+    s1_cmds[5].opcode = HEXREX_OP_MATMUL_HX2_HMX;
+    s1_cmds[5].flags = slot1_f | HEXREX_FLAG_ACT_F32 | HEXREX_FLAG_SKIP_CACHE_INVAL;
+    s1_cmds[5].m = dc_m;
+    s1_cmds[5].n = dc_d;
+    s1_cmds[5].k = dc_d;
+    s1_cmds[5].a_va = s1_a_x;
+    s1_cmds[5].b_va = s1_w_hx2;
+    s1_cmds[5].c_va = s1_a_hx2_out;
+    s1_cmds[5].sync_out_bytes = dc_m * dc_d * (uint32_t)sizeof(float);
+    /* 6: COMMIT_TREE_HVX on slot 1 (commit 2 accepted nodes at cur_pos=1, full flush to host) */
+    s1_cmds[6].opcode = HEXREX_OP_COMMIT_TREE_HVX;
+    s1_cmds[6].flags = slot1_f | HEXREX_FLAG_SKIP_CACHE_INVAL;
+    s1_cmds[6].m = 2u;
+    s1_cmds[6].aux0 = 1u;
+    s1_cmds[6].a_va = s1_a_commit;
+    /* 7: UNBIND_ARENA slot 1 (leaving slot 0 untouched!) */
+    s1_cmds[7].opcode = HEXREX_OP_UNBIND_ARENA;
+    s1_cmds[7].aux0 = 1u;
 
     uint64_t cyc_slot1 = 0u;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 8; ++i) {
         s1_cmds[i].seq = ++seq;
         while (!hexrex_ring_sq_push(shm, &s1_cmds[i])) sched_yield();
         hexrex_cpl_t cpl;
@@ -769,7 +813,7 @@ int main(void) {
         cyc_slot1 += cpl.pcycles;
     }
 
-    /* Verify Slot 1 DConv2 + COPY_HVX + COMMIT_TREE_HVX results bit-accurately */
+    /* Verify Slot 1 DConv2 + COPY_HVX + Cross-Slot LM_HEAD_TOPK + HX2 + COMMIT_TREE_HVX */
     const float *got_cp = (const float *)(a1_slab + s1_a_copy);
     float s1_dc_err = 0.0f;
     for (uint32_t m = 0u; m < dc_m; ++m) {
@@ -781,13 +825,69 @@ int main(void) {
             if (e > s1_dc_err) s1_dc_err = e;
         }
     }
+    const hexrex_topk_row_t *tk_only = (const hexrex_topk_row_t *)(a1_slab + s1_a_topk);
+    const hexrex_topk_row_t *tk_dual = (const hexrex_topk_row_t *)(a1_slab + s1_a_topk_dual);
+    const float *got_logits = (const float *)(a1_slab + s1_a_logits);
+    const uint16_t *w0_f16 = (const uint16_t *)(w_slab + w_conv_out_off);
+    bool xslot_topk_ok = true;
+    float xslot_logit_err = 0.0f;
+    for (uint32_t m = 0u; m < dc_m; ++m) {
+        int32_t best_id = 0;
+        float best_val = -1e30f;
+        for (uint32_t v = 0u; v < dc_d; ++v) {
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < dc_d; ++k) {
+                acc += s1_x[m * dc_d + k] * hexrex_fp16_to_f32(w0_f16[v * dc_d + k]);
+            }
+            float le = fabsf(got_logits[m * dc_d + v] - acc);
+            if (le > xslot_logit_err) xslot_logit_err = le;
+            if (acc > best_val) {
+                best_val = acc;
+                best_id = (int32_t)v;
+            }
+        }
+        if (tk_only[m].ids[0] != best_id || tk_dual[m].ids[0] != best_id ||
+            fabsf(tk_only[m].vals[0] - best_val) > 1e-3f) {
+            xslot_topk_ok = false;
+        }
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            if (tk_only[m].ids[j] != tk_dual[m].ids[j]) xslot_topk_ok = false;
+        }
+    }
+
+    const float *got_hx2 = (const float *)(a1_slab + s1_a_hx2_out);
+    float s1_hx2_err = 0.0f;
+    for (uint32_t m = 0u; m < dc_m; ++m) {
+        for (uint32_t n = 0u; n < dc_d; ++n) {
+            uint32_t nt = n >> 5, nl = n & 31u;
+            float ref = 0.0f;
+            for (uint32_t kt = 0u; kt < 2u; ++kt) {
+                const hx2_v81_tile_t *t = &s1_hx2[nt * 2u + kt];
+                float mn = hexrex_fp16_to_f32(t->mins[nl]);
+                float sc = hexrex_fp16_to_f32(t->scales[nl]);
+                for (uint32_t kq = 0u; kq < 8u; ++kq) {
+                    uint8_t b = t->qs[kq * 32u + nl];
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        uint32_t k = kt * 32u + kq * 4u + j;
+                        float xq = hexrex_fp16_to_f32(hexrex_f32_to_fp16(s1_x[m * dc_d + k]));
+                        ref += xq * (mn + sc * (float)((b >> (j * 2u)) & 3u));
+                    }
+                }
+            }
+            float e = fabsf(got_hx2[m * dc_d + n] - ref);
+            if (e > s1_hx2_err) s1_hx2_err = e;
+        }
+    }
+
     const uint16_t *kc1 = (const uint16_t *)(a1_slab + s1_a_kcache);
     const uint16_t *vc1 = (const uint16_t *)(a1_slab + s1_a_vcache);
     bool commit_ok =
         (cs1[0] == 102.0f && cs1[3u * dc_d] == 105.0f && cs1[4u * dc_d] == 200.0f && cs1[5u * dc_d] == 202.0f &&
          kc1[1u * dc_d] == 300u && kc1[2u * dc_d] == 302u && vc1[1u * dc_d] == 400u && vc1[2u * dc_d] == 402u);
-    printf("[SKEL-SLOT1] Multi-Arena Slot1 BIND+DConv2+COPY+COMMIT_TREE+UNBIND: dc_err=%.7f commit=%s pcycles=%llu\n",
-           s1_dc_err, commit_ok ? "EXACT" : "FAIL", (unsigned long long)cyc_slot1);
+    printf("[SKEL-SLOT1] BIND+DConv2+COPY+XSlotLMHead(TopK/Dual)+HX2+COMMIT+UNBIND: dc=%.6f xslot=%s(%.5f) "
+           "hx2=%.5f commit=%s cyc=%llu\n",
+           s1_dc_err, xslot_topk_ok ? "EXACT" : "FAIL", xslot_logit_err, s1_hx2_err, commit_ok ? "EXACT" : "FAIL",
+           (unsigned long long)cyc_slot1);
 
     /* Shutdown live ring worker cleanly */
     hexrex_cmd_t stop_cmd;
@@ -798,7 +898,8 @@ int main(void) {
     pthread_join(th_ring, NULL);
 
     if (warg.rc != AEE_SUCCESS || !(cos_l0_h_m1 >= 0.9999) || !(cos_l0_cs_m1 >= 0.9999) || !(cos_l0_h_m32 >= 0.9999) ||
-        !(cos_l0_cs_m32 >= 0.9999) || s1_dc_err > 1e-5f || !commit_ok) {
+        !(cos_l0_cs_m32 >= 0.9999) || s1_dc_err > 1e-5f || !xslot_topk_ok || xslot_logit_err > 1e-3f ||
+        s1_hx2_err > 1e-3f || !commit_ok) {
         printf("[FAIL] Real LFM3-1.7B Full Layer-0 / Multi-Arena Slot 1 SPSC ring parity failed!\n");
         return 13;
     }

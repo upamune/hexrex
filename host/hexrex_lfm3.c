@@ -31,7 +31,16 @@ static inline uint64_t lfm3_w_off(const lfm3_model_t *m, const void *ptr) {
 
 static inline bool tensor_is_ring_linear(const hxr_tensor_t *t) {
     return t && t->desc &&
-           (t->desc->dtype == HXR_DTYPE_HX4_V81 || t->desc->dtype == HXR_DTYPE_F16 || t->desc->dtype == HXR_DTYPE_F32);
+           (t->desc->dtype == HXR_DTYPE_HX4_V81 || t->desc->dtype == HXR_DTYPE_HX2_V81 ||
+            t->desc->dtype == HXR_DTYPE_F16 || t->desc->dtype == HXR_DTYPE_F32);
+}
+
+static inline uint32_t lfm3_lm_wgt_flag(const hxr_tensor_t *t) {
+    if (!t || !t->desc) return 0u;
+    if (t->desc->dtype == HXR_DTYPE_F32) return HEXREX_FLAG_WGT_F32;
+    if (t->desc->dtype == HXR_DTYPE_HX4_V81) return HEXREX_FLAG_WGT_HX4;
+    if (t->desc->dtype == HXR_DTYPE_HX2_V81) return HEXREX_FLAG_WGT_HX2;
+    return 0u;
 }
 
 static inline hexrex_cmd_t make_linear_cmd(uint32_t M, uint64_t a_off, const hxr_tensor_t *w, uint64_t c_off,
@@ -42,6 +51,8 @@ static inline hexrex_cmd_t make_linear_cmd(uint32_t M, uint64_t a_off, const hxr
         cmd.opcode = HEXREX_OP_LINEAR_F32_HVX;
     } else if (w->desc->dtype == HXR_DTYPE_F16) {
         cmd.opcode = HEXREX_OP_LINEAR_F16_HVX;
+    } else if (w->desc->dtype == HXR_DTYPE_HX2_V81) {
+        cmd.opcode = HEXREX_OP_MATMUL_HX2_HMX;
     } else {
         cmd.opcode = (M <= 2u) ? HEXREX_OP_GEMV_HX4_HVX : HEXREX_OP_MATMUL_HX4_HMX;
     }
@@ -210,8 +221,8 @@ int lfm3_model_load(lfm3_model_t *m, const char *hxr_path, hexrex_dsp_session_t 
     }
 
     if (m->weights_ring_ready) {
-        bool all_ok = true;
-        for (uint32_t l = 0u; l < LFM3_NUM_LAYERS; ++l) {
+        bool all_ok = tensor_is_ring_linear(&m->embed_tokens);
+        for (uint32_t l = 0u; l < LFM3_NUM_LAYERS && all_ok; ++l) {
             if (!lfm3_layer_is_ring_ready(&m->layers[l])) {
                 all_ok = false;
                 break;
@@ -242,7 +253,7 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
 
     const uint64_t kv_dim = (uint64_t)LFM3_KV_HEADS * LFM3_HEAD_DIM;
 
-    /* Layout ONE contiguous 128B-aligned shared activation+KV+tree arena for zero-copy CDSP ring.
+    /* Layout ONE contiguous 128B-aligned shared activation+KV+tree+LM-head arena for zero-copy CDSP ring.
      * Keep tree_meta + buf_h contiguous at offset 0 so surgical DCACHE invalidation is 1 tiny sweep! */
     uint64_t cur = 0u;
     st->off_tree_meta = cur;
@@ -271,6 +282,10 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
     cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_NUM_TAPS * LFM3_HIDDEN * sizeof(float));
     st->off_commit_desc = cur;
     cur = lfm3_align128(cur + sizeof(hexrex_commit_tree_desc_t));
+    st->off_topk = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * sizeof(hexrex_topk_row_t));
+    st->off_logits = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_VOCAB * sizeof(float));
 
     for (uint32_t l = 0; l < LFM3_NUM_LAYERS; ++l) {
         if (m->layers[l].type == 0u) {
@@ -318,6 +333,8 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
     st->buf_ffn1 = (float *)lfm3_arena_ptr(st->acts_arena, st->off_ffn1);
     st->buf_ffn3 = (float *)lfm3_arena_ptr(st->acts_arena, st->off_ffn3);
     st->tap_hidden = (float *)lfm3_arena_ptr(st->acts_arena, st->off_tap_hidden);
+    st->buf_topk = (hexrex_topk_row_t *)lfm3_arena_ptr(st->acts_arena, st->off_topk);
+    st->buf_logits = (float *)lfm3_arena_ptr(st->acts_arena, st->off_logits);
 
     uint32_t c_idx = 0u, a_idx = 0u;
     const float eps = m->hxr.hdr.norm_eps;
@@ -371,9 +388,6 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
     st->commit_desc->num_conv_layers = c_idx;
     st->commit_desc->num_attn_layers = a_idx;
 
-    st->buf_logits = (float *)calloc((size_t)max_batch * LFM3_VOCAB, sizeof(float));
-    if (!st->buf_logits) goto oom;
-
     /* Bind persistent SPSC ring worker Slot 0 over DMA-BUF weights + activation arenas */
     if (st->acts_sess && m->weights_ring_ready) {
         if (hexrex_sess_bind_arena(m->dsp, 0u, m->hxr.map_base, m->hxr.dmabuf_fd, (uint64_t)m->hxr.dmabuf_size,
@@ -405,7 +419,6 @@ void lfm3_state_free(lfm3_state_t *st) {
     if (st->dsp_ring_active && st->acts_sess) {
         hexrex_sess_unbind_arena(st->acts_sess, 0u);
     }
-    free(st->buf_logits);
     if (st->acts_arena) {
         if (st->acts_sess) {
             hexrex_sess_free_shared(st->acts_sess, st->acts_arena, st->acts_bytes);
@@ -414,6 +427,76 @@ void lfm3_state_free(lfm3_state_t *st) {
         }
     }
     memset(st, 0, sizeof(*st));
+}
+
+int lfm3_prefix_snap_init(lfm3_prefix_snap_t *snap, uint32_t max_tokens, bool store_logits) {
+    if (!snap || max_tokens == 0u) return HEXREX_ERR_INVALID;
+    memset(snap, 0, sizeof(*snap));
+    snap->max_tokens = max_tokens;
+    snap->tokens = (int32_t *)calloc(max_tokens, sizeof(int32_t));
+    snap->conv_snap = (float *)calloc((size_t)LFM3_NUM_CONV_LAYERS * LFM3_CONV_STATE * LFM3_HIDDEN, sizeof(float));
+    if (store_logits) snap->last_logits = (float *)calloc(LFM3_VOCAB, sizeof(float));
+    if (!snap->tokens || !snap->conv_snap || (store_logits && !snap->last_logits)) {
+        lfm3_prefix_snap_free(snap);
+        return HEXREX_ERR_NOMEM;
+    }
+    return HEXREX_OK;
+}
+
+void lfm3_prefix_snap_free(lfm3_prefix_snap_t *snap) {
+    if (!snap) return;
+    free(snap->tokens);
+    free(snap->conv_snap);
+    free(snap->last_logits);
+    memset(snap, 0, sizeof(*snap));
+}
+
+int lfm3_state_save_snap(const lfm3_model_t *m, const lfm3_state_t *st, const int32_t *tokens, uint32_t n_tokens,
+                         const float *last_logits, lfm3_prefix_snap_t *snap) {
+    if (!m || !st || !tokens || !snap || !snap->tokens || !snap->conv_snap) return HEXREX_ERR_INVALID;
+    if (n_tokens == 0u || n_tokens > snap->max_tokens || n_tokens != st->cur_pos) return HEXREX_ERR_INVALID;
+    /* Ensure DSP conv_state is flushed to host DMA-BUF before copying if ring-active! */
+    if (st->dsp_ring_active && m->dsp) {
+        hexrex_cmd_t flush_cmd;
+        memset(&flush_cmd, 0, sizeof(flush_cmd));
+        flush_cmd.opcode = HEXREX_OP_NOP;
+        flush_cmd.flags = HEXREX_FLAG_SKIP_CACHE_INVAL;
+        flush_cmd.c_va = 0u;
+        flush_cmd.sync_out_bytes = 0u; /* Full acts_arena DCACHE flush */
+        (void)hexrex_sess_ring_exec_batch(m->dsp, &flush_cmd, NULL, 1u);
+    }
+    memcpy(snap->tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
+    uint32_t c_idx = 0u;
+    const size_t layer_elems = (size_t)LFM3_CONV_STATE * LFM3_HIDDEN;
+    for (uint32_t l = 0u; l < LFM3_NUM_LAYERS && c_idx < LFM3_NUM_CONV_LAYERS; ++l) {
+        if (m->layers[l].type == 0u && st->conv_state[l]) {
+            memcpy(snap->conv_snap + (size_t)c_idx * layer_elems, st->conv_state[l], layer_elems * sizeof(float));
+            c_idx++;
+        }
+    }
+    snap->cur_pos = n_tokens;
+    snap->has_last_logits = false;
+    if (last_logits && snap->last_logits) {
+        memcpy(snap->last_logits, last_logits, LFM3_VOCAB * sizeof(float));
+        snap->has_last_logits = true;
+    }
+    snap->valid = true;
+    return HEXREX_OK;
+}
+
+int lfm3_state_restore_snap(const lfm3_model_t *m, lfm3_state_t *st, const lfm3_prefix_snap_t *snap) {
+    if (!m || !st || !snap || !snap->valid || snap->cur_pos > st->max_seq) return HEXREX_ERR_INVALID;
+    uint32_t c_idx = 0u;
+    const size_t layer_elems = (size_t)LFM3_CONV_STATE * LFM3_HIDDEN;
+    for (uint32_t l = 0u; l < LFM3_NUM_LAYERS && c_idx < LFM3_NUM_CONV_LAYERS; ++l) {
+        if (m->layers[l].type == 0u && st->conv_state[l]) {
+            memcpy(st->conv_state[l], snap->conv_snap + (size_t)c_idx * layer_elems, layer_elems * sizeof(float));
+            c_idx++;
+        }
+    }
+    st->cur_pos = snap->cur_pos;
+    st->needs_full_inval = true; /* Invalidate DSP DCACHE so restored conv_state is visible! */
+    return HEXREX_OK;
 }
 
 static inline void precompute_rope_cs(float *cos_out, float *sin_out, const float *inv_freq, uint32_t pos,
@@ -576,9 +659,9 @@ static int tap_slot_for_layer(uint32_t l) {
 
 static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st, const uint32_t *pos_ids,
                                         const int32_t *parent_idx, uint32_t M, bool tree_mode, bool compute_all_logits,
-                                        bool capture_taps, bool need_final_norm) {
-    /* All 24 layers + optional 5 tap copies + optional final norm + optional cache sync <= 320 ops */
-    hexrex_cmd_t cmds[320];
+                                        bool capture_taps, bool need_lm_head, bool topk_only, uint32_t topk_k) {
+    /* All 24 layers + optional 5 tap copies + optional final norm + NPU lm_head <= 324 ops */
+    hexrex_cmd_t cmds[328];
     uint32_t nc = 0u;
     const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
     const float eps = m->hxr.hdr.norm_eps;
@@ -704,24 +787,77 @@ static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st,
         nc++;
     }
 
-    if (need_final_norm) {
+    if (need_lm_head) {
         const uint32_t out_rows = compute_all_logits ? M : 1u;
         const uint64_t src_off = compute_all_logits ? st->off_h : (st->off_h + (uint64_t)(M - 1u) * LFM3_HIDDEN * 4u);
-        cmds[nc] = make_rmsnorm_cmd(out_rows, LFM3_HIDDEN, src_off, lfm3_w_off(m, m->embedding_norm), st->off_norm, eps,
-                                    HEXREX_FLAG_SKIP_CACHE_INVAL);
-        cmds[nc].sync_out_bytes = out_rows * LFM3_HIDDEN * (uint32_t)sizeof(float);
+        /* Final RMSNorm stays NPU-resident (no flush), immediately consumed by NPU LM Head! */
+        cmds[nc++] =
+            make_rmsnorm_cmd(out_rows, LFM3_HIDDEN, src_off, lfm3_w_off(m, m->embedding_norm), st->off_norm, eps, mid);
+
+        memset(&cmds[nc], 0, sizeof(cmds[nc]));
+        cmds[nc].opcode = HEXREX_OP_LM_HEAD_TOPK_HVX;
+        cmds[nc].m = out_rows;
+        cmds[nc].n = LFM3_VOCAB;
+        cmds[nc].k = LFM3_HIDDEN;
+        cmds[nc].a_va = st->off_norm;
+        cmds[nc].b_va = m->embed_tokens.desc->offset;
+        cmds[nc].aux0 = (topk_k > 0u) ? topk_k : 1u;
+        if (topk_only) {
+            cmds[nc].flags =
+                HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_LM_TOPK_ONLY | lfm3_lm_wgt_flag(&m->embed_tokens);
+            cmds[nc].c_va = st->off_topk;
+            cmds[nc].sync_out_bytes = out_rows * (uint32_t)sizeof(hexrex_topk_row_t);
+        } else {
+            cmds[nc].flags = HEXREX_FLAG_SKIP_CACHE_INVAL | lfm3_lm_wgt_flag(&m->embed_tokens);
+            cmds[nc].c_va = st->off_logits;
+            cmds[nc].sync_out_bytes = out_rows * LFM3_VOCAB * (uint32_t)sizeof(float);
+        }
         nc++;
     }
 
     return hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, nc);
 }
 
+static void lfm3_extract_topk_rows(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k_top,
+                                   hexrex_topk_row_t *out_topk) {
+    if (k_top == 0u) k_top = 1u;
+    if (k_top > HEXREX_LM_TOPK_MAX) k_top = HEXREX_LM_TOPK_MAX;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        hexrex_topk_row_t *dst = &out_topk[r];
+        for (uint32_t i = 0u; i < HEXREX_LM_TOPK_MAX; ++i) {
+            dst->ids[i] = -1;
+            dst->vals[i] = -1e30f;
+        }
+        const float *lr = logits + (size_t)r * vocab;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            float val = lr[v];
+            uint32_t last = k_top - 1u;
+            if (val < dst->vals[last] || (val == dst->vals[last] && dst->ids[last] >= 0 && (int32_t)v > dst->ids[last]))
+                continue;
+            uint32_t pos = last;
+            while (pos > 0u) {
+                float pv = dst->vals[pos - 1u];
+                int32_t pid = dst->ids[pos - 1u];
+                if (val > pv || (val == pv && (pid < 0 || (int32_t)v < pid))) {
+                    dst->vals[pos] = pv;
+                    dst->ids[pos] = pid;
+                    pos--;
+                } else {
+                    break;
+                }
+            }
+            dst->vals[pos] = val;
+            dst->ids[pos] = (int32_t)v;
+        }
+    }
+}
+
 /* Unified core forward kernel for both sequential (tree_mode=false) and DFlash2 tree (tree_mode=true) */
 static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens,
-                             const uint32_t *pos_ids,     /* length M */
-                             const int32_t *parent_idx,  /* NULL for sequential; length M for tree mode */
-                             uint32_t M, bool tree_mode, bool compute_all_logits, bool capture_taps,
-                             float *out_logits) {
+                             const uint32_t *pos_ids,    /* length M */
+                             const int32_t *parent_idx, /* NULL for sequential; length M for tree mode */
+                             uint32_t M, bool tree_mode, bool compute_all_logits, bool capture_taps, float *out_logits,
+                             hexrex_topk_row_t *out_topk, uint32_t k_top) {
     if (!m || !st || !tokens || M == 0 || M > st->max_batch) return HEXREX_ERR_INVALID;
     if (!tree_mode && st->cur_pos + M > st->max_seq) return HEXREX_ERR_INVALID;
 
@@ -737,15 +873,24 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
         }
     }
 
-    /* 2A. Fast Path: 100% 24-layer uninterrupted SPSC ring pipeline (0 host syncs across all 24 layers!) */
+    /* 2A. Fast Path: 100% 24-layer + NPU LM-head uninterrupted SPSC ring pipeline (0 CPU matrix fallback!) */
     if (st->dsp_ring_active && m->all_layers_ring_ready) {
+        const bool need_lm = (out_logits != NULL || out_topk != NULL);
+        const bool topk_only = (out_logits == NULL && out_topk != NULL);
         int rc = lfm3_ring_forward_all_layers(m, st, pos_ids, parent_idx, M, tree_mode, compute_all_logits,
-                                              capture_taps, out_logits != NULL);
+                                              capture_taps, need_lm, topk_only, k_top);
         if (rc != HEXREX_OK) return rc;
         if (!tree_mode) st->cur_pos += M;
-        if (out_logits) {
-            const uint32_t out_rows = compute_all_logits ? M : 1u;
-            hexrex_linear_f32(m->dsp, st->buf_norm, &m->embed_tokens, out_logits, out_rows);
+        const uint32_t out_rows = compute_all_logits ? M : 1u;
+        if (out_logits && out_logits != st->buf_logits) {
+            memcpy(out_logits, st->buf_logits, (size_t)out_rows * LFM3_VOCAB * sizeof(float));
+        }
+        if (out_topk) {
+            if (topk_only) {
+                memcpy(out_topk, st->buf_topk, (size_t)out_rows * sizeof(hexrex_topk_row_t));
+            } else {
+                lfm3_extract_topk_rows(st->buf_logits, out_rows, LFM3_VOCAB, k_top, out_topk);
+            }
         }
         return HEXREX_OK;
     }
@@ -804,7 +949,9 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
                     const float *bx0 = tbx + (size_t)r * LFM3_HIDDEN;
                     float *y_pre = st->buf_norm + (size_t)r * LFM3_HIDDEN;
 
-                    /* Walk 6 ancestor taps back through tree -> committed conv_state */
+                    /* Walk 6 ancestor taps back through tree -> committed conv_state (zero-row sentinel
+                     * keeps all 6 pointers non-NULL for identical GCC/Clang FMA auto-vectorization!) */
+                    static const float z_row[LFM3_HIDDEN] = {0.0f};
                     const float *taps[6];
                     int32_t cur = parent_idx[r];
                     int cache_back = 0;
@@ -814,17 +961,17 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
                             cur = parent_idx[cur];
                         } else {
                             int cs_idx = 5 - cache_back;
-                            taps[k] = (cs_idx >= 0) ? (cstate + (size_t)cs_idx * LFM3_HIDDEN) : NULL;
+                            taps[k] = (cs_idx >= 0) ? (cstate + (size_t)cs_idx * LFM3_HIDDEN) : z_row;
                             cache_back++;
                         }
                     }
 
+                    const float *t0 = taps[0], *t1 = taps[1], *t2 = taps[2];
+                    const float *t3 = taps[3], *t4 = taps[4], *t5 = taps[5];
                     for (uint32_t d = 0; d < LFM3_HIDDEN; ++d) {
                         const float *w = lw->conv_weight + (size_t)d * 7u;
-                        float acc = (taps[0] ? taps[0][d] * w[0] : 0.0f) + (taps[1] ? taps[1][d] * w[1] : 0.0f) +
-                                    (taps[2] ? taps[2][d] * w[2] : 0.0f) + (taps[3] ? taps[3][d] * w[3] : 0.0f) +
-                                    (taps[4] ? taps[4][d] * w[4] : 0.0f) + (taps[5] ? taps[5][d] * w[5] : 0.0f) +
-                                    bx0[d] * w[6];
+                        float acc = t0[d] * w[0] + t1[d] * w[1] + t2[d] * w[2] + t3[d] * w[3] + t4[d] * w[4] +
+                                    t5[d] * w[5] + bx0[d] * w[6];
                         y_pre[d] = C[d] * acc;
                     }
                 }
@@ -935,17 +1082,22 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
     }
 
     /* 3. Final embedding_norm + Tied LM Head */
-    if (out_logits) {
+    if (out_logits || out_topk) {
+        const uint32_t out_rows = compute_all_logits ? M : 1u;
+        float *dst_logits = out_logits ? out_logits : st->buf_logits;
         if (compute_all_logits) {
             for (uint32_t r = 0; r < M; ++r) {
                 hexrex_rmsnorm_f32(st->buf_norm + (size_t)r * LFM3_HIDDEN, st->buf_h + (size_t)r * LFM3_HIDDEN,
                                    m->embedding_norm, LFM3_HIDDEN, eps);
             }
-            hexrex_linear_f32(m->dsp, st->buf_norm, &m->embed_tokens, out_logits, M);
+            hexrex_linear_f32(m->dsp, st->buf_norm, &m->embed_tokens, dst_logits, M);
         } else {
             hexrex_rmsnorm_f32(st->buf_norm, st->buf_h + (size_t)(M - 1u) * LFM3_HIDDEN, m->embedding_norm, LFM3_HIDDEN,
                                eps);
-            hexrex_linear_f32(m->dsp, st->buf_norm, &m->embed_tokens, out_logits, 1u);
+            hexrex_linear_f32(m->dsp, st->buf_norm, &m->embed_tokens, dst_logits, 1u);
+        }
+        if (out_topk) {
+            lfm3_extract_topk_rows(dst_logits, out_rows, LFM3_VOCAB, k_top, out_topk);
         }
     }
     return HEXREX_OK;
@@ -971,7 +1123,26 @@ int lfm3_forward_seq(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tok
                 chunk_logits = out_logits;
         }
         int rc = lfm3_forward_core(m, st, tokens + pos, pos_ids, NULL, chunk, false, compute_all_logits, capture_taps,
-                                   chunk_logits);
+                                   chunk_logits, NULL, 1u);
+        if (rc != HEXREX_OK) return rc;
+        pos += chunk;
+    }
+    return HEXREX_OK;
+}
+
+int lfm3_forward_seq_topk(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, uint32_t M, bool capture_taps,
+                          uint32_t k_top, hexrex_topk_row_t *out_topk) {
+    if (!m || !st || !tokens || M == 0 || !out_topk) return HEXREX_ERR_INVALID;
+    uint32_t pos = 0u;
+    while (pos < M) {
+        uint32_t chunk = M - pos;
+        if (chunk > st->max_batch) chunk = st->max_batch;
+        if (chunk > 64u) chunk = 64u;
+        uint32_t pos_ids[64];
+        for (uint32_t i = 0u; i < chunk; ++i) pos_ids[i] = st->cur_pos + i;
+        bool is_last_chunk = (pos + chunk == M);
+        int rc = lfm3_forward_core(m, st, tokens + pos, pos_ids, NULL, chunk, false, false, capture_taps, NULL,
+                                   is_last_chunk ? out_topk : NULL, k_top);
         if (rc != HEXREX_OK) return rc;
         pos += chunk;
     }
@@ -980,7 +1151,12 @@ int lfm3_forward_seq(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tok
 
 int lfm3_forward_tree(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, const uint32_t *pos_ids,
                       const int32_t *parent_idx, uint32_t M, float *out_logits) {
-    return lfm3_forward_core(m, st, tokens, pos_ids, parent_idx, M, true, true, true, out_logits);
+    return lfm3_forward_core(m, st, tokens, pos_ids, parent_idx, M, true, true, true, out_logits, NULL, 1u);
+}
+
+int lfm3_forward_tree_topk(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, const uint32_t *pos_ids,
+                           const int32_t *parent_idx, uint32_t M, uint32_t k_top, hexrex_topk_row_t *out_topk) {
+    return lfm3_forward_core(m, st, tokens, pos_ids, parent_idx, M, true, true, true, NULL, out_topk, k_top);
 }
 
 int lfm3_commit_tree_path(const lfm3_model_t *m, lfm3_state_t *st, const uint32_t *accepted_nodes,
@@ -1039,6 +1215,177 @@ int32_t lfm3_argmax(const float *logits, uint32_t vocab_size) {
         }
     }
     return best;
+}
+
+void hexrex_sampler_init(hexrex_sampler_cfg_t *cfg, float temperature, uint32_t top_k, float top_p, float min_p,
+                         float repeat_penalty, uint64_t seed) {
+    if (!cfg) return;
+    cfg->temperature = temperature;
+    cfg->top_k = top_k;
+    cfg->top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 1.0f;
+    cfg->min_p = (min_p > 0.0f && min_p < 1.0f) ? min_p : 0.0f;
+    cfg->repeat_penalty = (repeat_penalty > 1.0f) ? repeat_penalty : 1.0f;
+    cfg->rng_state = seed ? seed : 0x9E3779B97F4A7C15ull;
+}
+
+double hexrex_rng_uniform(uint64_t *rng_state) {
+    uint64_t z = (*rng_state += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z = z ^ (z >> 31);
+    return (double)(z >> 11) * (1.0 / 9007199254740992.0); /* exact [0, 1) */
+}
+
+typedef struct {
+    uint32_t id;
+    float prob;
+} samp_cand_t;
+
+static int cmp_cand_desc(const void *a, const void *b) {
+    const samp_cand_t *ca = (const samp_cand_t *)a;
+    const samp_cand_t *cb = (const samp_cand_t *)b;
+    if (ca->prob > cb->prob) return -1;
+    if (ca->prob < cb->prob) return 1;
+    return (ca->id < cb->id) ? -1 : ((ca->id > cb->id) ? 1 : 0);
+}
+
+void hexrex_logits_to_probs(const float *logits, uint32_t vocab_size, const hexrex_sampler_cfg_t *cfg,
+                            const int32_t *history, uint32_t hist_len, float *out_probs) {
+    if (!logits || !out_probs || vocab_size == 0u) return;
+    const float temp = (cfg && cfg->temperature > 0.0f) ? cfg->temperature : 0.0f;
+    const float rep = (cfg && cfg->repeat_penalty > 1.0f) ? cfg->repeat_penalty : 1.0f;
+    const uint32_t top_k = cfg ? cfg->top_k : 0u;
+    const float top_p = (cfg && cfg->top_p > 0.0f && cfg->top_p < 1.0f) ? cfg->top_p : 1.0f;
+    const float min_p = (cfg && cfg->min_p > 0.0f && cfg->min_p < 1.0f) ? cfg->min_p : 0.0f;
+
+    /* Copy logits and apply repeat_penalty to seen tokens (at most once per unique ID) */
+    memcpy(out_probs, logits, (size_t)vocab_size * sizeof(float));
+    if (rep > 1.0f && history && hist_len > 0u) {
+        uint8_t *seen = (uint8_t *)calloc(vocab_size, 1u);
+        if (seen) {
+            for (uint32_t i = 0u; i < hist_len; ++i) {
+                int32_t tid = history[i];
+                if (tid >= 0 && (uint32_t)tid < vocab_size && !seen[tid]) {
+                    seen[tid] = 1u;
+                    float v = out_probs[tid];
+                    out_probs[tid] = (v > 0.0f) ? (v / rep) : (v * rep);
+                }
+            }
+            free(seen);
+        }
+    }
+
+    /* Greedy degenerate distribution (one-hot at argmax) */
+    if (temp <= 0.0f) {
+        int32_t best = lfm3_argmax(out_probs, vocab_size);
+        memset(out_probs, 0, (size_t)vocab_size * sizeof(float));
+        out_probs[best] = 1.0f;
+        return;
+    }
+
+    const float inv_t = 1.0f / temp;
+    float max_l = -INFINITY;
+    for (uint32_t v = 0u; v < vocab_size; ++v) {
+        float scaled = out_probs[v] * inv_t;
+        out_probs[v] = scaled;
+        if (scaled > max_l) max_l = scaled;
+    }
+
+    const float cutoff = max_l - 22.0f;
+    double sum_e = 0.0;
+    float p_max = 0.0f;
+    for (uint32_t v = 0u; v < vocab_size; ++v) {
+        float val = out_probs[v];
+        if (val > cutoff) {
+            float e = expf(val - max_l);
+            out_probs[v] = e;
+            sum_e += (double)e;
+            if (e > p_max) p_max = e;
+        } else {
+            out_probs[v] = 0.0f;
+        }
+    }
+    if (sum_e <= 0.0) {
+        int32_t best = lfm3_argmax(logits, vocab_size);
+        memset(out_probs, 0, (size_t)vocab_size * sizeof(float));
+        out_probs[best] = 1.0f;
+        return;
+    }
+    const float inv_sum = (float)(1.0 / sum_e);
+    const float min_p_thresh = (min_p > 0.0f) ? (min_p * p_max * inv_sum) : 0.0f;
+
+    uint32_t n_cand = 0u;
+    for (uint32_t v = 0u; v < vocab_size; ++v) {
+        float p = out_probs[v] * inv_sum;
+        if (p < min_p_thresh) p = 0.0f;
+        out_probs[v] = p;
+        if (p > 0.0f) n_cand++;
+    }
+
+    if (n_cand > 0u && ((top_k > 0u && top_k < n_cand) || top_p < 1.0f)) {
+        samp_cand_t *cands = (samp_cand_t *)malloc((size_t)n_cand * sizeof(samp_cand_t));
+        if (cands) {
+            uint32_t ci = 0u;
+            for (uint32_t v = 0u; v < vocab_size; ++v) {
+                if (out_probs[v] > 0.0f) {
+                    cands[ci].id = v;
+                    cands[ci].prob = out_probs[v];
+                    ci++;
+                }
+            }
+            qsort(cands, n_cand, sizeof(samp_cand_t), cmp_cand_desc);
+
+            uint32_t keep = (top_k > 0u && top_k < n_cand) ? top_k : n_cand;
+            if (top_p < 1.0f) {
+                double cum = 0.0;
+                uint32_t p_keep = 0u;
+                for (uint32_t i = 0u; i < keep; ++i) {
+                    cum += (double)cands[i].prob;
+                    p_keep = i + 1u;
+                    if (cum >= (double)top_p) break;
+                }
+                keep = (p_keep > 0u) ? p_keep : 1u;
+            }
+            memset(out_probs, 0, (size_t)vocab_size * sizeof(float));
+            double new_sum = 0.0;
+            for (uint32_t i = 0u; i < keep; ++i) new_sum += (double)cands[i].prob;
+            const float renorm = (new_sum > 0.0) ? (float)(1.0 / new_sum) : 1.0f;
+            for (uint32_t i = 0u; i < keep; ++i) out_probs[cands[i].id] = cands[i].prob * renorm;
+            free(cands);
+            return;
+        }
+    }
+
+    /* Final renormalization after min_p pruning */
+    double final_sum = 0.0;
+    for (uint32_t v = 0u; v < vocab_size; ++v) final_sum += (double)out_probs[v];
+    if (final_sum > 0.0) {
+        const float renorm = (float)(1.0 / final_sum);
+        for (uint32_t v = 0u; v < vocab_size; ++v) out_probs[v] *= renorm;
+    }
+}
+
+int32_t hexrex_sample_logits(const float *logits, uint32_t vocab_size, hexrex_sampler_cfg_t *cfg,
+                             const int32_t *history, uint32_t hist_len) {
+    if (!logits || vocab_size == 0u) return 0;
+    if (!cfg || (cfg->temperature <= 0.0f && cfg->repeat_penalty <= 1.0f)) {
+        return lfm3_argmax(logits, vocab_size);
+    }
+    float *probs = (float *)malloc((size_t)vocab_size * sizeof(float));
+    if (!probs) return lfm3_argmax(logits, vocab_size);
+    hexrex_logits_to_probs(logits, vocab_size, cfg, history, hist_len, probs);
+
+    double u = hexrex_rng_uniform(&cfg->rng_state);
+    double cum = 0.0;
+    int32_t chosen = 0;
+    for (uint32_t v = 0u; v < vocab_size; ++v) {
+        if (probs[v] <= 0.0f) continue;
+        chosen = (int32_t)v;
+        cum += (double)probs[v];
+        if (u < cum) break;
+    }
+    free(probs);
+    return chosen;
 }
 
 int lfm3_lm_head(const lfm3_model_t *m, const float *h_norm_mk, float *out_logits_mv, uint32_t M) {

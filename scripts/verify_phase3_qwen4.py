@@ -434,25 +434,41 @@ def main():
         export_model(f32_path, False)
         export_model(hx4_path, True)
 
-        def run_c(hxr_path: str, budget_mb: int):
-            dump = hxr_path + ".logits.bin"
+        def run_c(hxr_path: str, budget_mb: int, use_ring: bool = False, toks=None):
+            dump = hxr_path + (".ring" if use_ring else ".cpu") + ".logits.bin"
+            tok_list = toks if toks is not None else prompt
             cmd = [
                 QWEN4_BIN, "--model", hxr_path, "--engram", engram_path,
-                "--tokens", ",".join(str(x) for x in prompt),
+                "--tokens", ",".join(str(x) for x in tok_list),
                 "--max-tokens", "6", "--ram-budget-mb", str(budget_mb),
-                "--dump-logits", dump, "--threads", "4", "--cpu",
+                "--dump-logits", dump, "--threads", "4",
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            env = os.environ.copy()
+            if use_ring:
+                env["HEXREX_FORCE_RING_LOOPBACK"] = "1"
+            else:
+                cmd.append("--cpu")
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env)
             lg = np.fromfile(dump, dtype=np.float32)
             m_rss = re.search(r"PeakRSS=([0-9.]+) MiB", res.stderr)
+            m_ring = re.search(r"ring_ops=([0-9]+)", res.stderr)
+            m_hmx32 = re.search(r"gdn_hmx32=([0-9]+)", res.stderr)
+            m_grp = re.search(r"moe_grp=([0-9]+)", res.stderr)
+            m_exec = re.search(r"expert_exec=([0-9]+)", res.stderr)
+            m_toks = re.search(r"TOKENS:([0-9,]+)", res.stdout)
             rss = float(m_rss.group(1)) if m_rss else 9999.0
-            return lg, rss, res.stderr.strip()
+            ring_ops = int(m_ring.group(1)) if m_ring else 0
+            hmx32 = int(m_hmx32.group(1)) if m_hmx32 else 0
+            moe_grp = int(m_grp.group(1)) if m_grp else 0
+            exp_exec = int(m_exec.group(1)) if m_exec else 0
+            gen_toks = m_toks.group(1) if m_toks else ""
+            return lg, rss, ring_ops, hmx32, moe_grp, exp_exec, gen_toks, res.stderr.strip()
 
         def cosine(a, b):
             a64, b64 = a.astype(np.float64), b.astype(np.float64)
             return float(np.dot(a64, b64) / (np.linalg.norm(a64) * np.linalg.norm(b64) + 1e-12))
 
-        lg_f32, rss_f32, err_f32 = run_c(f32_path, 4)
+        lg_f32, rss_f32, _, _, _, _, toks_f32_cpu, err_f32 = run_c(f32_path, 4, use_ring=False)
         cos_f32 = cosine(ref_logits, lg_f32)
         max_err_f32 = float(np.max(np.abs(ref_logits - lg_f32)))
         top1_f32 = (int(np.argmax(ref_logits)) == int(np.argmax(lg_f32)))
@@ -461,7 +477,7 @@ def main():
         print(f"Logits cosine sim:  {cos_f32:.6f} (gate >= 0.9999) | max_abs_err={max_err_f32:.6f}")
         print(f"Top-1 exact match:  {top1_f32} | Peak RSS={rss_f32:.2f} MiB (4.00 GiB Engram streamed from UFS!)")
 
-        lg_hx4, rss_hx4, err_hx4 = run_c(hx4_path, 4)
+        lg_hx4, rss_hx4, _, _, _, _, toks_hx4_cpu, err_hx4 = run_c(hx4_path, 4, use_ring=False)
         cos_hx4 = cosine(ref_logits, lg_hx4)
         top1_hx4 = (int(np.argmax(ref_logits)) == int(np.argmax(lg_hx4)))
         print("\n--- [GATE 3B: Qwen4-35B-A3B HX4_V81 4-bit + Bounded-RAM UFS Streaming] ---")
@@ -469,7 +485,112 @@ def main():
         print(f"Logits cosine sim:  {cos_hx4:.6f} (gate >= 0.990)")
         print(f"Top-1 exact match:  {top1_hx4} | Peak RSS={rss_hx4:.2f} MiB (strictly << 6144 MiB Fold8 ceiling!)")
 
-    ok = (cos_f32 >= 0.9999) and top1_f32 and (cos_hx4 >= 0.990) and (rss_hx4 < 512.0)
+        lg_ring, rss_ring, ring_ops, _, grp_ring, exec_ring, toks_ring, err_ring = run_c(hx4_path, 4, use_ring=True)
+        cos_ring = cosine(ref_logits, lg_ring)
+        cos_ring_vs_cpu = cosine(lg_hx4, lg_ring)
+        toks_ring_match = (toks_ring == toks_hx4_cpu)
+        print("\n--- [GATE 3C: Qwen4-35B-A3B HX4_V81 Live DSP SPSC Ring + NPU Top-K + MoE Grouping] ---")
+        print(err_ring)
+        print(f"Logits cos vs PyTorch: {cos_ring:.6f} | cos vs CPU: {cos_ring_vs_cpu:.6f} | ring_ops={ring_ops}")
+        print(f"Zero-DRAM NPU Top-K 6-tok match: {toks_ring_match} ({toks_ring}) | moe_grp={grp_ring} < expert_exec={exec_ring}")
+
+        # Gate 3D: Live HEXREX_OP_GDN_HMX_CHUNK (C=32, gdn_head_dim=128) + MoE Unique-Expert Grouping!
+        cfg32 = dict(
+            vocab=128, H=128, L=2, layer_types=[0, 1],
+            hc_count=4, gdn_kh=1, gdn_vh=2, gdn_d=128, conv_k=4,
+            attn_heads=2, attn_kv_heads=1, attn_head_dim=64,
+            num_experts=32, top_k=4, moe_inter=64,
+            eps=1e-6, rope_theta=10000000.0, partial_rotary=0.25,
+        )
+        H32, S32, E32, I32 = cfg32["H"], cfg32["hc_count"], cfg32["num_experts"], cfg32["moe_inter"]
+        kd32, vd32 = cfg32["gdn_kh"] * cfg32["gdn_d"], cfg32["gdn_vh"] * cfg32["gdn_d"]
+        qkv32 = 2 * kd32 + vd32
+        W32 = {
+            "model.embed_tokens.weight": torch.randn(cfg32["vocab"], H32) * 0.4,
+            "lm_head.weight": torch.randn(cfg32["vocab"], H32) * 0.1,
+            "model.norm.weight": torch.ones(H32),
+        }
+        for l in range(cfg32["L"]):
+            p = f"model.layers.{l}."
+            W32[p + "mhc_op.pre"] = torch.randn(S32) * 0.1
+            W32[p + "mhc_op.post"] = torch.full((S32,), -1.5) + torch.randn(S32) * 0.1
+            W32[p + "mhc_op.res"] = torch.eye(S32) * 3.0 + torch.randn(S32, S32) * 0.1
+            W32[p + "mhc_moe.pre"] = torch.randn(S32) * 0.1
+            W32[p + "mhc_moe.post"] = torch.full((S32,), -1.5) + torch.randn(S32) * 0.1
+            W32[p + "mhc_moe.res"] = torch.eye(S32) * 3.0 + torch.randn(S32, S32) * 0.1
+            W32[p + "input_layernorm.weight"] = torch.ones(H32)
+            W32[p + "post_attention_layernorm.weight"] = torch.ones(H32)
+            if cfg32["layer_types"][l] == 0:
+                W32[p + "linear_attn.in_proj_qkv.weight"] = torch.randn(qkv32, H32) * 0.05
+                W32[p + "linear_attn.in_proj_z.weight"] = torch.randn(vd32, H32) * 0.05
+                W32[p + "linear_attn.in_proj_ba.weight"] = torch.randn(cfg32["gdn_vh"] * 2, H32) * 0.1
+                W32[p + "linear_attn.conv1d.weight"] = torch.randn(qkv32, cfg32["conv_k"]) * 0.2
+                W32[p + "linear_attn.A_log"] = torch.randn(cfg32["gdn_vh"]) * 0.3 - 1.0
+                W32[p + "linear_attn.dt_bias"] = torch.randn(cfg32["gdn_vh"]) * 0.1
+                W32[p + "linear_attn.norm.weight"] = torch.ones(cfg32["gdn_d"])
+                W32[p + "linear_attn.out_proj.weight"] = torch.randn(H32, vd32) * 0.04
+            else:
+                qd32 = cfg32["attn_heads"] * cfg32["attn_head_dim"]
+                kvd32 = cfg32["attn_kv_heads"] * cfg32["attn_head_dim"]
+                W32[p + "self_attn.q_proj.weight"] = torch.randn(qd32, H32) * 0.06
+                W32[p + "self_attn.k_proj.weight"] = torch.randn(kvd32, H32) * 0.06
+                W32[p + "self_attn.v_proj.weight"] = torch.randn(kvd32, H32) * 0.06
+                W32[p + "self_attn.o_proj.weight"] = torch.randn(H32, qd32) * 0.04
+                W32[p + "self_attn.q_norm.weight"] = torch.ones(cfg32["attn_head_dim"])
+                W32[p + "self_attn.k_norm.weight"] = torch.ones(cfg32["attn_head_dim"])
+            W32[p + "mlp.gate.weight"] = torch.randn(E32, H32) * 1.0
+            W32[p + "mlp.shared_expert.w1.weight"] = torch.randn(I32, H32) * 0.06
+            W32[p + "mlp.shared_expert.w3.weight"] = torch.randn(I32, H32) * 0.06
+            W32[p + "mlp.shared_expert.w2.weight"] = torch.randn(H32, I32) * 0.04
+            W32[p + "mlp.shared_expert_gate.weight"] = torch.randn(H32) * 0.1
+            W32[p + "mlp.experts"] = [(torch.randn(I32, H32)*0.06, torch.randn(I32, H32)*0.06, torch.randn(H32, I32)*0.04) for _ in range(E32)]
+
+        prompt36 = [(i * 7 + 3) % cfg32["vocab"] for i in range(36)]
+        ref36 = run_pytorch_qwen4(cfg32, W32, prompt36, lambda a, b, c: np.zeros(H32, dtype=np.float32))
+        c32_path = os.path.join(td, "qwen4_c32_f32.hxr")
+        t32 = []
+        for k, v in W32.items():
+            if k.endswith("mlp.experts"):
+                slabs = bytearray()
+                for w1, w3, w2 in v:
+                    slabs += w1.numpy().astype(np.float32).tobytes()
+                    slabs += w3.numpy().astype(np.float32).tobytes()
+                    slabs += w2.numpy().astype(np.float32).tobytes()
+                t32.append((k + ".slabs", HXR_DTYPE_F32, (E32, 3), bytes(slabs)))
+            else:
+                arr = v.numpy().astype(np.float32)
+                t32.append((k, HXR_DTYPE_F32, arr.shape, arr.tobytes()))
+        write_hxr(c32_path, cfg32, t32)
+        dump36 = c32_path + ".logits.bin"
+        env_r = os.environ.copy()
+        env_r["HEXREX_FORCE_RING_LOOPBACK"] = "1"
+        res36 = subprocess.run(
+            [QWEN4_BIN, "--model", c32_path, "--tokens", ",".join(str(x) for x in prompt36),
+             "--max-tokens", "4", "--ram-budget-mb", "4", "--dump-logits", dump36, "--threads", "4"],
+            capture_output=True, text=True, check=True, env=env_r,
+        )
+        lg36 = np.fromfile(dump36, dtype=np.float32)
+        cos36 = cosine(ref36, lg36)
+        top1_36 = (int(np.argmax(ref36)) == int(np.argmax(lg36)))
+        m_hmx32 = re.search(r"gdn_hmx32=([0-9]+)", res36.stderr)
+        m_grp36 = re.search(r"moe_grp=([0-9]+)", res36.stderr)
+        m_exec36 = re.search(r"expert_exec=([0-9]+)", res36.stderr)
+        m_ring36 = re.search(r"ring_ops=([0-9]+)", res36.stderr)
+        hmx32_cnt = int(m_hmx32.group(1)) if m_hmx32 else 0
+        grp36 = int(m_grp36.group(1)) if m_grp36 else 0
+        exec36 = int(m_exec36.group(1)) if m_exec36 else 0
+        ring36 = int(m_ring36.group(1)) if m_ring36 else 0
+        print("\n--- [GATE 3D: Live HEXREX_OP_GDN_HMX_CHUNK (C=32, D=128) + MoE Unique-Expert Grouping] ---")
+        print(res36.stderr.strip())
+        print(f"36-tok prefill cosine vs PyTorch: {cos36:.6f} (gate >= 0.999) | top1={top1_36}")
+        print(f"gdn_hmx32={hmx32_cnt} (>0) | moe_grp={grp36} < expert_exec={exec36} | ring_ops={ring36}")
+
+    ok = (
+        (cos_f32 >= 0.9999) and top1_f32
+        and (cos_hx4 >= 0.990) and (rss_hx4 < 512.0)
+        and (cos_ring >= 0.990) and (cos_ring_vs_cpu >= 0.9999) and (ring_ops > 0) and toks_ring_match
+        and (cos36 >= 0.999) and top1_36 and (hmx32_cnt > 0) and (grp36 < exec36) and (ring36 > 0)
+    )
     print("\n=========================================================================")
     print("PHASE 3 GATE RESULT:", "PASS!" if ok else "FAIL!")
     print("=========================================================================")

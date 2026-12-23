@@ -31,6 +31,7 @@
 #include "hexrex_dsp_pool.h"
 
 extern void hexrex_v81_set_active_pool(hexrex_dsp_pool_t *pool);
+extern void hexrex_v81_set_hmx_active(int active);
 
 extern int hexrex_v81_matmul_fp16_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *a_fp16, const uint16_t *b_kn_fp16,
                                       uint16_t *c_fp16, uint32_t M, uint32_t N, uint32_t K);
@@ -38,10 +39,21 @@ extern int hexrex_v81_matmul_fp16_hmx(const hexrex_vtcm_t *vtcm, const uint16_t 
 extern int hexrex_v81_matmul_hx4_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *a_fp16, const hx4_v81_tile_t *w_hx4,
                                      float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
 
+extern int hexrex_v81_linear_f16_f32_hmx(const hexrex_vtcm_t *vtcm, const float *x_f32, const uint16_t *w_f16,
+                                         float *y_f32, uint32_t M, uint32_t N, uint32_t K);
+
+extern int hexrex_v81_matmul_hx2_f32_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx2_v81_tile_t *w_hx2,
+                                         float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
+
 extern int hexrex_v81_moe_vtcm_fused_expert(const hexrex_vtcm_t *vtcm, const float *x_in_f32,
                                             const hx4_v81_tile_t *w_gate_hx4, const hx4_v81_tile_t *w_up_hx4,
                                             const hx4_v81_tile_t *w_down_hx4, float router_weight,
                                             float *y_accum_vtcm_f32, uint32_t H, uint32_t I);
+
+extern int hexrex_v81_moe_vtcm_fused_expert_hx2(const hexrex_vtcm_t *vtcm, const float *x_in_f32,
+                                                const hx2_v81_tile_t *w_gate_hx2, const hx2_v81_tile_t *w_up_hx2,
+                                                const hx2_v81_tile_t *w_down_hx2, float router_weight,
+                                                float *y_accum_f32, uint32_t H, uint32_t I);
 
 extern int hexrex_v81_gdn_hmx_chunk32(const hexrex_vtcm_t *vtcm, const uint16_t *q_fp16, const uint16_t *k_fp16,
                                       const uint16_t *v_fp16, const float *decay_g, const float *beta, float *state_f32,
@@ -58,6 +70,10 @@ extern int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t 
                                    uint32_t cur_pos, uint32_t pos0, uint32_t flags);
 
 extern int hexrex_v81_gdn_step_hvx(const hexrex_gdn_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M);
+
+extern int hexrex_v81_lm_head_topk_hvx(const hexrex_vtcm_t *vtcm, const float *x_f32, const void *w_ptr, void *c_out,
+                                       hexrex_topk_row_t *d_topk_out, uint32_t M, uint32_t V, uint32_t K,
+                                       uint32_t k_top, uint32_t flags);
 
 static uint32_t rng_state = 0x12345678u;
 static float rand_sym(float scale) {
@@ -113,6 +129,64 @@ static void dequant_hx4_ref(float *w_nk, const hx4_v81_tile_t *tiles, uint32_t N
                     uint8_t b = t->qs[kp * 32u + n];
                     row[2u * kp + 0u] = (float)((int)(b & 0x0Fu) - 8) * sc;
                     row[2u * kp + 1u] = (float)((int)(b >> 4) - 8) * sc;
+                }
+            }
+        }
+    }
+}
+
+static void pack_hx2_ref(hx2_v81_tile_t *out, const float *w_nk, uint32_t N, uint32_t K) {
+    const uint32_t n_ntiles = N >> 5;
+    const uint32_t n_ktiles = K >> 5;
+    for (uint32_t nt = 0u; nt < n_ntiles; ++nt) {
+        for (uint32_t kt = 0u; kt < n_ktiles; ++kt) {
+            hx2_v81_tile_t *t = &out[(size_t)nt * n_ktiles + kt];
+            memset(t, 0, sizeof(*t));
+            for (uint32_t n = 0u; n < 32u; ++n) {
+                const float *row = w_nk + (size_t)(nt * 32u + n) * K + kt * 32u;
+                float lo = row[0], hi = row[0];
+                for (uint32_t k = 1u; k < 32u; ++k) {
+                    if (row[k] < lo) lo = row[k];
+                    if (row[k] > hi) hi = row[k];
+                }
+                float sc = (hi - lo > 1e-12f) ? ((hi - lo) / 3.0f) : 0.0f;
+                uint16_t mn_hf = hexrex_f32_to_fp16(lo);
+                uint16_t sc_hf = hexrex_f32_to_fp16(sc);
+                t->mins[n] = mn_hf;
+                t->scales[n] = sc_hf;
+                float mn_eff = hexrex_fp16_to_f32(mn_hf);
+                float sc_eff = hexrex_fp16_to_f32(sc_hf);
+                float inv_sc = (sc_eff > 1e-12f) ? (1.0f / sc_eff) : 0.0f;
+                for (uint32_t kq = 0u; kq < 8u; ++kq) {
+                    uint8_t packed = 0u;
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        int q = (int)lrintf((row[kq * 4u + j] - mn_eff) * inv_sc);
+                        if (q < 0) q = 0;
+                        if (q > 3) q = 3;
+                        packed |= (uint8_t)((uint32_t)q << (j * 2u));
+                    }
+                    t->qs[kq * 32u + n] = packed;
+                }
+            }
+        }
+    }
+}
+
+static void dequant_hx2_ref(float *w_nk, const hx2_v81_tile_t *tiles, uint32_t N, uint32_t K) {
+    const uint32_t n_ntiles = N >> 5;
+    const uint32_t n_ktiles = K >> 5;
+    for (uint32_t nt = 0u; nt < n_ntiles; ++nt) {
+        for (uint32_t kt = 0u; kt < n_ktiles; ++kt) {
+            const hx2_v81_tile_t *t = &tiles[(size_t)nt * n_ktiles + kt];
+            for (uint32_t n = 0u; n < 32u; ++n) {
+                float mn = hexrex_fp16_to_f32(t->mins[n]);
+                float sc = hexrex_fp16_to_f32(t->scales[n]);
+                float *row = w_nk + (size_t)(nt * 32u + n) * K + kt * 32u;
+                for (uint32_t kq = 0u; kq < 8u; ++kq) {
+                    uint8_t b = t->qs[kq * 32u + n];
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        row[kq * 4u + j] = mn + sc * (float)((b >> (j * 2u)) & 3u);
+                    }
                 }
             }
         }
@@ -192,6 +266,7 @@ int main(void) {
 
     int hmx_rc = qurt_hmx_lock();
     int hmx_ok = (hmx_rc == QURT_EOK);
+    hexrex_v81_set_hmx_active(hmx_ok);
     if (hmx_ok) {
         printf("[HW]  qurt_hmx_lock() SUCCEEDED (Hexagon HMX v3 systolic unit active)\n");
     } else {
@@ -1065,6 +1140,192 @@ int main(void) {
                 if (rc != 0 || max_dc_err > 1e-5f || max_sc_err > 1e-5f || max_mf_err > 1e-4f) {
                     printf("[FAIL] V81-HVX DConv2 / ShortConv7Tree / MoE_F32 failed!\n");
                     return 9;
+                }
+            }
+
+            /* 10. Step-1 New Kernels Gate:
+             *   10A: HMX FP16 Linear + Hybrid 6x HVX Tail (M=33 -> 32 HMX + 1 HVX!)
+             *   10B: HX2_V81 2-bit MatMul (M=32 HMX & M=1 6x HVX) + VTCM-Fused MoE HX2
+             *   10C: NPU-Resident Zero-DRAM LM_HEAD_TOPK (FP16, HX4, HX2) */
+            {
+                /* 10A: FP16 Linear M=33 (32 HMX rows + 1 HVX tail row!), K=128, N=64 */
+                const uint32_t M16 = 33u, K16 = 128u, N16 = 64u;
+                static float x16[33u * 128u] __attribute__((aligned(128)));
+                static uint16_t w16[64u * 128u] __attribute__((aligned(128)));
+                static float y16[33u * 64u] __attribute__((aligned(128)));
+                for (uint32_t i = 0u; i < M16 * K16; ++i) x16[i] = rand_sym(0.5f);
+                for (uint32_t i = 0u; i < N16 * K16; ++i) w16[i] = hexrex_f32_to_fp16(rand_sym(0.3f));
+
+                uint64_t f0 = qurt_get_core_pcycles();
+                rc = hexrex_v81_linear_f16_f32_hmx(&vtcm, x16, w16, y16, M16, N16, K16);
+                uint64_t f1 = qurt_get_core_pcycles();
+
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (uint32_t m = 0u; m < M16; ++m) {
+                    for (uint32_t n = 0u; n < N16; ++n) {
+                        float ref = 0.0f;
+                        for (uint32_t k = 0u; k < K16; ++k) {
+                            ref += x16[m * K16 + k] * hexrex_fp16_to_f32(w16[n * K16 + k]);
+                        }
+                        float g = y16[m * N16 + n];
+                        dot += (double)g * ref;
+                        na += (double)g * g;
+                        nb += (double)ref * ref;
+                    }
+                }
+                double cos_f16 = dot / (sqrt(na) * sqrt(nb) + 1e-12);
+                printf("[V81-F16-HYBRID]  M=33 (32 HMX + 1 HVX) 33x128x64: pcycles=%llu cos=%.6f\n",
+                       (unsigned long long)(f1 - f0), cos_f16);
+                if (rc != 0 || !(cos_f16 >= 0.9999)) {
+                    printf("[FAIL] V81 FP16 Hybrid HMX+HVX linear failed!\n");
+                    return 10;
+                }
+
+                /* 10B: HX2_V81 2-bit MatMul (M=32 & M=1) + VTCM-Fused MoE HX2 (H=128, I=64) */
+                const uint32_t M2 = 32u, K2 = 128u, N2 = 64u;
+                static float w2_f[64u * 128u], w2_dq[64u * 128u], c2_m32[32u * 64u], c2_m1[64u];
+                static hx2_v81_tile_t w2_q[(64u / 32u) * (128u / 32u)] __attribute__((aligned(128)));
+                for (uint32_t i = 0u; i < N2 * K2; ++i) w2_f[i] = rand_sym(0.5f);
+                pack_hx2_ref(w2_q, w2_f, N2, K2);
+                dequant_hx2_ref(w2_dq, w2_q, N2, K2);
+
+                uint64_t h2_0 = qurt_get_core_pcycles();
+                rc = hexrex_v81_matmul_hx2_f32_hmx(&vtcm, x16, w2_q, c2_m32, M2, N2, K2);
+                uint64_t h2_1 = qurt_get_core_pcycles();
+                rc |= hexrex_v81_matmul_hx2_f32_hmx(&vtcm, x16, w2_q, c2_m1, 1u, N2, K2);
+
+                double d32 = 0.0, a32 = 0.0, b32 = 0.0, d1 = 0.0, a1 = 0.0, b1 = 0.0;
+                for (uint32_t m = 0u; m < M2; ++m) {
+                    for (uint32_t n = 0u; n < N2; ++n) {
+                        float ref = 0.0f;
+                        for (uint32_t k = 0u; k < K2; ++k) ref += x16[m * K2 + k] * w2_dq[n * K2 + k];
+                        float g = c2_m32[m * N2 + n];
+                        d32 += (double)g * ref;
+                        a32 += (double)g * g;
+                        b32 += (double)ref * ref;
+                        if (m == 0u) {
+                            float g1 = c2_m1[n];
+                            d1 += (double)g1 * ref;
+                            a1 += (double)g1 * g1;
+                            b1 += (double)ref * ref;
+                        }
+                    }
+                }
+                double cos_hx2_32 = d32 / (sqrt(a32) * sqrt(b32) + 1e-12);
+                double cos_hx2_1 = d1 / (sqrt(a1) * sqrt(b1) + 1e-12);
+
+                /* VTCM-Fused MoE HX2 (H=128, I=64) */
+                static float mg2_f[64u * 128u], mu2_f[64u * 128u], md2_f[128u * 64u];
+                static float mg2_dq[64u * 128u], mu2_dq[64u * 128u], md2_dq[128u * 64u];
+                static hx2_v81_tile_t mg2_q[(64u / 32u) * (128u / 32u)] __attribute__((aligned(128)));
+                static hx2_v81_tile_t mu2_q[(64u / 32u) * (128u / 32u)] __attribute__((aligned(128)));
+                static hx2_v81_tile_t md2_q[(128u / 32u) * (64u / 32u)] __attribute__((aligned(128)));
+                static float my2_out[128u] __attribute__((aligned(128)));
+                for (uint32_t i = 0u; i < 64u * 128u; ++i) {
+                    mg2_f[i] = rand_sym(0.4f);
+                    mu2_f[i] = rand_sym(0.4f);
+                    md2_f[i] = rand_sym(0.4f);
+                }
+                pack_hx2_ref(mg2_q, mg2_f, 64u, 128u);
+                dequant_hx2_ref(mg2_dq, mg2_q, 64u, 128u);
+                pack_hx2_ref(mu2_q, mu2_f, 64u, 128u);
+                dequant_hx2_ref(mu2_dq, mu2_q, 64u, 128u);
+                pack_hx2_ref(md2_q, md2_f, 128u, 64u);
+                dequant_hx2_ref(md2_dq, md2_q, 128u, 64u);
+                memset(my2_out, 0, sizeof(my2_out));
+                rc |= hexrex_v81_moe_vtcm_fused_expert_hx2(&vtcm, x16, mg2_q, mu2_q, md2_q, 0.5f, my2_out, 128u, 64u);
+
+                float mid2[64u];
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    float g = 0.0f, u = 0.0f;
+                    for (uint32_t h = 0u; h < 128u; ++h) {
+                        g += x16[h] * mg2_dq[i * 128u + h];
+                        u += x16[h] * mu2_dq[i * 128u + h];
+                    }
+                    mid2[i] = (g / (1.0f + expf(-g))) * u;
+                }
+                double dm = 0.0, am = 0.0, bm = 0.0;
+                for (uint32_t h = 0u; h < 128u; ++h) {
+                    float r = 0.0f;
+                    for (uint32_t i = 0u; i < 64u; ++i) r += mid2[i] * md2_dq[h * 64u + i];
+                    r *= 0.5f;
+                    dm += (double)my2_out[h] * r;
+                    am += (double)my2_out[h] * my2_out[h];
+                    bm += (double)r * r;
+                }
+                double cos_moe_hx2 = dm / (sqrt(am) * sqrt(bm) + 1e-12);
+                printf("[V81-HX2-2BIT]    M=32 cyc=%llu cos32=%.6f cos1=%.6f MoE_HX2_cos=%.6f\n",
+                       (unsigned long long)(h2_1 - h2_0), cos_hx2_32, cos_hx2_1, cos_moe_hx2);
+                if (rc != 0 || !(cos_hx2_32 >= 0.9995) || !(cos_hx2_1 >= 0.9995) || !(cos_moe_hx2 >= 0.9995)) {
+                    printf("[FAIL] V81 HX2_V81 MatMul / VTCM MoE parity failed!\n");
+                    return 10;
+                }
+
+                /* 10C: NPU-Resident Zero-DRAM LM_HEAD_TOPK (M=4, V=256, K=64, k_top=16) across FP16/HX4/HX2 */
+                const uint32_t ML = 4u, VL = 256u, KL = 64u, KTOP = 16u;
+                static float xl[4u * 64u] __attribute__((aligned(128)));
+                static float wl_f[256u * 64u], wl4_dq[256u * 64u], wl2_dq[256u * 64u];
+                static uint16_t wl_16[256u * 64u] __attribute__((aligned(128)));
+                static hx4_v81_tile_t wl_hx4[(256u / 32u) * (64u / 32u)] __attribute__((aligned(128)));
+                static hx2_v81_tile_t wl_hx2[(256u / 32u) * (64u / 32u)] __attribute__((aligned(128)));
+                static hexrex_topk_row_t tk_16[4u], tk_4[4u], tk_2[4u];
+                for (uint32_t i = 0u; i < ML * KL; ++i) xl[i] = rand_sym(0.6f);
+                for (uint32_t i = 0u; i < VL * KL; ++i) {
+                    wl_f[i] = rand_sym(0.35f);
+                    wl_16[i] = hexrex_f32_to_fp16(wl_f[i]);
+                }
+                pack_hx4_ref(wl_hx4, wl_f, VL, KL);
+                dequant_hx4_ref(wl4_dq, wl_hx4, VL, KL);
+                pack_hx2_ref(wl_hx2, wl_f, VL, KL);
+                dequant_hx2_ref(wl2_dq, wl_hx2, VL, KL);
+
+                uint64_t l0 = qurt_get_core_pcycles();
+                rc = hexrex_v81_lm_head_topk_hvx(&vtcm, xl, wl_16, tk_16, NULL, ML, VL, KL, KTOP,
+                                                 HEXREX_FLAG_LM_TOPK_ONLY);
+                uint64_t l1 = qurt_get_core_pcycles();
+                rc |= hexrex_v81_lm_head_topk_hvx(&vtcm, xl, wl_hx4, tk_4, NULL, ML, VL, KL, KTOP,
+                                                  HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_WGT_HX4);
+                rc |= hexrex_v81_lm_head_topk_hvx(&vtcm, xl, wl_hx2, tk_2, NULL, ML, VL, KL, KTOP,
+                                                  HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_WGT_HX2);
+
+                int top1_ok = 1;
+                for (uint32_t m = 0u; m < ML; ++m) {
+                    int32_t b16 = 0, b4 = 0, b2 = 0;
+                    float v16 = -1e30f, v4 = -1e30f, v2 = -1e30f;
+                    for (uint32_t v = 0u; v < VL; ++v) {
+                        float s16 = 0.0f, s4 = 0.0f, s2 = 0.0f;
+                        for (uint32_t k = 0u; k < KL; ++k) {
+                            float xk = xl[m * KL + k];
+                            s16 += xk * hexrex_fp16_to_f32(wl_16[v * KL + k]);
+                            s4 += xk * wl4_dq[v * KL + k];
+                            s2 += xk * wl2_dq[v * KL + k];
+                        }
+                        if (s16 > v16) {
+                            v16 = s16;
+                            b16 = (int32_t)v;
+                        }
+                        if (s4 > v4) {
+                            v4 = s4;
+                            b4 = (int32_t)v;
+                        }
+                        if (s2 > v2) {
+                            v2 = s2;
+                            b2 = (int32_t)v;
+                        }
+                    }
+                    if (tk_16[m].ids[0] != b16 || tk_4[m].ids[0] != b4 || tk_2[m].ids[0] != b2) top1_ok = 0;
+                    for (uint32_t j = 1u; j < KTOP; ++j) {
+                        if (tk_16[m].vals[j] > tk_16[m].vals[j - 1u] || tk_4[m].vals[j] > tk_4[m].vals[j - 1u] ||
+                            tk_2[m].vals[j] > tk_2[m].vals[j - 1u]) {
+                            top1_ok = 0;
+                        }
+                    }
+                }
+                printf("[V81-LM-TOPK]     M=4 V=256 K=64 (FP16/HX4/HX2) Top-16: cyc=%llu top1+sorted=%s\n",
+                       (unsigned long long)(l1 - l0), top1_ok ? "EXACT" : "FAIL");
+                if (rc != 0 || !top1_ok) {
+                    printf("[FAIL] V81 NPU LM_HEAD_TOPK failed!\n");
+                    return 10;
                 }
             }
         }

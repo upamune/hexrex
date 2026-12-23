@@ -37,6 +37,7 @@
 #include "hexrex_dsp_pool.h"
 
 extern void hexrex_v81_set_active_pool(hexrex_dsp_pool_t *pool);
+extern void hexrex_v81_set_hmx_active(int active);
 
 extern int hexrex_v81_matmul_fp16_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *a_fp16, const uint16_t *b_kn_fp16,
                                       uint16_t *c_fp16, uint32_t M, uint32_t N, uint32_t K);
@@ -47,8 +48,14 @@ extern int hexrex_v81_matmul_hx4_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *
 extern int hexrex_v81_matmul_hx4_f32_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
                                          float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
 
+extern int hexrex_v81_matmul_hx2_f32_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx2_v81_tile_t *w_hx2,
+                                         float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
+
 extern int hexrex_v81_linear_f16_f32_hvx(const float *x_f32, const uint16_t *w_f16, float *y_f32, uint32_t M,
                                          uint32_t N, uint32_t K);
+
+extern int hexrex_v81_linear_f16_f32_hmx(const hexrex_vtcm_t *vtcm, const float *x_f32, const uint16_t *w_f16,
+                                         float *y_f32, uint32_t M, uint32_t N, uint32_t K);
 
 extern int hexrex_v81_linear_f32_f32_hvx(const float *x_f32, const float *w_f32, float *y_f32, uint32_t M, uint32_t N,
                                          uint32_t K);
@@ -57,6 +64,11 @@ extern int hexrex_v81_moe_vtcm_fused_expert(const hexrex_vtcm_t *vtcm, const flo
                                             const hx4_v81_tile_t *w_gate_hx4, const hx4_v81_tile_t *w_up_hx4,
                                             const hx4_v81_tile_t *w_down_hx4, float router_weight,
                                             float *y_accum_vtcm_f32, uint32_t H, uint32_t I);
+
+extern int hexrex_v81_moe_vtcm_fused_expert_hx2(const hexrex_vtcm_t *vtcm, const float *x_in_f32,
+                                                const hx2_v81_tile_t *w_gate_hx2, const hx2_v81_tile_t *w_up_hx2,
+                                                const hx2_v81_tile_t *w_down_hx2, float router_weight,
+                                                float *y_accum_f32, uint32_t H, uint32_t I);
 
 extern int hexrex_v81_moe_vtcm_fused_expert_f32(const hexrex_vtcm_t *vtcm, const float *x_in_f32,
                                                 const float *w_gate_f32, const float *w_up_f32, const float *w_down_f32,
@@ -70,6 +82,10 @@ extern int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t 
                                    uint32_t cur_pos, uint32_t pos0, uint32_t flags);
 
 extern int hexrex_v81_gdn_step_hvx(const hexrex_gdn_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M);
+
+extern int hexrex_v81_lm_head_topk_hvx(const hexrex_vtcm_t *vtcm, const float *x_f32, const void *w_ptr, void *c_out,
+                                       hexrex_topk_row_t *d_topk_out, uint32_t M, uint32_t V, uint32_t K,
+                                       uint32_t k_top, uint32_t flags);
 
 typedef struct {
     void *power_ctx;
@@ -110,10 +126,12 @@ static int skel_coproc_acquire(const hexrex_skel_ctx_t *ctx, skel_coproc_guard_t
             return HEXREX_ERR_HMX;
         }
     }
+    hexrex_v81_set_hmx_active(g->hmx_mode != 0);
     return HEXREX_OK;
 }
 
 static void skel_coproc_release(const hexrex_skel_ctx_t *ctx, skel_coproc_guard_t *g) {
+    hexrex_v81_set_hmx_active(0);
     if (g->hmx_mode == 2) {
         HAP_compute_res_hmx_unlock(ctx->vtcm.ctx_handle);
     } else if (g->hmx_mode == 1) {
@@ -437,9 +455,9 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         break;
     }
     case HEXREX_OP_LINEAR_F16_HVX:
-        rc =
-            hexrex_v81_linear_f16_f32_hvx((const float *)(acts_base + cmd->a_va), (const uint16_t *)(w_eff + cmd->b_va),
-                                          (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+        rc = hexrex_v81_linear_f16_f32_hmx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
+                                           (const uint16_t *)(w_eff + cmd->b_va), (float *)(acts_base + cmd->c_va),
+                                           cmd->m, cmd->n, cmd->k);
         break;
     case HEXREX_OP_LINEAR_F32_HVX:
         rc = hexrex_v81_linear_f32_f32_hvx((const float *)(acts_base + cmd->a_va), (const float *)(w_eff + cmd->b_va),
@@ -483,6 +501,11 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
                 &ctx->vtcm, (const float *)(acts_base + cmd->a_va), (const float *)(w_eff + cmd->b_va),
                 (const float *)(w_eff + cmd->d_va), (const float *)(w_eff + cmd->e_va), cmd->fparam0, y_acc, cmd->k,
                 cmd->n);
+        } else if (cmd->flags & HEXREX_FLAG_WGT_HX2) {
+            rc = hexrex_v81_moe_vtcm_fused_expert_hx2(
+                &ctx->vtcm, (const float *)(acts_base + cmd->a_va), (const hx2_v81_tile_t *)(w_eff + cmd->b_va),
+                (const hx2_v81_tile_t *)(w_eff + cmd->d_va), (const hx2_v81_tile_t *)(w_eff + cmd->e_va), cmd->fparam0,
+                y_acc, cmd->k, cmd->n);
         } else {
             rc = hexrex_v81_moe_vtcm_fused_expert(
                 &ctx->vtcm, (const float *)(acts_base + cmd->a_va), (const hx4_v81_tile_t *)(w_eff + cmd->b_va),
@@ -497,6 +520,19 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
             (const uint16_t *)(acts_base + cmd->d_va), (const float *)(acts_base + cmd->e_va),
             (const float *)(acts_base + cmd->e_va + 32u * sizeof(float)), (float *)(acts_base + cmd->c_va),
             (float *)(acts_base + cmd->c_va + 128u * 128u * sizeof(float)));
+        break;
+    case HEXREX_OP_LM_HEAD_TOPK_HVX: {
+        hexrex_topk_row_t *d_topk =
+            (cmd->flags & HEXREX_FLAG_LM_DUAL_OUT) ? (hexrex_topk_row_t *)(acts_base + cmd->d_va) : NULL;
+        rc = hexrex_v81_lm_head_topk_hvx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
+                                         (const void *)(w_eff + cmd->b_va), (void *)(acts_base + cmd->c_va), d_topk,
+                                         cmd->m, cmd->n, cmd->k, cmd->aux0, cmd->flags);
+        break;
+    }
+    case HEXREX_OP_MATMUL_HX2_HMX:
+        rc = hexrex_v81_matmul_hx2_f32_hmx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
+                                           (const hx2_v81_tile_t *)(w_eff + cmd->b_va),
+                                           (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
         break;
     default:
         rc = HEXREX_ERR_UNSUPP;
@@ -668,6 +704,10 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
             dispatch_cmd(ctx, &cmd, w_va, a_va, &cpl);
             if (a_va && a_bytes > 0u && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_FLUSH)) {
                 skel_cache_clean_range(a_va, a_bytes, cmd.c_va, cmd.sync_out_bytes, QURT_MEM_CACHE_FLUSH);
+                if (cmd.opcode == HEXREX_OP_LM_HEAD_TOPK_HVX && (cmd.flags & HEXREX_FLAG_LM_DUAL_OUT)) {
+                    skel_cache_clean_range(a_va, a_bytes, cmd.d_va, cmd.m * (uint32_t)sizeof(hexrex_topk_row_t),
+                                           QURT_MEM_CACHE_FLUSH);
+                }
             }
         }
 

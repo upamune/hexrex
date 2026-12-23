@@ -30,6 +30,7 @@ extern "C" {
 #define QWEN4_MAX_LAYERS     48u
 #define QWEN4_MAX_HC_STREAMS 4u
 #define QWEN4_MAX_TOP_K      8u
+#define QWEN4_PREFILL_CHUNK  32u
 
 typedef struct {
     uint8_t type; /* 0 = Gated DeltaNet (linear_attention), 1 = Full GQA Attention */
@@ -175,6 +176,13 @@ typedef struct {
     uint64_t off_engram_raw;
     uint64_t off_engram_k;
     uint64_t off_engram_v;
+    uint64_t off_gdn_c32_q;
+    uint64_t off_gdn_c32_k;
+    uint64_t off_gdn_c32_v;
+    uint64_t off_gdn_c32_gb;
+    uint64_t off_gdn_c32_so;
+    uint64_t off_topk;
+    uint64_t off_logits;
     uint64_t off_expert_slabs;
     uint64_t expert_slab_stride;
     uint64_t off_gdn_desc[QWEN4_MAX_LAYERS];
@@ -192,30 +200,39 @@ typedef struct {
     float *k_cache[QWEN4_MAX_LAYERS];
     float *v_cache[QWEN4_MAX_LAYERS];
 
-    /* Reusable scratch buffers (zero per-step mallocs; buf_u..buf_expert_slab carved from acts_arena!) */
-    float *buf_streams; /* [hc_count, H] */
-    float *buf_streams_tmp; /* [hc_count, H] */
-    float *buf_u; /* [H] */
-    float *buf_norm; /* [H] */
-    float *buf_y; /* [H] */
-    float *buf_qkv; /* [max(gdn_qkv, attn_q+2*kv)] */
-    float *buf_z; /* [val_dim] */
-    float *buf_ba; /* [val_heads * 2] */
-    float *buf_gdn_out; /* [val_dim] */
-    float *buf_attn_out; /* [attn_q] */
-    float *buf_router; /* [num_experts] */
-    float *buf_moe_acc; /* [H] */
-    float *buf_moe_h1; /* [moe_inter] */
-    float *buf_moe_h3; /* [moe_inter] */
-    float *buf_moe_out; /* [H] */
-    float *buf_engram_raw; /* [H] */
-    float *buf_engram_k; /* [H] */
-    float *buf_engram_v; /* [H] */
+    /* Reusable scratch buffers (sized for QWEN4_PREFILL_CHUNK = 32 rows; carved from acts_arena!) */
+    float *buf_streams; /* [32, hc_count, H] */
+    float *buf_streams_tmp; /* [32, hc_count, H] */
+    float *buf_u; /* [32, H] */
+    float *buf_norm; /* [32, H] */
+    float *buf_y; /* [32, H] */
+    float *buf_qkv; /* [32, max(gdn_qkv, attn_q+2*kv)] */
+    float *buf_z; /* [32, val_dim] */
+    float *buf_ba; /* [32, val_heads * 2] */
+    float *buf_gdn_out; /* [32, val_dim] */
+    float *buf_attn_out; /* [32, attn_q] */
+    float *buf_router; /* [32, num_experts] */
+    float *buf_moe_acc; /* [32, H] */
+    float *buf_moe_h1; /* [32, moe_inter] */
+    float *buf_moe_h3; /* [32, moe_inter] */
+    float *buf_moe_out; /* [32, H] */
+    float *buf_engram_raw; /* [32, H] */
+    float *buf_engram_k; /* [32, H] */
+    float *buf_engram_v; /* [32, H] */
+    uint16_t *buf_gdn_c32_q; /* [32, 128] FP16 for live HEXREX_OP_GDN_HMX_CHUNK */
+    uint16_t *buf_gdn_c32_k; /* [32, 128] FP16 */
+    uint16_t *buf_gdn_c32_v; /* [32, 128] FP16 */
+    float *buf_gdn_c32_gb; /* [64] decay_g[32] + beta[32] */
+    float *buf_gdn_c32_so; /* [128*128 + 32*128] state + out */
+    hexrex_topk_row_t *buf_topk; /* [1] zero-logits-DRAM NPU Top-K output */
+    float *buf_logits; /* [vocab_size] NPU full-logits output */
     uint8_t *buf_expert_slab; /* [QWEN4_MAX_TOP_K * expert_slab_stride] — UFS staging for VTCM MoE! */
 
-    /* Live MoE / UFS telemetry */
+    /* Live MoE / UFS / HMX Chunk-32 telemetry */
     uint64_t experts_executed;
     uint64_t engram_lookups;
+    uint64_t gdn_hmx_chunks;
+    uint64_t moe_grouped_fetches;
 } qwen4_state_t;
 
 int qwen4_model_load(qwen4_model_t *m, const char *hxr_path, const char *engram_hxen_path, /* Optional (NULL if none) */
@@ -228,10 +245,14 @@ int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_se
 void qwen4_state_reset(qwen4_state_t *st, const qwen4_model_t *m);
 void qwen4_state_free(qwen4_state_t *st);
 
-/* Forward a sequence of `M` tokens (Prefill or Decode M=1), updating Gated DeltaNet
- * recurrent states, Full Attention KV caches, and Engram trigram history.
+/* Forward a sequence of `M` tokens (Batched Prefill C=32 + HMX GDN Chunk-32 + MoE Expert Grouping,
+ * or M=1 Decode), updating Gated DeltaNet states, Full Attention KV caches, and Engram trigram history.
  * Writes last-token logits into `out_logits[vocab_size]` if non-NULL. */
 int qwen4_forward_seq(qwen4_model_t *m, qwen4_state_t *st, const int32_t *tokens, uint32_t M, float *out_logits);
+
+/* Zero-logits-DRAM NPU Top-K forward pass for greedy Qwen4 decode/prefill. */
+int qwen4_forward_seq_topk(qwen4_model_t *m, qwen4_state_t *st, const int32_t *tokens, uint32_t M, uint32_t k_top,
+                           hexrex_topk_row_t *out_topk);
 
 #ifdef __cplusplus
 }

@@ -31,6 +31,8 @@ typedef enum {
     HEXREX_OP_COMMIT_TREE_HVX = 16, /* O(1) DSP-side DFlash2 accepted tree path commit (Conv-7 & KV caches) */
     HEXREX_OP_BIND_ARENA = 17,      /* Dynamically bind DMA-BUF arena slot (0..3) on live ring worker */
     HEXREX_OP_UNBIND_ARENA = 18,    /* Dynamically unbind DMA-BUF arena slot (0..3) on live ring worker */
+    HEXREX_OP_LM_HEAD_TOPK_HVX = 19,/* NPU-resident lm_head (HMX/6xHVX) + fused argmax/Top-K (K<=16) or full logits */
+    HEXREX_OP_MATMUL_HX2_HMX = 20,  /* Phase 3: 3.00-bpw HX2_V81 2-bit tile unpack + HMX/6xHVX matmul/GEMV */
     HEXREX_OP_SHUTDOWN = 255
 } hexrex_dsp_op_t;
 
@@ -58,8 +60,22 @@ typedef enum {
 #define HEXREX_FLAG_ATTN_KV_ONLY      (1u << 16) /* K-norm + RoPE + KV write only (DFlash2 context append) */
 #define HEXREX_FLAG_ATTN_HAS_GATE     (1u << 17) /* Apply per-head sigmoid output gate (LFM3 attention) */
 #define HEXREX_FLAG_ZERO_ACCUM        (1u << 18) /* Zero c_va before accumulating (first routed MoE expert) */
-#define HEXREX_FLAG_WGT_F32           (1u << 19) /* MoE expert slab weights are FP32 instead of HX4_V81 */
+#define HEXREX_FLAG_WGT_F32           (1u << 19) /* Weight matrix is FP32 (MoE / LM_HEAD) */
 #define HEXREX_FLAG_SCALE_ADD         (1u << 20) /* RESIDUAL_ADD_HVX: c[i] += fparam0 * a[i] */
+#define HEXREX_FLAG_LM_TOPK_ONLY      (1u << 21) /* LM_HEAD_TOPK_HVX: write ONLY hexrex_topk_row_t[M] (0 logits DRAM!) */
+#define HEXREX_FLAG_WGT_HX4           (1u << 22) /* LM_HEAD_TOPK_HVX: weight matrix is HX4_V81 */
+#define HEXREX_FLAG_WGT_HX2           (1u << 23) /* Weight matrix is HX2_V81 2-bit 3.00-bpw (LM_HEAD / MoE) */
+#define HEXREX_FLAG_LM_DUAL_OUT       (1u << 24) /* LM_HEAD_TOPK_HVX: write logits->c_va AND topk->d_va */
+
+#define HEXREX_LM_TOPK_MAX            16u
+
+/* 128-byte per-row Top-K result written by HEXREX_OP_LM_HEAD_TOPK_HVX (4.2 KB for M=33 vs 16.9 MB logits!) */
+typedef struct __attribute__((aligned(64))) {
+    int32_t ids[HEXREX_LM_TOPK_MAX]; /* Sorted descending by logit (lower id breaks ties) */
+    float vals[HEXREX_LM_TOPK_MAX]; /* Exact corresponding logit values */
+} hexrex_topk_row_t;
+
+_Static_assert(sizeof(hexrex_topk_row_t) == 128, "hexrex_topk_row_t must be 128 bytes");
 
 /* Shared tree metadata placed inside acts_arena for DFlash2 tree verification (max 64 rows) */
 typedef struct __attribute__((aligned(64))) {
@@ -69,23 +85,23 @@ typedef struct __attribute__((aligned(64))) {
 
 /* 128-byte descriptor for HEXREX_OP_GQA_ATTN_HVX (written once in acts_arena per attention layer) */
 typedef struct __attribute__((aligned(64))) {
-    uint64_t q_off;          /* acts: [M, num_heads * head_dim] FP32 (in-place Q-norm + RoPE) */
-    uint64_t k_off;          /* acts: [M, num_kv_heads * head_dim] FP32 (in-place K-norm + RoPE) */
-    uint64_t v_off;          /* acts: [M, num_kv_heads * head_dim] FP32 */
-    uint64_t gate_off;       /* acts: [M, num_heads] FP32 (used when HEXREX_FLAG_ATTN_HAS_GATE) */
-    uint64_t out_off;        /* acts: [M, num_heads * head_dim] FP32 */
-    uint64_t k_cache_off;    /* acts: [max_seq, kv_dim] FP16 or FP32 */
-    uint64_t v_cache_off;    /* acts: [max_seq, kv_dim] FP16 or FP32 */
-    uint64_t tree_k_off;     /* acts: [max_batch, kv_dim] FP16 (used when HEXREX_FLAG_TREE_VERIFY) */
-    uint64_t tree_v_off;     /* acts: [max_batch, kv_dim] FP16 (used when HEXREX_FLAG_TREE_VERIFY) */
-    uint64_t tree_meta_off;  /* acts: hexrex_tree_meta_t */
-    uint64_t q_norm_w_off;   /* weights: [head_dim] FP32 */
-    uint64_t k_norm_w_off;   /* weights: [head_dim] FP32 */
+    uint64_t q_off; /* acts: [M, num_heads * head_dim] FP32 (in-place Q-norm + RoPE) */
+    uint64_t k_off; /* acts: [M, num_kv_heads * head_dim] FP32 (in-place K-norm + RoPE) */
+    uint64_t v_off; /* acts: [M, num_kv_heads * head_dim] FP32 */
+    uint64_t gate_off; /* acts: [M, num_heads] FP32 (used when HEXREX_FLAG_ATTN_HAS_GATE) */
+    uint64_t out_off; /* acts: [M, num_heads * head_dim] FP32 */
+    uint64_t k_cache_off; /* acts: [max_seq, kv_dim] FP16 or FP32 */
+    uint64_t v_cache_off; /* acts: [max_seq, kv_dim] FP16 or FP32 */
+    uint64_t tree_k_off; /* acts: [max_batch, kv_dim] FP16 (used when HEXREX_FLAG_TREE_VERIFY) */
+    uint64_t tree_v_off; /* acts: [max_batch, kv_dim] FP16 (used when HEXREX_FLAG_TREE_VERIFY) */
+    uint64_t tree_meta_off; /* acts: hexrex_tree_meta_t */
+    uint64_t q_norm_w_off; /* weights: [head_dim] FP32 */
+    uint64_t k_norm_w_off; /* weights: [head_dim] FP32 */
     uint64_t inv_freq_w_off; /* weights: [head_dim / 2] FP32 (0.0f skips partial rotary pair) */
     uint32_t num_heads;
     uint32_t num_kv_heads;
     uint32_t head_dim;
-    uint32_t sliding_win;    /* 0 = full causal/bidir; e.g., 256 for LFM3 sliding attention */
+    uint32_t sliding_win; /* 0 = full causal/bidir; e.g., 256 for LFM3 sliding attention */
     float norm_eps;
     float attn_scale;
 } hexrex_gqa_desc_t;
@@ -94,22 +110,22 @@ _Static_assert(sizeof(hexrex_gqa_desc_t) == 128, "hexrex_gqa_desc_t must be 128 
 
 /* 128-byte descriptor for HEXREX_OP_GDN_STEP_HVX (Qwen4 Gated DeltaNet layer) */
 typedef struct __attribute__((aligned(64))) {
-    uint64_t qkv_off;        /* acts: [M, 2*key_dim + val_dim] FP32 (conv+SiLU in-place) */
-    uint64_t z_off;          /* acts: [M, val_dim] FP32 */
-    uint64_t ba_off;         /* acts: [M, 2*val_heads] FP32 */
-    uint64_t out_off;        /* acts: [M, val_dim] FP32 */
-    uint64_t state_s_off;    /* acts: [val_heads, D, D] FP32 */
-    uint64_t conv_st_off;    /* acts: [conv_k - 1, qkv_dim] FP32 */
-    uint64_t conv_w_off;     /* weights: [qkv_dim, conv_k] FP32 */
-    uint64_t a_log_w_off;    /* weights: [val_heads] FP32 */
-    uint64_t dt_bias_w_off;  /* weights: [val_heads] FP32 */
-    uint64_t norm_w_off;     /* weights: [D] FP32 */
+    uint64_t qkv_off; /* acts: [M, 2*key_dim + val_dim] FP32 (conv+SiLU in-place) */
+    uint64_t z_off; /* acts: [M, val_dim] FP32 */
+    uint64_t ba_off; /* acts: [M, 2*val_heads] FP32 */
+    uint64_t out_off; /* acts: [M, val_dim] FP32 */
+    uint64_t state_s_off; /* acts: [val_heads, D, D] FP32 */
+    uint64_t conv_st_off; /* acts: [conv_k - 1, qkv_dim] FP32 */
+    uint64_t conv_w_off; /* weights: [qkv_dim, conv_k] FP32 */
+    uint64_t a_log_w_off; /* weights: [val_heads] FP32 */
+    uint64_t dt_bias_w_off; /* weights: [val_heads] FP32 */
+    uint64_t norm_w_off; /* weights: [D] FP32 */
     uint32_t key_heads;
     uint32_t val_heads;
     uint32_t head_dim;
     uint32_t conv_k;
     float norm_eps;
-    float q_scale;           /* 1.0f / sqrtf((float)head_dim) */
+    float q_scale; /* 1.0f / sqrtf((float)head_dim) */
     uint32_t pad[6];
 } hexrex_gdn_desc_t;
 
@@ -119,8 +135,8 @@ _Static_assert(sizeof(hexrex_gdn_desc_t) == 128, "hexrex_gdn_desc_t must be 128 
 typedef struct __attribute__((aligned(64))) {
     uint32_t num_conv_layers;
     uint32_t num_attn_layers;
-    uint32_t conv_dim;       /* 2048 */
-    uint32_t kv_row_bytes;   /* 512 * sizeof(uint16_t) = 1024 */
+    uint32_t conv_dim; /* 2048 */
+    uint32_t kv_row_bytes; /* 512 * sizeof(uint16_t) = 1024 */
     uint32_t accepted_nodes[64];
     uint64_t conv_state_off[24];
     uint64_t tree_bx_off[24];
@@ -147,27 +163,27 @@ typedef struct __attribute__((aligned(64))) {
 #define VTCM_OFF_BIAS      0x000000u
 #define VTCM_SIZE_BIAS     0x001000u
 #define VTCM_OFF_WGT_A     0x001000u
-#define VTCM_SIZE_WGT_SLOT 0x100000u  /* 1 MiB per ping-pong slot */
+#define VTCM_SIZE_WGT_SLOT 0x100000u /* 1 MiB per ping-pong slot */
 #define VTCM_OFF_WGT_B     0x101000u
 #define VTCM_OFF_ACT       0x201000u
-#define VTCM_SIZE_ACT      0x200000u  /* 2 MiB */
+#define VTCM_SIZE_ACT      0x200000u /* 2 MiB */
 #define VTCM_OFF_OUT       0x401000u
-#define VTCM_SIZE_OUT      0x180000u  /* 1.5 MiB */
+#define VTCM_SIZE_OUT      0x180000u /* 1.5 MiB */
 #define VTCM_OFF_MOE       0x581000u
-#define VTCM_SIZE_MOE      0x200000u  /* 2 MiB */
+#define VTCM_SIZE_MOE      0x200000u /* 2 MiB */
 #define VTCM_OFF_STATE     0x781000u
-#define VTCM_SIZE_STATE    0x07F000u  /* 508 KiB */
+#define VTCM_SIZE_STATE    0x07F000u /* 508 KiB */
 
 /* Hardware capability report returned by Phase 0 probe */
 typedef struct {
-    uint32_t dsp_arch;          /* e.g. 0x81 */
-    uint32_t max_hw_threads;    /* Reported by qurt_sysenv_get_max_hw_threads */
-    uint32_t hvx_units;         /* 6 on Hexagon v79/v81 */
-    uint32_t vtcm_total_bytes;  /* 8388608 on Fold8 Ultra */
+    uint32_t dsp_arch; /* e.g. 0x81 */
+    uint32_t max_hw_threads; /* Reported by qurt_sysenv_get_max_hw_threads */
+    uint32_t hvx_units; /* 6 on Hexagon v79/v81 */
+    uint32_t vtcm_total_bytes; /* 8388608 on Fold8 Ultra */
     uint32_t vtcm_avail_bytes;
-    uint32_t hmx_available;     /* 1 if qurt_hmx_lock succeeded */
-    uint32_t unsigned_pd;       /* 1 if running in Unsigned PD */
-    uint32_t turbo_voted;       /* 1 if HAP_power_set TURBO succeeded */
+    uint32_t hmx_available; /* 1 if qurt_hmx_lock succeeded */
+    uint32_t unsigned_pd; /* 1 if running in Unsigned PD */
+    uint32_t turbo_voted; /* 1 if HAP_power_set TURBO succeeded */
 } hexrex_hw_info_t;
 
 #ifdef __cplusplus

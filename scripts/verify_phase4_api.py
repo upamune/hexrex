@@ -2,44 +2,170 @@
 """
 Phase 4 Automated Verification Gate: On-Device HTTP/1.1 + SSE Server, UI & Coding Agent API
 
-Launches `build/host/hexrex-server` on 127.0.0.1:18080 with real LFM3-1.7B (HX4_V81) +
-DFlash2 (HX4_V81) + lock-free C11 SPSC ring worker and verifies:
+Verifies:
   1. GET  /             -> Embedded HTML UI served (200 OK)
-  2. GET  /health       -> JSON ok + dflash2=true
+  2. GET  /health       -> JSON ok + arch=lfm3 + dflash2=true
   3. GET  /v1/models    -> OpenAI model list
-  4. POST /v1/chat/completions (stream=false) -> Valid OpenAI completion JSON + reasoning_content
-  5. POST /v1/chat/completions (stream=true)  -> Valid OpenAI SSE chunks + data: [DONE]
-  6. POST /v1/chat/completions (tools=...)    -> OpenAI tools schema accepted & handled cleanly
-  7. GET  /metrics      -> Non-zero prefill_tok_s, decode_tok_s, dflash2_accept, ring_ops, peak_rss_mib
+  4. Multi-Turn KV + ShortConv-7 Prefix Cache (Turn 1 -> Turn 2 -> Uncached Turn 2 parity -> System-prompt hit)
+  5. OpenAI Sampling (temperature=0.7, top_p=0.9, seed=42 deterministic reproducibility)
+  6. Live SSE Structured Streaming (stream=true -> delta.reasoning_content / delta.content + [DONE])
+  7. OpenAI tools schema + GET /metrics (prefix_cache_hits > 0, prefix_tokens_reused > 0, ring_ops > 20)
+  8. Qwen4-35B-A3B HTTP Server Auto-Detect Mode (arch=qwen4, /health, /v1/chat/completions JSON + SSE)
 """
 import os
 import sys
 import json
 import time
+import struct
 import signal
+import tempfile
 import subprocess
 import urllib.request
+import numpy as np
 
 SRV_BIN   = os.path.abspath("build/host/hexrex-server")
 MODEL_HXR = "/home/antigravity/models/hxr/lfm3-1.7b-hx4.hxr"
 DRAFT_HXR = "/home/antigravity/models/hxr/lfm3-dflash2-hx4.hxr"
 TOK_PATH  = "/home/antigravity/models/LFM3-1.7B/tokenizer.json"
 PORT      = 18080
+PORT_Q4   = 18081
 BASE      = f"http://127.0.0.1:{PORT}"
+BASE_Q4   = f"http://127.0.0.1:{PORT_Q4}"
 
-def http_get(path: str):
-    with urllib.request.urlopen(BASE + path, timeout=30) as r:
+def http_get(base: str, path: str):
+    with urllib.request.urlopen(base + path, timeout=30) as r:
         return r.status, r.headers.get("Content-Type", ""), r.read().decode("utf-8")
 
-def http_post_json(path: str, payload: dict):
+def http_post_json(base: str, path: str, payload: dict):
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(BASE + path, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=120) as r:
         return r.status, r.headers.get("Content-Type", ""), r.read().decode("utf-8")
 
+def wait_health(proc, base: str):
+    for _ in range(80):
+        if proc.poll() is not None:
+            raise RuntimeError("Server exited early: " + proc.stderr.read())
+        try:
+            st, _, body = http_get(base, "/health")
+            if st == 200:
+                return st, body
+        except Exception:
+            time.sleep(0.25)
+    raise RuntimeError(f"Server at {base} did not become ready")
+
+def build_tiny_qwen4_and_tok(td: str):
+    """Create a tiny valid Qwen4 .hxr + matching BPE tokenizer.json (vocab=128) for live HTTP serving test."""
+    H, S, L, E, I, V = 64, 4, 2, 8, 32, 128
+    gdn_kh, gdn_vh, gdn_d, ck = 1, 2, 32, 4
+    ah, akvh, ad = 2, 1, 32
+    kd, vd = gdn_kh * gdn_d, gdn_vh * gdn_d
+    qkv = 2 * kd + vd
+    rng = np.random.default_rng(77)
+
+    tensors = []
+    def add_f32(name, shape, scale=0.05):
+        arr = (rng.standard_normal(shape) * scale).astype(np.float32)
+        tensors.append((name, 0, shape, arr.tobytes()))
+    def add_ones(name, shape):
+        arr = np.ones(shape, dtype=np.float32)
+        tensors.append((name, 0, shape, arr.tobytes()))
+
+    add_f32("model.embed_tokens.weight", (V, H), 0.3)
+    add_f32("lm_head.weight", (V, H), 0.1)
+    add_ones("model.norm.weight", (H,))
+    for l in range(L):
+        p = f"model.layers.{l}."
+        add_f32(p + "mhc_op.pre", (S,), 0.1)
+        add_f32(p + "mhc_op.post", (S,), 0.1)
+        add_f32(p + "mhc_op.res", (S, S), 0.1)
+        add_f32(p + "mhc_moe.pre", (S,), 0.1)
+        add_f32(p + "mhc_moe.post", (S,), 0.1)
+        add_f32(p + "mhc_moe.res", (S, S), 0.1)
+        add_ones(p + "input_layernorm.weight", (H,))
+        add_ones(p + "post_attention_layernorm.weight", (H,))
+        if l == 0:
+            add_f32(p + "linear_attn.in_proj_qkv.weight", (qkv, H))
+            add_f32(p + "linear_attn.in_proj_z.weight", (vd, H))
+            add_f32(p + "linear_attn.in_proj_ba.weight", (gdn_vh * 2, H))
+            add_f32(p + "linear_attn.conv1d.weight", (qkv, ck))
+            add_f32(p + "linear_attn.A_log", (gdn_vh,), 0.1)
+            add_f32(p + "linear_attn.dt_bias", (gdn_vh,), 0.1)
+            add_ones(p + "linear_attn.norm.weight", (gdn_d,))
+            add_f32(p + "linear_attn.out_proj.weight", (H, vd))
+        else:
+            add_f32(p + "self_attn.q_proj.weight", (ah * ad, H))
+            add_f32(p + "self_attn.k_proj.weight", (akvh * ad, H))
+            add_f32(p + "self_attn.v_proj.weight", (akvh * ad, H))
+            add_f32(p + "self_attn.o_proj.weight", (H, ah * ad))
+            add_ones(p + "self_attn.q_norm.weight", (ad,))
+            add_ones(p + "self_attn.k_norm.weight", (ad,))
+        add_f32(p + "mlp.gate.weight", (E, H), 0.5)
+        add_f32(p + "mlp.shared_expert.w1.weight", (I, H))
+        add_f32(p + "mlp.shared_expert.w3.weight", (I, H))
+        add_f32(p + "mlp.shared_expert.w2.weight", (H, I))
+        add_f32(p + "mlp.shared_expert_gate.weight", (H,), 0.1)
+        slabs = bytearray()
+        for _ in range(E):
+            slabs += (rng.standard_normal((I, H)) * 0.05).astype(np.float32).tobytes()
+            slabs += (rng.standard_normal((I, H)) * 0.05).astype(np.float32).tobytes()
+            slabs += (rng.standard_normal((H, I)) * 0.05).astype(np.float32).tobytes()
+        tensors.append((p + "mlp.experts.slabs", 0, (E, 3), bytes(slabs)))
+
+    hdr_size, desc_size = 348, 136
+    data_off = ((hdr_size + len(tensors) * desc_size) + 4095) & ~4095
+    descs, offsets = bytearray(), []
+    cur = data_off
+    for name, dt, shape, raw in tensors:
+        sh4 = list(shape) + [0] * (4 - len(shape))
+        nb = name.encode("utf-8")[:95].ljust(96, b"\x00")
+        descs += struct.pack("<96s6I2Q", nb, dt, len(shape), sh4[0], sh4[1], sh4[2], sh4[3], cur, len(raw))
+        offsets.append(cur)
+        cur = ((cur + len(raw)) + 4095) & ~4095
+
+    layer_types = bytes([0, 1]) + bytes(62)
+    hdr = struct.pack(
+        "<4I2Q11I4f16I64s128s",
+        0x31525848, 1, 3, len(tensors), data_off, cur,
+        V, H, I, L, ah, akvh, ad, 512, 0, ck, 0,
+        1e-6, 10000000.0, 10000.0, 0.25,
+        0, 0, 0, E, 2, I, S, 64,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        layer_types, bytes(128),
+    )
+    hxr_path = os.path.join(td, "tiny_qwen4.hxr")
+    with open(hxr_path, "wb") as f:
+        f.write(hdr)
+        f.write(descs)
+        for (_, _, _, raw), off in zip(tensors, offsets):
+            f.seek(off)
+            f.write(raw)
+        f.seek(cur - 1)
+        f.write(b"\x00")
+
+    # Minimal valid HuggingFace tokenizer.json covering printable ASCII (vocab <= 128)
+    vocab = {"<|startoftext|>": 0, "<|im_end|>": 1, "<|im_start|>": 2}
+    idx = 3
+    for ch in [chr(c) for c in range(32, 127)] + ["\n", "\t"]:
+        if idx < V and ch not in vocab:
+            vocab[ch] = idx
+            idx += 1
+    tok_json = {
+        "added_tokens": [
+            {"id": 0, "content": "<|startoftext|>", "special": True},
+            {"id": 1, "content": "<|im_end|>", "special": True},
+            {"id": 2, "content": "<|im_start|>", "special": True},
+        ],
+        "model": {"type": "BPE", "vocab": vocab, "merges": []},
+    }
+    tok_path = os.path.join(td, "tiny_tok.json")
+    with open(tok_path, "w") as f:
+        json.dump(tok_json, f)
+    return hxr_path, tok_path
+
 def main():
     print("=========================================================================")
-    print("PHASE 4 VERIFICATION GATE: HTTP/SSE Coding-Agent API, UI & Lock-Free Ring")
+    print("PHASE 4 VERIFICATION GATE: HTTP/SSE Coding-Agent API, Cache, Sampling & Qwen4")
     print("=========================================================================")
     proc = subprocess.Popen(
         [
@@ -50,63 +176,91 @@ def main():
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        # Wait until /health responds
-        ready = False
-        for _ in range(60):
-            if proc.poll() is not None:
-                raise RuntimeError("Server exited early: " + proc.stderr.read())
-            try:
-                st, _, body = http_get("/health")
-                if st == 200:
-                    ready = True
-                    print(f"[1/7] GET /health -> {st} {body}")
-                    break
-            except Exception:
-                time.sleep(0.25)
-        assert ready, "Server did not become ready"
+        st, body = wait_health(proc, BASE)
+        hjson = json.loads(body)
+        assert st == 200 and hjson["arch"] == "lfm3" and hjson["dflash2"] is True
+        print(f"[1/8] GET /health -> {st} {body}")
 
-        # 2. Embedded HTML UI
-        st, ct, html = http_get("/")
-        assert st == 200 and "HEXREX" in html and "text/html" in ct
-        print(f"[2/7] GET / -> {st} ({len(html)} bytes HTML UI)")
+        st, ct, html = http_get(BASE, "/")
+        assert st == 200 and "HEXREX" in html and "text/html" in ct and "reasoning_content" in html
+        print(f"[2/8] GET / -> {st} ({len(html)} bytes HTML UI)")
 
-        # 3. OpenAI /v1/models
-        st, _, body = http_get("/v1/models")
+        st, _, body = http_get(BASE, "/v1/models")
         models = json.loads(body)
         assert st == 200 and models["object"] == "list" and len(models["data"]) == 1
-        print(f"[3/7] GET /v1/models -> {st} {body}")
+        print(f"[3/8] GET /v1/models -> {st} {body}")
 
-        # 4. Non-streaming POST /v1/chat/completions
-        st, _, body = http_post_json("/v1/chat/completions", {
-            "model": "lfm3-1.7b-hx4",
-            "messages": [{"role": "user", "content": "What is the capital of Japan? Answer in one short sentence."}],
-            "max_tokens": 36,
-            "stream": False,
+        # 4. Multi-Turn Prefix Cache + Exact Cached-vs-Uncached Parity
+        sys_msg = {"role": "system", "content": "You are a concise low-level systems assistant."}
+        u1 = {"role": "user", "content": "What is the capital of Japan? Answer in one short sentence."}
+        st, _, b1 = http_post_json(BASE, "/v1/chat/completions", {
+            "model": "lfm3-1.7b-hx4", "messages": [sys_msg, u1], "max_tokens": 24, "stream": False,
         })
-        resp = json.loads(body)
-        msg = resp["choices"][0]["message"]
-        print(f"[4/7] POST /v1/chat/completions (non-stream) -> {st}")
-        print(f"      usage={resp['usage']} | metrics={resp['hexrex_metrics']}")
-        print(f"      reasoning={msg.get('reasoning_content', '')[:80]!r} | content={msg.get('content', '')[:80]!r}")
-        assert st == 200 and resp["usage"]["completion_tokens"] > 0
+        r1 = json.loads(b1)
+        m1 = r1["choices"][0]["message"]
+        assert st == 200 and r1["usage"]["completion_tokens"] > 0
 
-        # 5. Streaming SSE POST /v1/chat/completions (coding-agent streaming mode!)
-        st, ct, sse_raw = http_post_json("/v1/chat/completions", {
+        # Turn 2: same prompt repeated (exact Turn-1 prefix hit) + follow-up user turn -> prefix_reused > 0
+        u2_msgs = [sys_msg, u1, {"role": "assistant", "content": m1.get("content", "") or "Tokyo."},
+                   {"role": "user", "content": "Name one famous landmark there."}]
+        st, _, b2_cached = http_post_json(BASE, "/v1/chat/completions", {
+            "model": "lfm3-1.7b-hx4", "messages": u2_msgs, "max_tokens": 16, "stream": False,
+        })
+        r2c = json.loads(b2_cached)
+        assert st == 200 and r2c["hexrex_metrics"]["prefix_reused"] > 0
+
+        # Compare Turn 2 with cache_prompt=false: MUST produce 100% BIT-EXACT same output!
+        st, _, b2_nocache = http_post_json(BASE, "/v1/chat/completions", {
+            "model": "lfm3-1.7b-hx4", "messages": u2_msgs, "max_tokens": 16, "stream": False, "cache_prompt": False,
+        })
+        r2n = json.loads(b2_nocache)
+        assert st == 200 and r2n["hexrex_metrics"]["prefix_reused"] == 0
+        assert r2c["choices"][0]["message"] == r2n["choices"][0]["message"], (
+            f"Prefix cache mismatch!\nCached:   {r2c['choices'][0]['message']}\nUncached: {r2n['choices'][0]['message']}"
+        )
+
+        # Turn 3: unrelated user message sharing the SAME system prompt -> snap_sys cache hit!
+        st, _, b3 = http_post_json(BASE, "/v1/chat/completions", {
+            "model": "lfm3-1.7b-hx4",
+            "messages": [sys_msg, {"role": "user", "content": "What is 2 + 2?"}],
+            "max_tokens": 12, "stream": False,
+        })
+        r3 = json.loads(b3)
+        assert st == 200 and r3["hexrex_metrics"]["prefix_reused"] > 0
+        print(f"[4/8] Prefix Cache EXACT PARITY PASS! turn2_reused={r2c['hexrex_metrics']['prefix_reused']} tok, "
+              f"sys_reused={r3['hexrex_metrics']['prefix_reused']} tok")
+
+        # 5. OpenAI Sampling (temperature=0.7, top_p=0.9, seed=42) reproducibility
+        s_req = {
+            "model": "lfm3-1.7b-hx4",
+            "messages": [{"role": "user", "content": "Write one C keyword."}],
+            "max_tokens": 16, "stream": False, "temperature": 0.7, "top_p": 0.9, "seed": 42,
+        }
+        st, _, bs1 = http_post_json(BASE, "/v1/chat/completions", s_req)
+        st2, _, bs2 = http_post_json(BASE, "/v1/chat/completions", s_req)
+        rs1, rs2 = json.loads(bs1), json.loads(bs2)
+        assert st == 200 and st2 == 200 and rs1["choices"][0]["message"] == rs2["choices"][0]["message"]
+        print(f"[5/8] OpenAI Sampling (temp=0.7, top_p=0.9, seed=42) exact seeded match: "
+              f"{rs1['choices'][0]['message'].get('reasoning_content', rs1['choices'][0]['message'].get('content', ''))[:60]!r}")
+
+        # 6. Live SSE Structured Streaming (stream=true -> reasoning_content / content + [DONE])
+        st, ct, sse_raw = http_post_json(BASE, "/v1/chat/completions", {
             "model": "lfm3-1.7b-hx4",
             "messages": [{"role": "user", "content": "Say hello in C."}],
-            "max_tokens": 20,
-            "stream": True,
+            "max_tokens": 24, "stream": True,
         })
         assert st == 200 and "text/event-stream" in ct and "data: [DONE]" in sse_raw
-        chunks = [ln for ln in sse_raw.splitlines() if ln.startswith("data: {")]
-        streamed_txt = "".join(json.loads(ln[6:])["choices"][0]["delta"].get("content", "") for ln in chunks)
-        print(f"[5/7] POST /v1/chat/completions (SSE stream) -> {st} ({len(chunks)} chunks, text={streamed_txt[:80]!r})")
-        assert len(chunks) >= 2
+        chunks = [json.loads(ln[6:]) for ln in sse_raw.splitlines() if ln.startswith("data: {")]
+        s_reason = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in chunks)
+        s_content = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        assert "<think>" not in s_content and "</think>" not in s_content
+        assert len(chunks) >= 2 and (len(s_reason) > 0 or len(s_content) > 0)
+        print(f"[6/8] SSE Structured Stream -> {len(chunks)} chunks | reasoning={s_reason[:50]!r} | content={s_content[:50]!r}")
 
-        # 6. Coding-agent POST /v1/chat/completions with OpenAI `tools` schema
-        st, _, tbody = http_post_json("/v1/chat/completions", {
+        # 7. OpenAI tools schema + /metrics telemetry
+        st, _, tbody = http_post_json(BASE, "/v1/chat/completions", {
             "model": "lfm3-1.7b-hx4",
-            "messages": [{"role": "user", "content": "Read the file Makefile using the read_file tool."}],
+            "messages": [{"role": "user", "content": "Read Makefile using read_file."}],
             "tools": [{
                 "type": "function",
                 "function": {
@@ -115,28 +269,72 @@ def main():
                     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
                 },
             }],
-            "max_tokens": 48,
-            "stream": False,
+            "max_tokens": 32, "stream": False,
         })
         tresp = json.loads(tbody)
         assert st == 200 and tresp["usage"]["completion_tokens"] > 0
-        print(f"[6/7] POST /v1/chat/completions (tools schema) -> {st} finish={tresp['choices'][0]['finish_reason']} tool_calls={tresp['choices'][0]['message'].get('tool_calls')}")
 
-        # 7. /metrics telemetry & lock-free ring proof
-        st, _, mbody = http_get("/metrics")
+        st, _, mbody = http_get(BASE, "/metrics")
         metrics = json.loads(mbody)
-        print(f"[7/7] GET /metrics -> {st} {mbody}")
-        assert st == 200 and metrics["total_requests"] >= 3 and metrics["ring_ops"] > 20 and metrics["dflash2_enabled"]
-
-        print("\n=========================================================================")
-        print("PHASE 4 GATE RESULT: PASS!")
-        print("=========================================================================")
+        assert (st == 200 and metrics["total_requests"] >= 6 and metrics["ring_ops"] > 20
+                and metrics["dflash2_enabled"] and metrics["prefix_cache_hits"] >= 2
+                and metrics["prefix_tokens_reused"] > 0)
+        print(f"[7/8] GET /metrics -> {st} cache_hits={metrics['prefix_cache_hits']} "
+              f"reused={metrics['prefix_tokens_reused']} ring_ops={metrics['ring_ops']}")
     finally:
         proc.send_signal(signal.SIGTERM)
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+    # 8. Qwen4-35B-A3B Auto-Detect HTTP Server Mode (JSON + SSE + Live Ring Loopback!)
+    with tempfile.TemporaryDirectory() as td:
+        q4_hxr, q4_tok = build_tiny_qwen4_and_tok(td)
+        env_q4 = os.environ.copy()
+        env_q4["HEXREX_FORCE_RING_LOOPBACK"] = "1"
+        qproc = subprocess.Popen(
+            [
+                SRV_BIN, "--model", q4_hxr, "--tokenizer", q4_tok,
+                "--host", "127.0.0.1", "--port", str(PORT_Q4),
+                "--ram-budget-mb", "4", "--threads", "2",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_q4,
+        )
+        try:
+            st, hbody = wait_health(qproc, BASE_Q4)
+            hj = json.loads(hbody)
+            assert st == 200 and hj["arch"] == "qwen4" and hj["dflash2"] is False
+
+            st, _, qresp_b = http_post_json(BASE_Q4, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b-hx4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8, "stream": False,
+            })
+            qr = json.loads(qresp_b)
+            assert st == 200 and qr["usage"]["completion_tokens"] > 0
+
+            st, ct, qsse = http_post_json(BASE_Q4, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b-hx4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 6, "stream": True, "temperature": 0.8, "seed": 7,
+            })
+            assert st == 200 and "text/event-stream" in ct and "data: [DONE]" in qsse
+            st, _, qmet_b = http_get(BASE_Q4, "/metrics")
+            qm = json.loads(qmet_b)
+            assert st == 200 and qm["arch"] == "qwen4" and qm["total_requests"] >= 2
+            print(f"[8/8] Qwen4 HTTP Server Mode (Live Ring) -> PASS! arch={qm['arch']} "
+                  f"reqs={qm['total_requests']} toks={qm['total_tokens']}")
+        finally:
+            qproc.send_signal(signal.SIGTERM)
+            try:
+                qproc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                qproc.kill()
+
+    print("\n=========================================================================")
+    print("PHASE 4 GATE RESULT: PASS!")
+    print("=========================================================================")
 
 if __name__ == "__main__":
     main()

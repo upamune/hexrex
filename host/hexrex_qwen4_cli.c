@@ -123,7 +123,14 @@ int main(int argc, char **argv) {
     }
 
     double t0 = hexrex_now_sec();
-    rc = qwen4_forward_seq(&model, &state, prompt, (uint32_t)n_prompt, logits);
+    int32_t next_tok = 0;
+    if (dump_logits) {
+        rc = qwen4_forward_seq(&model, &state, prompt, (uint32_t)n_prompt, logits);
+    } else {
+        hexrex_topk_row_t tk;
+        rc = qwen4_forward_seq_topk(&model, &state, prompt, (uint32_t)n_prompt, 1u, &tk);
+        next_tok = tk.ids[0];
+    }
     double pre_sec = hexrex_now_sec() - t0;
     if (rc != HEXREX_OK) {
         fprintf(stderr, "[ERROR] Prefill failed: %d\n", rc);
@@ -140,17 +147,18 @@ int main(int argc, char **argv) {
             fwrite(logits, sizeof(float), model.vocab_size, df);
             fclose(df);
         }
+        next_tok = argmax_f32(logits, model.vocab_size);
     }
 
     int n_gen = 0;
-    int32_t next_tok = argmax_f32(logits, model.vocab_size);
     gen[n_gen++] = next_tok;
 
     double t1 = hexrex_now_sec();
     for (int step = 1; step < max_tokens; ++step) {
-        rc = qwen4_forward_seq(&model, &state, &next_tok, 1u, logits);
+        hexrex_topk_row_t tk;
+        rc = qwen4_forward_seq_topk(&model, &state, &next_tok, 1u, 1u, &tk);
         if (rc != HEXREX_OK) break;
-        next_tok = argmax_f32(logits, model.vocab_size);
+        next_tok = tk.ids[0];
         gen[n_gen++] = next_tok;
     }
     double dec_sec = hexrex_now_sec() - t1;
@@ -162,12 +170,13 @@ int main(int argc, char **argv) {
     fprintf(stderr,
             "[HEXREX QWEN4-MoE] layers=%u experts=%u(top-%u) ufs_stream=%d | "
             "prefill=%.2f tok/s (%.1f ms) | decode=%.2f tok/s (%.1f ms) | "
-            "expert_exec=%llu ufs_hit=%.1f%% ufs_read=%.2f MiB | "
+            "expert_exec=%llu moe_grp=%llu gdn_hmx32=%llu ufs_hit=%.1f%% ufs_read=%.2f MiB | "
             "engram_lookups=%llu engram_read=%.2f MiB | ring_ops=%llu | PeakRSS=%.2f MiB\n",
             model.num_layers, model.num_experts, model.experts_per_tok, (int)model.ufs_streaming,
             n_prompt / (pre_sec > 1e-9 ? pre_sec : 1e-9), pre_sec * 1e3,
             (n_gen > 1 ? (n_gen - 1) : 1) / (dec_sec > 1e-9 ? dec_sec : 1e-9), dec_sec * 1e3,
-            (unsigned long long)state.experts_executed,
+            (unsigned long long)state.experts_executed, (unsigned long long)state.moe_grouped_fetches,
+            (unsigned long long)state.gdn_hmx_chunks,
             model.has_expert_cache ? hexrex_ufs_cache_hit_rate(&model.expert_cache) * 100.0 : 100.0,
             model.has_expert_cache ? (model.expert_cache.bytes_read / 1048576.0) : 0.0,
             (unsigned long long)state.engram_lookups,

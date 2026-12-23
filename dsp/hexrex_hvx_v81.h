@@ -771,5 +771,129 @@ static inline void hexrex_hvx_scaled_add_f32(float *dst, const float *src, float
     for (; i < count; ++i) dst[i] += scale * src[i];
 }
 
+/* ============================================================================
+ * Pure HVX-128B HX2_V81 (2-bit, 384 B/tile, 3.00 bpw) Unpack & M=1 GEMV
+ *
+ * Tile layout (include/hexrex_types.h):
+ *   qs[256]    = [k_quad=0..7][out_ch=0..31], b = q0 | (q1<<2) | (q2<<4) | (q3<<6)
+ *   scales[32] = FP16 per out_ch, mins[32] = FP16 per out_ch
+ *   w_hat(n, 4*kq + j) = mins[n] + scales[n] * q_j,  q_j in {0, 1, 2, 3}.
+ *
+ * Uses IEEE-754 FP16 exact bit trick: (0x6400 | q) - 1024.0h == float16(q)!
+ * ============================================================================ */
+static inline void hexrex_hvx_unpack_hx2_tile_to_hmx_fp16(uint8_t *restrict vtcm_wgt_crouton_2kb,
+                                                          const hx2_v81_tile_t *restrict tile) {
+    HVX_Vector *dst = (HVX_Vector *)vtcm_wgt_crouton_2kb;
+
+    /* One 128B load fetches BOTH scales[0..31] (low 64B) AND mins[0..31] (high 64B)! */
+    HVX_Vector v_sm_hf = hexrex_vloadu(tile->scales);
+    HVX_VectorPair v_sm_dup = Q6_W_vshuff_VVR(v_sm_hf, v_sm_hf, -2);
+    const HVX_Vector v_sc_dup = Q6_V_lo_W(v_sm_dup);
+    const HVX_Vector v_mn_dup = Q6_V_hi_W(v_sm_dup);
+
+    const HVX_Vector v_mask3 = Q6_V_vsplat_R(0x03030303);
+
+    /* Process 2 x 128B chunks = 8 k_quads -> 16 HMX crouton vectors (2048 B) */
+#pragma nounroll
+    for (uint32_t half_q = 0u; half_q < 2u; ++half_q) {
+        HVX_Vector v_raw = hexrex_vloadu(tile->qs + half_q * 128u);
+        HVX_Vector v_q0_b = Q6_V_vand_VV(v_raw, v_mask3);
+        HVX_Vector v_q1_b = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 2), v_mask3);
+        HVX_Vector v_q2_b = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 4), v_mask3);
+        HVX_Vector v_q3_b = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 6), v_mask3);
+
+        HVX_VectorPair p01 = Q6_W_vshuff_VVR(v_q1_b, v_q0_b, -1);
+        HVX_VectorPair p23 = Q6_W_vshuff_VVR(v_q3_b, v_q2_b, -1);
+
+        /* Re-interleave after Q6_Wh_vsxt_Vb (even bytes->lo, odd bytes->hi) with vshuff(-2) */
+        HVX_VectorPair s01_a = Q6_Wh_vsxt_Vb(Q6_V_lo_W(p01));
+        HVX_VectorPair o01_a = Q6_W_vshuff_VVR(Q6_V_hi_W(s01_a), Q6_V_lo_W(s01_a), -2);
+        HVX_VectorPair s01_b = Q6_Wh_vsxt_Vb(Q6_V_hi_W(p01));
+        HVX_VectorPair o01_b = Q6_W_vshuff_VVR(Q6_V_hi_W(s01_b), Q6_V_lo_W(s01_b), -2);
+
+        HVX_VectorPair s23_a = Q6_Wh_vsxt_Vb(Q6_V_lo_W(p23));
+        HVX_VectorPair o23_a = Q6_W_vshuff_VVR(Q6_V_hi_W(s23_a), Q6_V_lo_W(s23_a), -2);
+        HVX_VectorPair s23_b = Q6_Wh_vsxt_Vb(Q6_V_hi_W(p23));
+        HVX_VectorPair o23_b = Q6_W_vshuff_VVR(Q6_V_hi_W(s23_b), Q6_V_lo_W(s23_b), -2);
+
+        HVX_Vector q_vecs[8];
+        q_vecs[0] = Q6_V_lo_W(o01_a); /* k_quad 0, pair (0,1) */
+        q_vecs[1] = Q6_V_lo_W(o23_a); /* k_quad 0, pair (2,3) */
+        q_vecs[2] = Q6_V_hi_W(o01_a); /* k_quad 1, pair (0,1) */
+        q_vecs[3] = Q6_V_hi_W(o23_a); /* k_quad 1, pair (2,3) */
+        q_vecs[4] = Q6_V_lo_W(o01_b); /* k_quad 2, pair (0,1) */
+        q_vecs[5] = Q6_V_lo_W(o23_b); /* k_quad 2, pair (2,3) */
+        q_vecs[6] = Q6_V_hi_W(o01_b); /* k_quad 3, pair (0,1) */
+        q_vecs[7] = Q6_V_hi_W(o23_b); /* k_quad 3, pair (2,3) */
+
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            HVX_Vector q_hf = Q6_Vhf_equals_Vh(q_vecs[j]);
+            HVX_Vector w_hf =
+                Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(q_hf, v_sc_dup), v_mn_dup));
+            dst[half_q * 8u + j] = w_hf;
+        }
+    }
+}
+
+/* Algebraically factored HX2_V81 M=1 HVX GEMV:
+ *   acc[n] += scales[n] * sum_k(x[k] * q[k,n]) + mins[n] * sum_k(x[k]) */
+static inline HVX_Vector hexrex_hvx_gemv_hx2_tile_hf_sf(HVX_Vector v_acc_sf, const uint16_t *restrict x_k32_fp16,
+                                                        const hx2_v81_tile_t *restrict tile) {
+    const HVX_Vector v_one_hf = Q6_V_vsplat_R(0x3C003C00);
+    const HVX_Vector v_mask3 = Q6_V_vsplat_R(0x03030303);
+
+    HVX_Vector v_sm_hf = hexrex_vloadu(tile->scales);
+    HVX_VectorPair v_sm_qf = Q6_Wqf32_vmpy_VhfVhf(v_sm_hf, v_one_hf);
+    HVX_Vector v_sm_ev = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(v_sm_qf));
+    HVX_Vector v_sm_od = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(v_sm_qf));
+    HVX_VectorPair v_sm_seq = Q6_W_vshuff_VVR(v_sm_od, v_sm_ev, -4);
+    const HVX_Vector v_sc_sf = Q6_V_lo_W(v_sm_seq);
+    const HVX_Vector v_mn_sf = Q6_V_hi_W(v_sm_seq);
+
+    float sum_x = 0.0f;
+    for (uint32_t k = 0u; k < 32u; ++k) sum_x += hexrex_fp16_to_f32(x_k32_fp16[k]);
+    const HVX_Vector v_sum_x = hexrex_hvx_splat_f32(sum_x);
+
+    HVX_Vector v_sum_q = Q6_V_vzero();
+#pragma nounroll
+    for (uint32_t half_q = 0u; half_q < 2u; ++half_q) {
+        HVX_Vector v_raw = hexrex_vloadu(tile->qs + half_q * 128u);
+        HVX_Vector v_q0 = Q6_V_vand_VV(v_raw, v_mask3);
+        HVX_Vector v_q1 = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 2), v_mask3);
+        HVX_Vector v_q2 = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 4), v_mask3);
+        HVX_Vector v_q3 = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 6), v_mask3);
+
+        HVX_VectorPair p01 = Q6_W_vshuff_VVR(v_q1, v_q0, -1);
+        HVX_VectorPair p23 = Q6_W_vshuff_VVR(v_q3, v_q2, -1);
+
+        HVX_VectorPair s01_a = Q6_Wh_vsxt_Vb(Q6_V_lo_W(p01));
+        HVX_VectorPair o01_a = Q6_W_vshuff_VVR(Q6_V_hi_W(s01_a), Q6_V_lo_W(s01_a), -2);
+        HVX_VectorPair s01_b = Q6_Wh_vsxt_Vb(Q6_V_hi_W(p01));
+        HVX_VectorPair o01_b = Q6_W_vshuff_VVR(Q6_V_hi_W(s01_b), Q6_V_lo_W(s01_b), -2);
+
+        HVX_VectorPair s23_a = Q6_Wh_vsxt_Vb(Q6_V_lo_W(p23));
+        HVX_VectorPair o23_a = Q6_W_vshuff_VVR(Q6_V_hi_W(s23_a), Q6_V_lo_W(s23_a), -2);
+        HVX_VectorPair s23_b = Q6_Wh_vsxt_Vb(Q6_V_hi_W(p23));
+        HVX_VectorPair o23_b = Q6_W_vshuff_VVR(Q6_V_hi_W(s23_b), Q6_V_lo_W(s23_b), -2);
+
+        HVX_Vector q_vecs[8] = {
+            Q6_V_lo_W(o01_a), Q6_V_lo_W(o23_a), Q6_V_hi_W(o01_a), Q6_V_hi_W(o23_a),
+            Q6_V_lo_W(o01_b), Q6_V_lo_W(o23_b), Q6_V_hi_W(o01_b), Q6_V_hi_W(o23_b),
+        };
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint32_t kbase = half_q * 16u + j * 2u;
+            uint32_t xpair = (uint32_t)x_k32_fp16[kbase] | ((uint32_t)x_k32_fp16[kbase + 1u] << 16u);
+            HVX_Vector vx_hf = Q6_V_vsplat_R((int32_t)xpair);
+            HVX_Vector q_hf = Q6_Vhf_equals_Vh(q_vecs[j]);
+            HVX_VectorPair prod = Q6_Wqf32_vmpy_VhfVhf(q_hf, vx_hf);
+            v_sum_q = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_q, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(prod), Q6_V_hi_W(prod)));
+        }
+    }
+    HVX_Vector v_term_sc = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(v_sum_q), v_sc_sf);
+    HVX_Vector v_term_mn = Q6_Vqf32_vmpy_VsfVsf(v_sum_x, v_mn_sf);
+    HVX_Vector v_tot = Q6_Vqf32_vadd_Vqf32Vqf32(v_term_sc, v_term_mn);
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_tot, v_acc_sf));
+}
+
 #endif /* __hexagon__ */
 #endif /* HEXREX_HVX_V81_H */

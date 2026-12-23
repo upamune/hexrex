@@ -110,6 +110,7 @@ static int pbt_linear_blocking(void) {
     uint16_t *w_f16 = (uint16_t *)malloc((size_t)N * K * sizeof(uint16_t));
     uint16_t *w_bf16 = (uint16_t *)malloc((size_t)N * K * sizeof(uint16_t));
     hx4_v81_tile_t *w_hx4 = (hx4_v81_tile_t *)malloc((N / 32u) * (K / 32u) * sizeof(hx4_v81_tile_t));
+    hx2_v81_tile_t *w_hx2 = (hx2_v81_tile_t *)malloc((N / 32u) * (K / 32u) * sizeof(hx2_v81_tile_t));
     float *x_all = (float *)malloc(35u * K * sizeof(float));
     float *y_batch = (float *)malloc(35u * N * sizeof(float));
     float *y_single = (float *)malloc(N * sizeof(float));
@@ -120,22 +121,21 @@ static int pbt_linear_blocking(void) {
         w_bf16[i] = hexrex_f32_to_bf16(w_f32[i]);
     }
     hexrex_quantize_f32_to_hx4(w_hx4, w_f32, N, K);
+    hexrex_quantize_f32_to_hx2(w_hx2, w_f32, N, K);
     for (size_t i = 0; i < 35u * K; ++i) x_all[i] = randf_sym(1.0f);
 
     hxr_tensor_desc_t d_hx4 = {.dtype = HXR_DTYPE_HX4_V81, .shape = {N, K}};
+    hxr_tensor_desc_t d_hx2 = {.dtype = HXR_DTYPE_HX2_V81, .shape = {N, K}};
     hxr_tensor_desc_t d_f16 = {.dtype = HXR_DTYPE_F16, .shape = {N, K}};
     hxr_tensor_desc_t d_bf16 = {.dtype = HXR_DTYPE_BF16, .shape = {N, K}};
     hxr_tensor_desc_t d_f32 = {.dtype = HXR_DTYPE_F32, .shape = {N, K}};
 
-    hxr_tensor_t tensors[4] = {
-        {&d_hx4, w_hx4},
-        {&d_f16, w_f16},
-        {&d_bf16, w_bf16},
-        {&d_f32, w_f32},
+    hxr_tensor_t tensors[5] = {
+        {&d_hx4, w_hx4}, {&d_hx2, w_hx2}, {&d_f16, w_f16}, {&d_bf16, w_bf16}, {&d_f32, w_f32},
     };
-    const char *tnames[4] = {"HX4_V81", "F16", "BF16", "F32"};
+    const char *tnames[5] = {"HX4_V81", "HX2_V81", "F16", "BF16", "F32"};
 
-    for (int t = 0; t < 4; ++t) {
+    for (int t = 0; t < 5; ++t) {
         for (size_t mi = 0; mi < sizeof(ms) / sizeof(ms[0]); ++mi) {
             uint32_t M = ms[mi];
             if (hexrex_linear_f32(NULL, x_all, &tensors[t], y_batch, M) != HEXREX_OK) {
@@ -161,14 +161,107 @@ static int pbt_linear_blocking(void) {
     free(w_f16);
     free(w_bf16);
     free(w_hx4);
+    free(w_hx2);
     free(x_all);
     free(y_batch);
     free(y_single);
-    printf("[PBT-LINEAR] HX4/F16/BF16/F32 M=1..35 (incl. 15/16/17/34) exact parity: PASS\n");
+    printf("[PBT-LINEAR] HX4/HX2/F16/BF16/F32 M=1..35 (incl. 15/16/17/34) exact parity: PASS\n");
     return 0;
 }
 
-/* 3. LFM3 Sliding Window W=256 + Conv-7 Boundary Tree-vs-Sequential Differential PBT */
+/* 3. Sampler Distribution Invariants + SpecInfer Multi-Branch Unbiasedness Monte Carlo PBT */
+static int pbt_sampler_and_specinfer(void) {
+    const uint32_t V = 64u;
+    float logits[64u];
+    float probs[64u];
+    for (uint32_t i = 0u; i < V; ++i) logits[i] = randf_sym(3.0f);
+    logits[17] = 6.5f;
+    logits[42] = 5.2f;
+
+    /* 3a. Greedy determinism & repeat_penalty effect */
+    hexrex_sampler_cfg_t s_greedy;
+    hexrex_sampler_init(&s_greedy, 0.0f, 0u, 1.0f, 0.0f, 1.0f, 123u);
+    if (hexrex_sample_logits(logits, V, &s_greedy, NULL, 0u) != 17) {
+        fprintf(stderr, "[PBT-SAMP FAIL] greedy did not pick argmax=17\n");
+        return 1;
+    }
+    hexrex_sampler_cfg_t s_rep;
+    hexrex_sampler_init(&s_rep, 0.0f, 0u, 1.0f, 0.0f, 2.0f, 123u);
+    const int32_t hist[2] = {17, 17};
+    if (hexrex_sample_logits(logits, V, &s_rep, hist, 2u) != 42) {
+        fprintf(stderr, "[PBT-SAMP FAIL] repeat_penalty did not penalize token 17 below 42\n");
+        return 1;
+    }
+
+    /* 3b. Top-K, Top-P, Min-P distribution invariants & fixed-seed determinism */
+    hexrex_sampler_cfg_t sc1, sc2;
+    hexrex_sampler_init(&sc1, 0.8f, 5u, 0.9f, 0.05f, 1.1f, 987654321ull);
+    hexrex_sampler_init(&sc2, 0.8f, 5u, 0.9f, 0.05f, 1.1f, 987654321ull);
+    hexrex_logits_to_probs(logits, V, &sc1, hist, 1u, probs);
+    double sum_p = 0.0;
+    uint32_t nz = 0u;
+    for (uint32_t i = 0u; i < V; ++i) {
+        if (probs[i] < 0.0f || !isfinite(probs[i])) {
+            fprintf(stderr, "[PBT-SAMP FAIL] negative/NaN prob at %u\n", i);
+            return 1;
+        }
+        if (probs[i] > 0.0f) nz++;
+        sum_p += (double)probs[i];
+    }
+    if (fabs(sum_p - 1.0) > 1e-4 || nz == 0u || nz > 5u) {
+        fprintf(stderr, "[PBT-SAMP FAIL] bad prob distribution sum=%.6f nz=%u\n", sum_p, nz);
+        return 1;
+    }
+    for (int k = 0; k < 20; ++k) {
+        int32_t a = hexrex_sample_logits(logits, V, &sc1, hist, 1u);
+        int32_t b = hexrex_sample_logits(logits, V, &sc2, hist, 1u);
+        if (a != b || a < 0 || (uint32_t)a >= V || probs[a] <= 0.0f) {
+            fprintf(stderr, "[PBT-SAMP FAIL] seed determinism or zero-prob draw violated (%d vs %d)\n", a, b);
+            return 1;
+        }
+    }
+
+    /* 3c. SpecInfer stochastic rejection sampling empirical unbiasedness (50,000 trials!) */
+    const float p_target[8] = {0.30f, 0.22f, 0.15f, 0.12f, 0.08f, 0.06f, 0.04f, 0.03f};
+    const float q_draft[8] = {0.10f, 0.35f, 0.05f, 0.25f, 0.05f, 0.10f, 0.05f, 0.05f};
+    const uint32_t TRIALS = 50000u;
+    uint32_t counts[8] = {0};
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    for (uint32_t t = 0u; t < TRIALS; ++t) {
+        /* Draw 1 stochastic draft token from q_draft (classic Leviathan/SpecInfer step) */
+        double u = hexrex_rng_uniform(&rng);
+        double cdf = 0.0;
+        int32_t dtok = 7;
+        for (int i = 0; i < 8; ++i) {
+            cdf += (double)q_draft[i];
+            if (u <= cdf) {
+                dtok = i;
+                break;
+            }
+        }
+        int32_t acc_child = -1;
+        int32_t tok = dflash2_specinfer_reject_step(p_target, q_draft, 8u, &dtok, 1u, &rng, &acc_child);
+        if (tok < 0 || tok >= 8) {
+            fprintf(stderr, "[PBT-SPECINFER FAIL] out of range token %d\n", tok);
+            return 1;
+        }
+        counts[tok]++;
+    }
+    double max_tv = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        double emp = (double)counts[i] / (double)TRIALS;
+        double err = fabs(emp - (double)p_target[i]);
+        if (err > max_tv) max_tv = err;
+    }
+    printf("[PBT-SAMPLER] Top-K/Top-P/Min-P/RepPen + SpecInfer 50k MC max|emp-p|=%.5f (gate < 0.015): PASS\n", max_tv);
+    if (max_tv >= 0.015) {
+        fprintf(stderr, "[PBT-SPECINFER FAIL] biased empirical distribution max_err=%.5f\n", max_tv);
+        return 1;
+    }
+    return 0;
+}
+
+/* 4. LFM3 Sliding Window W=256 + Conv-7 Boundary Tree-vs-Sequential + Prefix Snapshot PBT */
 static int pbt_lfm3_sliding_window_boundary(void) {
     const char *hxr_path = "/home/antigravity/models/hxr/lfm3-1.7b-hx4.hxr";
     lfm3_model_t m;
@@ -192,6 +285,14 @@ static int pbt_lfm3_sliding_window_boundary(void) {
         uint32_t ch = (254u - off < 16u) ? (254u - off) : 16u;
         lfm3_forward_seq(&m, &st_tree, prime + off, ch, false, false, NULL);
         lfm3_forward_seq(&m, &st_seq, prime + off, ch, false, false, NULL);
+    }
+
+    /* Save prefix snapshot at pos=254 BEFORE tree mutation to also verify prefix snapshot restore! */
+    lfm3_prefix_snap_t snap;
+    if (lfm3_prefix_snap_init(&snap, 320u, false) != HEXREX_OK ||
+        lfm3_state_save_snap(&m, &st_seq, prime, 254u, NULL, &snap) != HEXREX_OK) {
+        fprintf(stderr, "[PBT-LFM3-WIN FAIL] prefix snap save failed\n");
+        return 1;
     }
 
     /* Build a branching 10-node tree straddling W=256 (pos 254..259)! */
@@ -234,6 +335,20 @@ static int pbt_lfm3_sliding_window_boundary(void) {
         if (d > post_diff) post_diff = d;
     }
 
+    /* Restore snapshot at pos=254 on st_seq and replay token 42: MUST match tree_logits[0]! */
+    float snap_diff = 0.0f;
+    if (lfm3_state_restore_snap(&m, &st_seq, &snap) != HEXREX_OK || st_seq.cur_pos != 254u) {
+        fprintf(stderr, "[PBT-LFM3-WIN FAIL] prefix snap restore failed\n");
+        return 1;
+    }
+    int32_t root_tok = t_toks[0];
+    lfm3_forward_seq(&m, &st_seq, &root_tok, 1u, false, false, seq_logits);
+    for (uint32_t v = 0; v < LFM3_VOCAB; ++v) {
+        float d = fabsf(tree_logits[v] - seq_logits[v]);
+        if (d > snap_diff) snap_diff = d;
+    }
+
+    lfm3_prefix_snap_free(&snap);
     free(tree_logits);
     free(seq_logits);
     free(post_tree);
@@ -241,10 +356,10 @@ static int pbt_lfm3_sliding_window_boundary(void) {
     lfm3_state_free(&st_seq);
     lfm3_model_free(&m);
 
-    printf("[PBT-LFM3-W256] Sliding-Window W=256 crossing (pos 254..260): tree_diff=%.7f post_commit_diff=%.7f\n",
-           worst_diff, post_diff);
-    if (worst_diff > 1e-4f || post_diff > 1e-4f) {
-        fprintf(stderr, "[PBT-LFM3-W256 FAIL] sliding window boundary mismatch!\n");
+    printf("[PBT-LFM3-W256] Sliding-Window W=256 (pos 254..260): tree=%.7f post=%.7f snap_restore=%.7f\n", worst_diff,
+           post_diff, snap_diff);
+    if (worst_diff > 1e-4f || post_diff > 1e-4f || snap_diff > 1e-4f) {
+        fprintf(stderr, "[PBT-LFM3-W256 FAIL] sliding window / prefix snap mismatch!\n");
         return 1;
     }
     return 0;
@@ -254,6 +369,7 @@ int main(void) {
     int rc = 0;
     rc |= pbt_tree_builder();
     rc |= pbt_linear_blocking();
+    rc |= pbt_sampler_and_specinfer();
     rc |= pbt_lfm3_sliding_window_boundary();
     if (rc == 0) printf("ALL C11 ASAN/UBSAN BOUNDARY PBT TESTS PASSED!\n");
     return rc;

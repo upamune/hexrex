@@ -206,13 +206,15 @@ audit-spills: $(HEX_DIR)/libhexrex_skel.so
 # ============================================================================
 HOST_HDRS       := $(wildcard include/*.h)
 HOST_OBJ_DIR    := $(HOST_DIR)/obj
-HOST_CORE_SRCS  := host/hexrex_fastrpc.c host/hexrex_hxr.c
-HOST_LFM3_SRCS  := $(HOST_CORE_SRCS) host/hexrex_tokenizer.c host/hexrex_lfm3.c host/hexrex_dflash2.c
-HOST_QWEN4_SRCS := $(HOST_CORE_SRCS) host/hexrex_ufs.c host/hexrex_qwen4.c
+HOST_CORE_SRCS   := host/hexrex_fastrpc.c host/hexrex_hxr.c
+HOST_LFM3_SRCS   := $(HOST_CORE_SRCS) host/hexrex_tokenizer.c host/hexrex_lfm3.c host/hexrex_dflash2.c
+HOST_QWEN4_SRCS  := $(HOST_CORE_SRCS) host/hexrex_ufs.c host/hexrex_qwen4.c
+HOST_SERVER_SRCS := $(HOST_LFM3_SRCS) host/hexrex_ufs.c host/hexrex_qwen4.c
 
-HOST_CORE_OBJS  := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_CORE_SRCS))
-HOST_LFM3_OBJS  := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_LFM3_SRCS))
-HOST_QWEN4_OBJS := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_QWEN4_SRCS))
+HOST_CORE_OBJS   := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_CORE_SRCS))
+HOST_LFM3_OBJS   := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_LFM3_SRCS))
+HOST_QWEN4_OBJS  := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_QWEN4_SRCS))
+HOST_SERVER_OBJS := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_SERVER_SRCS))
 
 $(HOST_OBJ_DIR)/host_%.o: host/%.c $(HOST_HDRS)
 	@mkdir -p $(HOST_OBJ_DIR)
@@ -259,7 +261,7 @@ $(HOST_DIR)/hexrex-qwen4: $(HOST_OBJ_DIR)/host_hexrex_qwen4_cli.o $(HOST_QWEN4_O
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(HOST_DIR)/hexrex-server: $(HOST_OBJ_DIR)/host_hexrex_server.o $(HOST_LFM3_OBJS)
+$(HOST_DIR)/hexrex-server: $(HOST_OBJ_DIR)/host_hexrex_server.o $(HOST_SERVER_OBJS)
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
@@ -297,10 +299,10 @@ $(AND_DIR)/hexrex-qwen4: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_qwen4_cli.c $(
 		-o $@ $(AND_LDFLAGS)
 	@echo "[ANDROID ARM64] Built $@ ($$(stat -c%s $@) bytes)"
 
-$(AND_DIR)/hexrex-server: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_server.c $(HOST_LFM3_SRCS)
+$(AND_DIR)/hexrex-server: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_server.c $(HOST_SERVER_SRCS)
 	@mkdir -p $(AND_DIR)
 	$(ANDROID_CC) $(AND_CFLAGS) -DHEXREX_WITH_DFLASH2=1 -Wno-deprecated-declarations \
-		$(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_server.c $(HOST_LFM3_SRCS) \
+		$(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_server.c $(HOST_SERVER_SRCS) \
 		-o $@ $(AND_LDFLAGS)
 	@echo "[ANDROID ARM64] Built $@ ($$(stat -c%s $@) bytes)"
 
@@ -340,10 +342,11 @@ formal:
 		quint run --verbosity=1 --main=spinpool_fixed --invariant=allSafety --max-samples=10000 --max-steps=40 formal/spinpool.qnt > $(BUILD)/formal/spinpool.out 2>&1 & p1=$$!; \
 		quint run --verbosity=1 --invariant=allSafety --max-samples=10000 --max-steps=80 formal/spsc_ring.qnt > $(BUILD)/formal/spsc_ring.out 2>&1 & p2=$$!; \
 		quint run --verbosity=1 --invariant=allSafety --max-samples=10000 --max-steps=80 formal/ufs_lru.qnt > $(BUILD)/formal/ufs_lru.out 2>&1 & p3=$$!; \
-		$(PBT_PYTHON) formal/verify_z3_proofs.py > $(BUILD)/formal/z3.out 2>&1 & p4=$$!; \
+		quint run --verbosity=1 --invariant=allSafety --max-samples=10000 --max-steps=80 formal/multi_arena.qnt > $(BUILD)/formal/multi_arena.out 2>&1 & p4=$$!; \
+		$(PBT_PYTHON) formal/verify_z3_proofs.py > $(BUILD)/formal/z3.out 2>&1 & p5=$$!; \
 		rc=0; \
-		wait $$p1 || rc=1; wait $$p2 || rc=1; wait $$p3 || rc=1; wait $$p4 || rc=1; \
-		cat $(BUILD)/formal/spinpool.out $(BUILD)/formal/spsc_ring.out $(BUILD)/formal/ufs_lru.out $(BUILD)/formal/z3.out; \
+		wait $$p1 || rc=1; wait $$p2 || rc=1; wait $$p3 || rc=1; wait $$p4 || rc=1; wait $$p5 || rc=1; \
+		cat $(BUILD)/formal/spinpool.out $(BUILD)/formal/spsc_ring.out $(BUILD)/formal/ufs_lru.out $(BUILD)/formal/multi_arena.out $(BUILD)/formal/z3.out; \
 		exit $$rc'
 
 PBT_TSAN_CFLAGS := -std=c11 -O2 $(HOST_ARCH) -g -fsanitize=thread -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude
@@ -377,7 +380,7 @@ $(PBT_DIR)/test_pbt_dflash2_boundary: $(PBT_DIR)/asan/test_pbt_dflash2_boundary.
 	@mkdir -p $(PBT_DIR)
 	$(PBT_CC) $(PBT_ASAN_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(PBT_DIR)/libhexrex_pbt.so: $(PBT_DIR)/asan/pbt_server_shim.o $(PBT_ASAN_LFM3_OBJS) $(PBT_DIR)/asan/host_hexrex_ufs.o
+$(PBT_DIR)/libhexrex_pbt.so: $(PBT_DIR)/asan/pbt_server_shim.o $(PBT_ASAN_LFM3_OBJS) $(PBT_DIR)/asan/host_hexrex_ufs.o $(PBT_DIR)/asan/host_hexrex_qwen4.o
 	@mkdir -p $(PBT_DIR)
 	$(PBT_CC) $(PBT_ASAN_CFLAGS) -shared $^ -o $@ $(HOST_LDFLAGS)
 

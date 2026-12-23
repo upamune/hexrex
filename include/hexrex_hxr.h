@@ -58,8 +58,18 @@ void hexrex_dequant_hx4_to_f32(float *out_nk, const hx4_v81_tile_t *tiles, uint3
 void hexrex_dequant_hx4_row(float *out_k, const hx4_v81_tile_t *tiles, uint32_t row_idx, uint32_t K);
 
 /* ============================================================================
+ * HX2_V81 (2-bit, 3.00 bpw) Quantize / Dequantize (bit-exact match with HVX)
+ * ============================================================================ */
+void hexrex_quantize_f32_to_hx2(hx2_v81_tile_t *out_tiles, const float *w_nk, uint32_t N, uint32_t K);
+void hexrex_quantize_bf16_to_hx2(hx2_v81_tile_t *out_tiles, const uint16_t *w_nk_bf16, uint32_t N, uint32_t K);
+void hexrex_quantize_f16_to_hx2(hx2_v81_tile_t *out_tiles, const uint16_t *w_nk_f16, uint32_t N, uint32_t K);
+
+void hexrex_dequant_hx2_to_f32(float *out_nk, const hx2_v81_tile_t *tiles, uint32_t N, uint32_t K);
+void hexrex_dequant_hx2_row(float *out_k, const hx2_v81_tile_t *tiles, uint32_t row_idx, uint32_t K);
+
+/* ============================================================================
  * Multi-threaded Host Linear Projection: Y[M, N] = X[M, K] * W[N, K]^T
- * Supports HXR_DTYPE_HX4_V81, HXR_DTYPE_F16, HXR_DTYPE_BF16, HXR_DTYPE_F32.
+ * Supports HXR_DTYPE_HX4_V81, HXR_DTYPE_HX2_V81, HXR_DTYPE_F16, BF16, F32.
  * Dispatches to Hexagon v81 CDSP when sess != NULL and DSP is active!
  * ============================================================================ */
 void hexrex_set_num_threads(int nthreads);

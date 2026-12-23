@@ -128,6 +128,7 @@ typedef struct {
     uint64_t off_ff1;
     uint64_t off_ff3;
     uint64_t off_hp;
+    uint64_t off_topk;
     uint64_t off_gqa_ctx_desc[DF2_NUM_LAYERS];
     uint64_t off_gqa_blk_desc[DF2_NUM_LAYERS];
     uint64_t off_k_cache[DF2_NUM_LAYERS];
@@ -144,19 +145,20 @@ typedef struct {
     float *buf_ctx_v;     /* [64, 512] */
     float *buf_tap_pack;  /* [64, 5 * 2048] */
 
-    float *buf_h;         /* [16, 2048] */
-    float *buf_x;         /* [16, 2048] */
-    float *buf_xc;        /* [16, 2048] */
-    float *buf_kc;        /* [16, 512] */
-    float *buf_q;         /* [16, 2048] */
-    float *buf_k;         /* [16, 512] */
-    float *buf_v;         /* [16, 512] */
-    float *buf_o;         /* [16, 2048] */
-    float *buf_ff1;       /* [16, 6144] */
-    float *buf_ff3;       /* [16, 6144] */
-    float *buf_dlogits;   /* [15, 128000] (block rows 1..15) */
-    float *buf_hp;        /* [15, 256]    (block rows 1..15) */
-    float *buf_vlogits;   /* [64, 128000] (target verify tree logits) */
+    float *buf_h;                /* [16, 2048] */
+    float *buf_x;                /* [16, 2048] */
+    float *buf_xc;               /* [16, 2048] */
+    float *buf_kc;               /* [16, 512] */
+    float *buf_q;                /* [16, 2048] */
+    float *buf_k;                /* [16, 512] */
+    float *buf_v;                /* [16, 512] */
+    float *buf_o;                /* [16, 2048] */
+    float *buf_ff1;              /* [16, 6144] */
+    float *buf_ff3;              /* [16, 6144] */
+    float *buf_dlogits;          /* [15, 128000] (CPU fallback only) */
+    float *buf_hp;               /* [15, 256]    (block rows 1..15) */
+    hexrex_topk_row_t *buf_topk; /* [15]         (cross-slot NPU Top-16, 1,920 B total!) */
+    float *buf_vlogits;          /* [64, 128000] (target verify tree logits for sampling) */
 } dflash2_state_t;
 
 int dflash2_model_load(dflash2_model_t *dm, const char *hxr_path, hexrex_dsp_session_t *dsp);
@@ -165,6 +167,7 @@ void dflash2_model_free(dflash2_model_t *dm);
 int dflash2_state_alloc(dflash2_state_t *ds, uint32_t max_seq);
 int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm, uint32_t max_seq);
 void dflash2_state_reset(dflash2_state_t *ds);
+void dflash2_state_truncate(dflash2_state_t *ds, uint32_t new_ctx_len);
 void dflash2_state_free(dflash2_state_t *ds);
 
 /* Append `n` committed target tap hidden vectors [n, 5*2048] into drafter KV cache at `ds->ctx_len` */
@@ -183,14 +186,29 @@ void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, ui
                                      const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK],
                                      dflash2_tree_t *out_tree);
 
-/* Execute one full DFlash2 speculative cycle:
- *   1. Draft block-16 on DFlash2 + rank-256 selector + best-first tree (`tree_nodes` draft nodes)
- *   2. Single-pass tree verification on target LFM3-1.7B (`lfm3_forward_tree`)
+/* Execute one full DFlash2 speculative cycle (zero-logits-DRAM greedy NPU path):
+ *   1. Draft block-16 on DFlash2 + cross-slot NPU Top-16 lm_head + rank-256 selector tree
+ *   2. Single-pass zero-logits-DRAM NPU tree verification on target LFM3-1.7B
  *   3. Exact greedy acceptance walk -> `out_tokens[0..*out_num_tokens-1]` (accepted + 1 bonus token)
  *   4. Commit accepted path to BOTH target Conv-7/KV caches AND drafter context KV cache!
  * Guaranteed mathematically identical to greedy target-only decoding! */
 int dflash2_step_greedy(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
                         int32_t anchor_tok, uint32_t tree_nodes, int32_t *out_tokens, uint32_t *out_num_tokens);
+
+/* Execute one full DFlash2 speculative cycle with temperature / top_k / top_p / min_p / repeat_penalty sampling:
+ *   - Uses deterministic best-first tree + coupled exact target sampling at each tree node
+ *   - Mathematically 100% unbiased (P(emit v) == p_target(v)) AND bit-for-bit identical to
+ *     target-only autoregressive sampling under the same RNG seed!
+ *   - `history[0..hist_len-1]` contains all tokens up to and including `anchor_tok` (for repeat_penalty). */
+int dflash2_step_sampled(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
+                         int32_t anchor_tok, uint32_t tree_nodes, hexrex_sampler_cfg_t *sampler, const int32_t *history,
+                         uint32_t hist_len, int32_t *out_tokens, uint32_t *out_num_tokens);
+
+/* Standalone stochastic Leviathan / SpecInfer multi-branch rejection verification step
+ * (for arbitrary stochastic draft proposals q over children; exposed for PBT & Z3 parity tests). */
+int32_t dflash2_specinfer_reject_step(const float *p_target, const float *q_draft, uint32_t vocab_size,
+                                      const int32_t *draft_tokens, uint32_t n_draft, uint64_t *rng_state,
+                                      int32_t *out_accepted_child);
 
 #ifdef __cplusplus
 }

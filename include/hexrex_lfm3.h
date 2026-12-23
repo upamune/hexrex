@@ -114,6 +114,8 @@ typedef struct {
     uint64_t off_ffn3;
     uint64_t off_tap_hidden;
     uint64_t off_commit_desc;
+    uint64_t off_topk;
+    uint64_t off_logits;
     uint64_t off_gqa_desc[LFM3_NUM_LAYERS];
     uint64_t off_conv_state[LFM3_NUM_LAYERS];
     uint64_t off_tree_bx[LFM3_NUM_LAYERS];
@@ -145,19 +147,44 @@ typedef struct {
     /* Captured tap hidden states for DFlash2: [max_batch, 5 * 2048] (carved from acts_arena!) */
     float *tap_hidden;
 
-    /* Reusable forward scratch buffers (buf_h..buf_ffn3 carved from acts_arena!) */
-    float *buf_h;      /* [max_batch, 2048] */
-    float *buf_norm;   /* [max_batch, 2048] */
-    float *buf_op;     /* [max_batch, 2048] */
-    float *buf_bcx;    /* [max_batch, 6144] */
-    float *buf_q;      /* [max_batch, 2048] */
-    float *buf_k;      /* [max_batch, 512] */
-    float *buf_v;      /* [max_batch, 512] */
-    float *buf_gate;   /* [max_batch, 16] */
-    float *buf_ffn1;   /* [max_batch, 7680] */
-    float *buf_ffn3;   /* [max_batch, 7680] */
-    float *buf_logits; /* [max_batch, 128000] */
+    /* Reusable forward scratch buffers (all carved from acts_arena for 100% NPU execution!) */
+    float *buf_h;                /* [max_batch, 2048] */
+    float *buf_norm;             /* [max_batch, 2048] */
+    float *buf_op;               /* [max_batch, 2048] */
+    float *buf_bcx;              /* [max_batch, 6144] */
+    float *buf_q;                /* [max_batch, 2048] */
+    float *buf_k;                /* [max_batch, 512] */
+    float *buf_v;                /* [max_batch, 512] */
+    float *buf_gate;             /* [max_batch, 16] */
+    float *buf_ffn1;             /* [max_batch, 7680] */
+    float *buf_ffn3;             /* [max_batch, 7680] */
+    hexrex_topk_row_t *buf_topk; /* [max_batch] zero-logits-DRAM NPU Top-K output */
+    float *buf_logits;           /* [max_batch, 128000] NPU full-logits output */
 } lfm3_state_t;
+
+/* Sampling parameters (OpenAI-compatible: temperature, top_k, top_p, min_p, repeat_penalty, seed) */
+typedef struct {
+    float temperature;    /* <= 0.0f => greedy argmax */
+    float top_p;          /* (0, 1], default 1.0f */
+    uint32_t top_k;       /* 0 => disabled */
+    float min_p;          /* [0, 1), default 0.0f */
+    float repeat_penalty; /* <= 1.0f => disabled */
+    uint64_t rng_state;   /* SplitMix64 PRNG state */
+} hexrex_sampler_cfg_t;
+
+/* Lightweight multi-turn prefix snapshot (~624 KiB ShortConv-7 states + token IDs;
+ * KV cache rows [0..cur_pos-1] stay in-place in acts_arena!). */
+#define LFM3_NUM_CONV_LAYERS 13u
+
+typedef struct {
+    bool valid;
+    uint32_t cur_pos;
+    uint32_t max_tokens;
+    int32_t *tokens;   /* [cur_pos] exact prefix token IDs */
+    float *conv_snap;  /* [13 * 6 * 2048] FP32 (624 KiB) */
+    float *last_logits;/* [LFM3_VOCAB] FP32 optional cached logits at cur_pos-1 */
+    bool has_last_logits;
+} lfm3_prefix_snap_t;
 
 int lfm3_model_load(lfm3_model_t *m, const char *hxr_path, hexrex_dsp_session_t *dsp);
 void lfm3_model_free(lfm3_model_t *m);
@@ -166,12 +193,23 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
 void lfm3_state_reset(lfm3_state_t *st);
 void lfm3_state_free(lfm3_state_t *st);
 
+/* Prefix cache snapshot save / restore (saves 13x ShortConv-7 rolling states + prefix tokens) */
+int lfm3_prefix_snap_init(lfm3_prefix_snap_t *snap, uint32_t max_tokens, bool store_logits);
+void lfm3_prefix_snap_free(lfm3_prefix_snap_t *snap);
+int lfm3_state_save_snap(const lfm3_model_t *m, const lfm3_state_t *st, const int32_t *tokens, uint32_t n_tokens,
+                         const float *last_logits, lfm3_prefix_snap_t *snap);
+int lfm3_state_restore_snap(const lfm3_model_t *m, lfm3_state_t *st, const lfm3_prefix_snap_t *snap);
+
 /* Forward pass for sequential prompt/decode tokens (automatically commits into cache).
  * If compute_all_logits is false, only computes logits for the LAST token (row M-1) into out_logits[128000].
  * If capture_taps is true, fills st->tap_hidden[0..M-1][5*2048] with post-layer residuals at [2,6,10,18,22]. */
 int lfm3_forward_seq(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, uint32_t M,
-                     bool compute_all_logits, bool capture_taps, float *out_logits   /* [128000] or [M * 128000] */
+                     bool compute_all_logits, bool capture_taps, float *out_logits /* [128000] or [M * 128000] */
 );
+
+/* Zero-logits-DRAM NPU Top-K sequential forward pass (flushes only 128 B/row from NPU!). */
+int lfm3_forward_seq_topk(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, uint32_t M, bool capture_taps,
+                          uint32_t k_top, hexrex_topk_row_t *out_topk);
 
 /* DFlash2 Tree-Verification Forward Pass (does NOT mutate committed cache until commit!).
  *   - M nodes in tree (M <= max_batch, e.g. 34 for Fold8 Ultra)
@@ -181,15 +219,26 @@ int lfm3_forward_seq(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tok
  *   - Computes logits for all M nodes into out_logits[M * 128000]
  *   - Always captures tap_hidden[m][5*2048] for O(1) drafter KV commit! */
 int lfm3_forward_tree(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, const uint32_t *pos_ids,
-                      const int32_t *parent_idx, uint32_t M, float *out_logits   /* [M * 128000] */
+                      const int32_t *parent_idx, uint32_t M, float *out_logits /* [M * 128000] */
 );
+
+/* Zero-logits-DRAM NPU Top-K tree verification (flushes only M * 128 B instead of M * 512 KiB!). */
+int lfm3_forward_tree_topk(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, const uint32_t *pos_ids,
+                           const int32_t *parent_idx, uint32_t M, uint32_t k_top, hexrex_topk_row_t *out_topk);
 
 /* Commit the accepted node path `accepted_nodes[0..num_accept-1]` from the last lfm3_forward_tree()
  * into the persistent Conv-7 state and KV caches, advancing st->cur_pos by num_accept! */
 int lfm3_commit_tree_path(const lfm3_model_t *m, lfm3_state_t *st, const uint32_t *accepted_nodes, uint32_t num_accept);
 
-/* Argmax helper over vocab logits */
+/* Argmax & Sampling helpers */
 int32_t lfm3_argmax(const float *logits, uint32_t vocab_size);
+void hexrex_sampler_init(hexrex_sampler_cfg_t *cfg, float temperature, uint32_t top_k, float top_p, float min_p,
+                         float repeat_penalty, uint64_t seed);
+double hexrex_rng_uniform(uint64_t *rng_state);
+void hexrex_logits_to_probs(const float *logits, uint32_t vocab_size, const hexrex_sampler_cfg_t *cfg,
+                            const int32_t *history, uint32_t hist_len, float *out_probs);
+int32_t hexrex_sample_logits(const float *logits, uint32_t vocab_size, hexrex_sampler_cfg_t *cfg,
+                             const int32_t *history, uint32_t hist_len);
 
 /* Compute logits for a single normalized hidden vector using tied embed_tokens */
 int lfm3_lm_head(const lfm3_model_t *m, const float *h_norm_mk, float *out_logits_mv, uint32_t M);

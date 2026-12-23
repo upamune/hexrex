@@ -67,6 +67,12 @@ int hexrex_sess_ring_exec(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmd, h
 int hexrex_sess_ring_exec_batch(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmds, hexrex_cpl_t *cpls,
                                 uint32_t count);
 
+/* Recover from a CDSP Subsystem Restart (SSR, e.g. AEE_ECONNRESET / 0x8000040d):
+ * reopens the Unsigned PD CDSP session, restarts the SPSC ring worker, and
+ * re-maps/re-binds all previously bound arena slots without dropping model state. */
+int hexrex_sess_recover_ssr(hexrex_dsp_session_t *sess);
+uint32_t hexrex_sess_get_ssr_recoveries(const hexrex_dsp_session_t *sess);
+
 /* Telemetry helpers (Linux / Android /proc/self/status + thermal zones) */
 uint64_t hexrex_get_peak_rss_bytes(void);
 uint64_t hexrex_get_curr_rss_bytes(void);

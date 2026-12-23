@@ -339,5 +339,68 @@ static inline void hexrex_accum_out_vtcm_to_f32(float *restrict c_fp32, const ui
     }
 }
 
+/* ============================================================================
+ * Row-Major FP16 Weight Packer: W_nk[n_valid <= 32, K] -> HMX Weight Croutons
+ * Used by HMX FP16 linear (conv.out_proj, k_proj, v_proj) & NPU lm_head!
+ * Since (k=2*kp, k=2*kp+1) are adjacent in W_nk[n, k], each pair is a single
+ * uint32_t transposed directly into single-cycle VTCM SRAM!
+ * ============================================================================ */
+static inline void hexrex_pack_wgt_nk_fp16_to_vtcm(uint8_t *restrict vtcm_wgt, const uint16_t *restrict w_nk,
+                                                   uint32_t n_valid, uint32_t k_dim, uint32_t k_stride) {
+    const uint32_t n_ktiles = k_dim >> 5;
+    for (uint32_t kt = 0u; kt < n_ktiles; ++kt) {
+        uint32_t *dst_u32 = (uint32_t *)(vtcm_wgt + (size_t)kt * 2048u);
+        const uint32_t k0 = kt << 5;
+        for (uint32_t n = 0u; n < n_valid; ++n) {
+            const uint16_t *row = w_nk + (size_t)n * k_stride + k0;
+            for (uint32_t kp = 0u; kp < 16u; ++kp) {
+                uint32_t pair = (uint32_t)row[2u * kp + 0u] | ((uint32_t)row[2u * kp + 1u] << 16u);
+                dst_u32[kp * 32u + n] = pair;
+            }
+        }
+        for (uint32_t n = n_valid; n < 32u; ++n) {
+            for (uint32_t kp = 0u; kp < 16u; ++kp) {
+                dst_u32[kp * 32u + n] = 0u;
+            }
+        }
+    }
+}
+
+/* General n_valid <= 32 variant of hexrex_accum_out_vtcm_to_f32 (for vocab tails / chunked Top-K) */
+static inline void hexrex_accum_out_vtcm_to_f32_nvalid(float *restrict c_fp32, const uint8_t *restrict vtcm_out,
+                                                       uint32_t m_valid, uint32_t n_valid, uint32_t c_row_stride,
+                                                       int accumulate) {
+    if (n_valid == 32u) {
+        hexrex_accum_out_vtcm_to_f32(c_fp32, vtcm_out, m_valid, c_row_stride, accumulate);
+        return;
+    }
+    const HVX_Vector *src = (const HVX_Vector *)vtcm_out;
+    const HVX_Vector v_one_hf = Q6_V_vsplat_R(0x3C003C00);
+    float tmp0[32] __attribute__((aligned(128)));
+    float tmp1[32] __attribute__((aligned(128)));
+    for (uint32_t s_pair = 0u; s_pair < 16u; ++s_pair) {
+        const uint32_t r0 = s_pair * 2u;
+        const uint32_t r1 = r0 + 1u;
+        if (r0 >= m_valid) break;
+        HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(src[s_pair], v_one_hf);
+        *(HVX_Vector *)tmp0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
+        float *dst0 = c_fp32 + (size_t)r0 * c_row_stride;
+        if (accumulate) {
+            for (uint32_t n = 0u; n < n_valid; ++n) dst0[n] += tmp0[n];
+        } else {
+            for (uint32_t n = 0u; n < n_valid; ++n) dst0[n] = tmp0[n];
+        }
+        if (r1 < m_valid) {
+            *(HVX_Vector *)tmp1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+            float *dst1 = c_fp32 + (size_t)r1 * c_row_stride;
+            if (accumulate) {
+                for (uint32_t n = 0u; n < n_valid; ++n) dst1[n] += tmp1[n];
+            } else {
+                for (uint32_t n = 0u; n < n_valid; ++n) dst1[n] = tmp1[n];
+            }
+        }
+    }
+}
+
 #endif /* __hexagon__ */
 #endif /* HEXREX_HMX_V81_H */
