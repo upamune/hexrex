@@ -31,12 +31,12 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Ensure clang-format & verify 37 C/H files
+      - name: Verify clang-format across 37 C/H files
         run: |
           bash scripts/ci_fast_apt.sh clang-format:clang-format
           make format-check
 
-  # 2. Dual-Compiler Host Build (GCC + Clang) + Android NDK ARMv8.7 Check + Parallel Unit Tests
+  # 2. Dual-Compiler Host Build (GCC + Clang) + Android NDK ARMv8.7 + Parallel Unit Tests (ZERO apt-get!)
   build-test:
     name: Build & Unit Tests (GCC + Clang + NDK ARM64)
     runs-on: ubuntu-24.04
@@ -48,13 +48,15 @@ jobs:
           persist-credentials: false
       - uses: actions/cache@v4
         with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-host-v1-${{ runner.os }}-${{ hashFiles('include/*.h', 'host/*.c', 'tests/*.c', 'Makefile') }}
-          restore-keys: ccache-host-v1-${{ runner.os }}-
-      - name: Ensure ccache
-        run: bash scripts/ci_fast_apt.sh ccache:ccache
+          path: |
+            ${{ env.CCACHE_DIR }}
+            /home/runner/.local/ccache-bin
+          key: ccache-host-v2-${{ runner.os }}-${{ hashFiles('include/*.h', 'host/*.c', 'tests/*.c', 'Makefile') }}
+          restore-keys: ccache-host-v2-${{ runner.os }}-
       - name: Parallel build (GCC + Clang) & run all unit tests
         run: |
+          bash scripts/ci_fast_apt.sh --ccache /home/runner/.local/ccache-bin
+          export PATH="/home/runner/.local/ccache-bin:${PATH}"
           NPROC="$(nproc)"
           ccache -z
           make -j"${NPROC}" HOST_CC="ccache gcc" host
@@ -64,6 +66,7 @@ jobs:
           ccache -s
       - name: Android NDK ARMv8.7-A+dotprod+FP16 cross-compile & NEON codegen check
         run: |
+          export PATH="/home/runner/.local/ccache-bin:${PATH}"
           NDK_BIN="${ANDROID_NDK_LATEST_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           if [[ ! -x "${NDK_BIN}/aarch64-linux-android35-clang" ]]; then
             echo "[INFO] Android NDK r27+/API35 not preinstalled; skipping NDK check"
@@ -91,7 +94,7 @@ jobs:
           done
           echo "[PASS] Android NDK API 35 ARMv8.7-A+dotprod+FP16 objects & NEON/FP16 insns verified!"
 
-  # 3. Static Analysis (cppcheck + full clang-tidy 18 Clang Static Analyzer w/ sound content-hash cache)
+  # 3. Static Analysis (cppcheck + full clang-tidy 18 CSA w/ sound content-hash + .deb cache)
   lint:
     name: Static Analysis (cppcheck + clang-tidy CSA)
     runs-on: ubuntu-24.04
@@ -104,14 +107,15 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .cache/lint
-          key: lint-v1-${{ runner.os }}-${{ hashFiles('.clang-tidy', 'include/*.h', 'host/*.c', 'tests/*.c', 'tests/pbt/*.c') }}
-          restore-keys: lint-v1-${{ runner.os }}-
-      - name: Ensure cppcheck & clang-tidy & run cached full lint
+          key: lint-v2-${{ runner.os }}-${{ hashFiles('.clang-tidy', 'include/*.h', 'host/*.c', 'tests/*.c', 'tests/pbt/*.c') }}
+          restore-keys: lint-v2-${{ runner.os }}-
+      - name: Run cached cppcheck + full clang-tidy CSA
         run: |
-          bash scripts/ci_fast_apt.sh cppcheck:cppcheck clang-tidy:clang-tidy clang:clang
+          APT_DEB_CACHE_DIR=".cache/lint/debs" \
+            bash scripts/ci_fast_apt.sh cppcheck:cppcheck clang-tidy:clang-tidy clang:clang
           make lint
 
-  # 4. Sanitizers & Property-Based Testing (TSan + ASan/UBSan/LSan + Hypothesis)
+  # 4. Sanitizers & Property-Based Testing (TSan + ASan/UBSan/LSan + Hypothesis — ZERO apt-get!)
   sanitizers-pbt:
     name: Sanitizers & PBT (TSan + ASan/UBSan + Hypothesis)
     runs-on: ubuntu-24.04
@@ -123,19 +127,22 @@ jobs:
           persist-credentials: false
       - uses: actions/cache@v4
         with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-pbt-v1-${{ runner.os }}-${{ hashFiles('include/*.h', 'host/*.c', 'tests/pbt/*.c', 'Makefile') }}
-          restore-keys: ccache-pbt-v1-${{ runner.os }}-
+          path: |
+            ${{ env.CCACHE_DIR }}
+            /home/runner/.local/ccache-bin
+          key: ccache-pbt-v2-${{ runner.os }}-${{ hashFiles('include/*.h', 'host/*.c', 'tests/pbt/*.c', 'Makefile') }}
+          restore-keys: ccache-pbt-v2-${{ runner.os }}-
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
           cache-dependency-glob: tests/pbt/test_hypothesis_pbt.py
-      - name: Setup ccache + uv Hypothesis env & run parallel PBT build + tests
+      - name: Setup static ccache + uv Hypothesis & run parallel PBT build + tests
         run: |
-          bash scripts/ci_fast_apt.sh ccache:ccache & p_apt=$!
+          bash scripts/ci_fast_apt.sh --ccache /home/runner/.local/ccache-bin & p_cc=$!
           (uv venv .venv-pbt --quiet && uv pip install --quiet --python .venv-pbt/bin/python hypothesis) & p_uv=$!
-          wait "$p_apt"
+          wait "$p_cc"
           wait "$p_uv"
+          export PATH="/home/runner/.local/ccache-bin:${PATH}"
           make -j"$(nproc)" PBT_CC="ccache gcc" pbt-build
           make PBT_CC="ccache gcc" PBT_PYTHON=".venv-pbt/bin/python" pbt
           ccache -s
@@ -152,13 +159,15 @@ jobs:
           persist-credentials: false
       - uses: actions/cache@v4
         with:
-          path: /home/runner/.cache/quint-ci
-          key: quint-0.35.0-${{ runner.os }}
+          path: |
+            /home/runner/.cache/quint-ci
+            /home/runner/.quint
+          key: quint-0.35.0-v2-${{ runner.os }}
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
           cache-dependency-glob: formal/verify_z3_proofs.py
-      - name: Setup Quint + Z3 in parallel & run all formal checks concurrently
+      - name: Setup Quint (+ Rust evaluator) + Z3 in parallel & run all formal checks concurrently
         run: |
           (
             if [[ ! -x /home/runner/.cache/quint-ci/node_modules/.bin/quint ]]; then
@@ -170,9 +179,13 @@ jobs:
           wait "$p_quint"
           wait "$p_z3"
           export PATH="/home/runner/.cache/quint-ci/node_modules/.bin:${PATH}"
+          # Pre-warm Quint Rust evaluator once (cached in ~/.quint) to prevent parallel download races
+          if [[ ! -d /home/runner/.quint/rust-evaluator-v0.8.0 ]]; then
+            quint run --verbosity=0 --max-samples=1 --max-steps=1 formal/spsc_ring.qnt >/dev/null
+          fi
           make PBT_PYTHON=".venv-formal/bin/python" formal
 
-  # 6. Real ARMv8.7-A+dotprod+FP16 Cross-Compile & QEMU Execution
+  # 6. Real ARMv8.7-A+dotprod+FP16 Cross-Compile & QEMU Execution (w/ .deb + ccache cache!)
   arm64-qemu:
     name: ARMv8.7 NEON+FP16 (QEMU AArch64)
     runs-on: ubuntu-24.04
@@ -184,15 +197,25 @@ jobs:
           persist-credentials: false
       - uses: actions/cache@v4
         with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-arm64-v1-${{ runner.os }}-${{ hashFiles('include/*.h', 'host/*.c', 'tests/*.c', 'Makefile') }}
-          restore-keys: ccache-arm64-v1-${{ runner.os }}-
-      - name: Install ARM64 toolchain + QEMU & run parallel ARMv8.7 tests
+          path: |
+            ${{ env.CCACHE_DIR }}
+            /home/runner/.local/ccache-bin
+          key: ccache-arm64-v2-${{ runner.os }}-${{ hashFiles('include/*.h', 'host/*.c', 'tests/*.c', 'Makefile') }}
+          restore-keys: ccache-arm64-v2-${{ runner.os }}-
+      - uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/arm64-debs
+          key: arm64-debs-v1-${{ runner.os }}-ubuntu2404
+      - name: Install ARM64 toolchain + QEMU (cached .debs) & run parallel ARMv8.7 tests
         run: |
-          bash scripts/ci_fast_apt.sh \
-            ccache:ccache \
+          bash scripts/ci_fast_apt.sh --ccache /home/runner/.local/ccache-bin & p_cc=$!
+          APT_DEB_CACHE_DIR="/home/runner/.cache/arm64-debs" bash scripts/ci_fast_apt.sh \
             aarch64-linux-gnu-gcc:gcc-aarch64-linux-gnu \
-            qemu-aarch64:qemu-user
+            file:/usr/aarch64-linux-gnu/include/stdio.h:libc6-dev-arm64-cross \
+            qemu-aarch64:qemu-user & p_apt=$!
+          wait "$p_cc"
+          wait "$p_apt"
+          export PATH="/home/runner/.local/ccache-bin:${PATH}"
           make -j"$(nproc)" ARM64_QEMU_CC="ccache aarch64-linux-gnu-gcc" verify-arm64-qemu
           dis="$(aarch64-linux-gnu-objdump -d build/arm64-qemu/hexrex-cli)"
           for insn in fcvtl fmla yield; do
