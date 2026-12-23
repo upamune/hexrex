@@ -113,6 +113,7 @@ typedef struct {
     uint32_t pending_ctx; /* Trailing rows of ctx_len still in buf_tap_pack. */
     bool adaptive_tree; /* Use the Fold8 cost model to stop expanding the tree. */
     bool code_prior; /* Request-local C token pair scores for adaptive greedy. */
+    uint8_t code_blocks, code_tokens; /* First eight learned blocks, excluding prompt lookup. */
     uint32_t last_tree_nodes; /* Excludes the already verified anchor. */
     uint32_t opening_pos, opening_len;
     int32_t opening[DF2_BLOCK - 1u]; /* Request-local prompt lookup, excluding the anchor. */
@@ -168,7 +169,7 @@ typedef struct {
     float *buf_ff3;              /* [16, 6144] */
     float *buf_dlogits;          /* [15, 128000] (CPU fallback only) */
     float *buf_hp;               /* [15, 256]    (block rows 1..15) */
-    hexrex_topk_row_t *buf_topk; /* [15]         (cross-slot NPU Top-16, 1,920 B total!) */
+    hexrex_topk_row_t *buf_topk; /* [15] Top-16 or 15 wide DSP rows for the C shortlist. */
     float *buf_lse;              /* [16]         (exact NPU log-sum-exp for cm[k], 64 B!) */
     float *buf_vlogits;          /* [64, 128000] (target verify tree logits for sampling) */
     int32_t *run_hist;           /* [max_seq + DF2_BLOCK + 8] reusable sampled-step history (0 malloc!) */

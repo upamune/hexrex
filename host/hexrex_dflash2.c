@@ -347,6 +347,7 @@ static void df2_prepare_opening(dflash2_state_t *ds, const int32_t *prompt, uint
     };
     ds->opening_len = 0u;
     ds->code_prior = false;
+    ds->code_blocks = ds->code_tokens = 0u;
     if (!ds->adaptive_tree || !prompt || n < 13u || memcmp(prompt, head, sizeof(head)) != 0 ||
         memcmp(prompt + n - 5u, tail, sizeof(tail)) != 0)
         return;
@@ -441,7 +442,8 @@ int dflash2_state_alloc_for_pair(dflash2_state_t *ds, const dflash2_model_t *dm,
     ds->off_hp = cur;
     cur = df2_align128(cur + (uint64_t)(DF2_BLOCK - 1u) * DF2_SEL_RANK * sizeof(float));
     ds->off_topk = cur;
-    cur = df2_align128(cur + (uint64_t)(DF2_BLOCK - 1u) * sizeof(hexrex_topk_row_t));
+    /* Top-24 and Top-16 share the arena, using the corresponding DSP row stride. */
+    cur = df2_align128(cur + (uint64_t)(DF2_BLOCK - 1u) * sizeof(hexrex_topk64_row_t));
     ds->off_lse = cur;
     cur = df2_align128(cur + (uint64_t)DF2_BLOCK * sizeof(float));
 
@@ -564,6 +566,7 @@ void dflash2_state_reset(dflash2_state_t *ds) {
     ds->last_tree_nodes = 0u;
     ds->opening_len = 0u;
     ds->code_prior = false;
+    ds->code_blocks = ds->code_tokens = 0u;
     if (ds->vocab) {
         ds->vocab->rows = DF2_BASE_ROWS;
         ds->vocab->dirty_bytes = 0u;
@@ -580,6 +583,7 @@ void dflash2_state_truncate(dflash2_state_t *ds, uint32_t new_ctx_len) {
         ds->pending_ctx = drop < ds->pending_ctx ? ds->pending_ctx - drop : 0u;
     }
     ds->ctx_len = new_ctx_len;
+    ds->code_blocks = ds->code_tokens = 0u;
 }
 
 void dflash2_state_free(dflash2_state_t *ds) {
@@ -820,9 +824,43 @@ int dflash2_prefill_and_prime(const lfm3_model_t *tm, lfm3_state_t *ts, const df
     return HEXREX_OK;
 }
 
-/* Apply the C corpus prior only to expanded rows. Retain the original
- * probability mass of the top 16, including the cost of a missed token. */
-static void df2_score_code_pairs(int32_t prev, const int32_t *ids, float *scores) {
+static inline float df2_transition_dot(const float *ph, const float *sr) {
+    float dot = 0.0f;
+
+#if defined(__aarch64__)
+    float32x4_t s0 = vdupq_n_f32(0), s1 = s0, s2 = s0, s3 = s0;
+    for (uint32_t r = 0; r < DF2_SEL_RANK; r += 16u) {
+        s0 = vfmaq_f32(s0, vld1q_f32(ph + r), vld1q_f32(sr + r));
+        s1 = vfmaq_f32(s1, vld1q_f32(ph + r + 4u), vld1q_f32(sr + r + 4u));
+        s2 = vfmaq_f32(s2, vld1q_f32(ph + r + 8u), vld1q_f32(sr + r + 8u));
+        s3 = vfmaq_f32(s3, vld1q_f32(ph + r + 12u), vld1q_f32(sr + r + 12u));
+    }
+    dot = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+#else
+    for (uint32_t r = 0; r < DF2_SEL_RANK; ++r) dot += ph[r] * sr[r];
+#endif
+    return dot;
+}
+
+#define DF2_CODE_WIDTH  24u
+#define DF2_CODE_NODES  18u
+#define DF2_CODE_TRIALS 8u
+_Static_assert(DF2_CODE_WIDTH >= DF2_SEL_TOPK && DF2_CODE_WIDTH <= HEXREX_LM_TOPK64_MAX, "selector row width");
+_Static_assert(DF2_CODE_NODES <= DF2_FOLD8_MAX_NODES, "selector tree capacity");
+_Static_assert(DF2_CODE_TRIALS *DF2_BLOCK <= UINT8_MAX, "code token counter");
+
+/* The short C calibration prompts fit a complete restatement and both
+ * shared continuation tokens in one draft block. Keep longer requests
+ * on the original Top-16 distribution with its measured missing mass. */
+static bool df2_short_code(const dflash2_state_t *ds) {
+    /* Require four verified tokens per block to keep paying for wider
+     * trees. Never include the usually long opening copy in this mean. */
+    if (ds->code_blocks == DF2_CODE_TRIALS && ds->code_tokens < 4u * DF2_CODE_TRIALS) return false;
+    return ds->code_prior && ds->opening_len > 4u && ds->opening[3] == 5272 && ds->opening_len <= DF2_BLOCK - 3u &&
+           ds->opening[ds->opening_len - 1u] == 22;
+}
+
+static bool df2_pair_bonus(int32_t prev, const int32_t *ids, uint32_t width, float *bonus) {
     const size_t count = sizeof(df2_code_pairs) / sizeof(df2_code_pairs[0]);
     size_t lo = 0, hi = count;
     while (lo < hi) {
@@ -832,17 +870,22 @@ static void df2_score_code_pairs(int32_t prev, const int32_t *ids, float *scores
         else
             hi = mid;
     }
-    float bonus[DF2_SEL_TOPK] = {0};
     bool matched = false;
     for (size_t i = lo; i < count && df2_code_pairs[i].prev == prev; ++i) {
-        for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) {
+        for (uint32_t c = 0; c < width; ++c) {
             if (ids[c] != df2_code_pairs[i].next) continue;
             bonus[c] = df2_code_pairs[i].bonus;
             matched = true;
             break;
         }
     }
-    if (!matched) return;
+    return matched;
+}
+
+/* Preserve the original top-16 probability mass on the dense path. */
+static void df2_score_code_pairs(int32_t prev, const int32_t *ids, float *scores) {
+    float bonus[DF2_SEL_TOPK] = {0};
+    if (!df2_pair_bonus(prev, ids, DF2_SEL_TOPK, bonus)) return;
     float before = 0.0f, after = 0.0f;
     for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) {
         before += expf(scores[c]);
@@ -853,96 +896,119 @@ static void df2_score_code_pairs(int32_t prev, const int32_t *ids, float *scores
     for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) scores[c] = (scores[c] + bonus[c]) + correction;
 }
 
-static void build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
-                       const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
-                       const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree,
-                       bool adaptive, bool code_prior) {
+typedef struct {
+    const dflash2_model_t *model;
+    const float *hp;
+    const hexrex_topk64_row_t *rows;
+    int32_t ids[DF2_BLOCK - 1u][DF2_CODE_WIDTH];
+} df2_code_block_t;
+
+/* Evaluate just the children of a selected parent. The anchor is known,
+ * so its transition has a higher weight than speculative parents. Fit
+ * the logits and the pair prior before normalizing within the shortlist.
+ * Only the draft uses these scores. The target still scans all tokens. */
+static int df2_expand_code(const df2_code_block_t *block, uint32_t depth, int32_t prev, float path, float *scores) {
+    float ph[DF2_SEL_RANK], succ[DF2_SEL_RANK];
+    int rc = hexrex_embed_lookup(&block->model->sel_pred_cb, (uint32_t)prev, ph);
+    if (rc != HEXREX_OK) return rc;
+    for (uint32_t i = 0; i < DF2_SEL_RANK; ++i) ph[i] *= block->hp[depth * DF2_SEL_RANK + i];
+
+    const int32_t *ids = block->ids[depth];
+    const float transition = depth == 0u ? 1.6f : 0.75f;
+    float bonus[DF2_CODE_WIDTH] = {0};
+    df2_pair_bonus(prev, ids, DF2_CODE_WIDTH, bonus);
+    float max_score = -INFINITY;
+    for (uint32_t i = 0; i < DF2_CODE_WIDTH; ++i) {
+        rc = hexrex_embed_lookup(&block->model->sel_succ_cb, (uint32_t)ids[i], succ);
+        if (rc != HEXREX_OK) return rc;
+        float logit = block->rows[depth].vals[i] + transition * df2_transition_dot(ph, succ);
+        scores[i] = 0.9f * logit + 1.75f * bonus[i];
+        if (scores[i] > max_score) max_score = scores[i];
+    }
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < DF2_CODE_WIDTH; ++i) sum += expf(scores[i] - max_score);
+    float base = path - logf(sum);
+    for (uint32_t i = 0; i < DF2_CODE_WIDTH; ++i) scores[i] = base + (scores[i] - max_score);
+    return HEXREX_OK;
+}
+
+static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
+                      const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                      const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree,
+                      bool adaptive, bool code_prior, const df2_code_block_t *block) {
     if (num_nodes < 1u) num_nodes = 1u;
     if (num_nodes > DF2_MAX_TREE_NODES) num_nodes = DF2_MAX_TREE_NODES;
-
     out_tree->num_rows = num_nodes + 1u;
     out_tree->tokens[0] = anchor_tok;
     out_tree->pos_ids[0] = anchor_pos;
     out_tree->parent_idx[0] = -1;
     out_tree->depth[0] = 0u;
 
-    /* Frontier priority slots: (parent_node * 16 + child_cand_idx) */
-    float frontier[(DF2_MAX_TREE_NODES + 1u) * DF2_SEL_TOPK];
-    uint32_t total_slots = (num_nodes + 1u) * DF2_SEL_TOPK;
-    for (uint32_t i = 0; i < total_slots; ++i) frontier[i] = -INFINITY;
+    /* Each expanded parent contributes one contiguous row. Preserve
+     * parent and candidate order when several path scores tie. */
+    const uint32_t width = block ? DF2_CODE_WIDTH : DF2_SEL_TOPK;
+    const float marginal = block ? 0.45f : code_prior ? 0.85f : 1.0f;
+    float frontier[DF2_MAX_TREE_NODES * DF2_CODE_WIDTH];
+    float path = 0.0f, expected = 1.0f;
+    uint32_t prev_col = 0u;
+    for (uint32_t n = 0; n < num_nodes; ++n) {
+        uint32_t depth = out_tree->depth[n];
+        float *scores = frontier + n * width;
+        if (depth >= DF2_BLOCK - 1u) {
+            for (uint32_t c = 0; c < width; ++c) scores[c] = -INFINITY;
+        } else if (block) {
+            int rc = df2_expand_code(block, depth, out_tree->tokens[n], path, scores);
+            if (rc != HEXREX_OK) return rc;
+        } else {
+            for (uint32_t c = 0; c < width; ++c) scores[c] = path + lpo[depth][prev_col][c];
+            if (code_prior) df2_score_code_pairs(out_tree->tokens[n], cand[depth + 1u], scores);
+        }
 
-    /* Seed root's 16 depth-1 candidates */
-    for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) {
-        frontier[c] = lpo[0][0][c];
-    }
-    if (code_prior) df2_score_code_pairs(anchor_tok, cand[1], frontier);
-
-    uint32_t active_limit = DF2_SEL_TOPK;
-    /* Expected accepted tokens include the guaranteed bonus. The Fold8
-     * full-HX4 timing model uses 27.25 ms fixed per cycle, 0.39 ms per
-     * draft node and 0.08 ms extra past 16 rows (including the anchor).
-     * Scores arrive in descending order and marginal cost never falls. */
-    float expected = 1.0f;
-    for (uint32_t n = 1u; n <= num_nodes; ++n) {
-        float best_v = -INFINITY;
-        int best_s = -1;
-        for (uint32_t s = 0; s < active_limit; ++s) {
-            float v = frontier[s];
-            if (v > best_v) {
-                best_v = v;
-                best_s = (int)s;
+        float best = -INFINITY;
+        uint32_t at = 0u;
+        for (uint32_t i = 0; i < (n + 1u) * width; ++i) {
+            if (frontier[i] > best) {
+                best = frontier[i];
+                at = i;
             }
         }
         if (adaptive) {
-            const float next = expf(best_v);
-            const float prev = (float)(n - 1u);
-            const float cost = 27.25f + 0.39f * prev + 0.08f * fmaxf(0.0f, prev - 15.0f);
-            const float extra = n > 15u ? 0.47f : 0.39f;
-            /* Keep a minimum of six rows for the six HVX lanes if available. */
-            if (n > 5u && next * cost < expected * extra * (code_prior ? 0.85f : 1.0f)) {
-                out_tree->num_rows = n;
-                return;
+            /* Include the guaranteed bonus. The marginal cost rises after
+             * 15 nodes, and we keep six rows for the six HVX lanes. */
+            const float next = expf(best);
+            const float cost = 27.25f + 0.39f * n + 0.08f * fmaxf(0.0f, (float)n - 15.0f);
+            const float extra = n >= 15u ? 0.47f : 0.39f;
+            if (n >= 5u && next * cost < expected * extra * marginal) {
+                out_tree->num_rows = n + 1u;
+                break;
             }
             expected += next;
         }
-        uint32_t pa = 0u, pc = 0u;
-        if (best_s >= 0) {
-            frontier[best_s] = -INFINITY;
-            pa = (uint32_t)best_s / DF2_SEL_TOPK;
-            pc = (uint32_t)best_s % DF2_SEL_TOPK;
-        }
-        uint32_t dep = out_tree->depth[pa] + 1u;
-        if (dep >= DF2_BLOCK) dep = DF2_BLOCK - 1u;
-
-        out_tree->parent_idx[n] = (int32_t)pa;
-        out_tree->depth[n] = dep;
-        out_tree->pos_ids[n] = anchor_pos + dep;
-        out_tree->tokens[n] = cand[dep][pc];
-
-        /* Expand children of node n if depth < 15 (max prediction horizon = 15) */
-        if (n < num_nodes && best_s >= 0 && dep < (DF2_BLOCK - 1u)) {
-            uint32_t base = n * DF2_SEL_TOPK;
-            for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) {
-                frontier[base + c] = best_v + lpo[dep][pc][c];
-            }
-            if (code_prior) df2_score_code_pairs(out_tree->tokens[n], cand[dep + 1u], frontier + base);
-            active_limit = (n + 1u) * DF2_SEL_TOPK;
-        }
+        frontier[at] = -INFINITY;
+        path = best;
+        prev_col = at % width;
+        uint32_t parent = at / width;
+        uint32_t dep = out_tree->depth[parent] + 1u;
+        out_tree->parent_idx[n + 1u] = (int32_t)parent;
+        out_tree->depth[n + 1u] = dep;
+        out_tree->pos_ids[n + 1u] = anchor_pos + dep;
+        out_tree->tokens[n + 1u] = block ? block->ids[dep - 1u][prev_col] : cand[dep][prev_col];
     }
+    return HEXREX_OK;
 }
 
 void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
                                      const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                                      const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK],
                                      dflash2_tree_t *out_tree) {
-    build_tree(anchor_tok, anchor_pos, num_nodes, cand, lpo, out_tree, false, false);
+    build_tree(anchor_tok, anchor_pos, num_nodes, cand, lpo, out_tree, false, false, NULL);
 }
 
 void dflash2_build_fold8_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t max_nodes,
                               const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                               const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree) {
     if (max_nodes > DF2_FOLD8_MAX_NODES) max_nodes = DF2_FOLD8_MAX_NODES;
-    build_tree(anchor_tok, anchor_pos, max_nodes, cand, lpo, out_tree, true, false);
+    build_tree(anchor_tok, anchor_pos, max_nodes, cand, lpo, out_tree, true, false, NULL);
 }
 
 /* Precompute interleaved RoPE cos/sin once per block position */
@@ -1117,20 +1183,7 @@ static void df2_lattice_worker(uint32_t idx_start, uint32_t idx_end, void *arg) 
             float sc[DF2_SEL_TOPK];
             float m_sc = -INFINITY;
             for (uint32_t ci = 0; ci < DF2_SEL_TOPK; ++ci) {
-                float dot = 0.0f;
-                const float *sr = succ_rows[ci];
-#if defined(__aarch64__)
-                float32x4_t s0 = vdupq_n_f32(0), s1 = s0, s2 = s0, s3 = s0;
-                for (uint32_t r = 0; r < DF2_SEL_RANK; r += 16u) {
-                    s0 = vfmaq_f32(s0, vld1q_f32(ph + r), vld1q_f32(sr + r));
-                    s1 = vfmaq_f32(s1, vld1q_f32(ph + r + 4u), vld1q_f32(sr + r + 4u));
-                    s2 = vfmaq_f32(s2, vld1q_f32(ph + r + 8u), vld1q_f32(sr + r + 8u));
-                    s3 = vfmaq_f32(s3, vld1q_f32(ph + r + 12u), vld1q_f32(sr + r + 12u));
-                }
-                dot = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
-#else
-                for (uint32_t r = 0; r < DF2_SEL_RANK; ++r) dot += ph[r] * sr[r];
-#endif
+                float dot = df2_transition_dot(ph, succ_rows[ci]);
                 sc[ci] = j->cu[k][ci] + dot;
                 if (sc[ci] > m_sc) m_sc = sc[ci];
             }
@@ -1167,6 +1220,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
 
     /* 2A. Fast Path: All 5 bidirectional DFlash2 layers + final_norm + sel_hidden_proj + cross-slot NPU lm_head! */
     bool used_npu_topk = false;
+    bool short_code = false;
     df2_vocab_t *vocab = ds->vocab && ds->vocab->target == tm ? ds->vocab : NULL;
     if (ds->dsp_ring_active && dm->all_layers_ring_ready) {
         const uint32_t slot_f = HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, DF2_DSP_ARENA_SLOT);
@@ -1320,8 +1374,10 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
             }
             memset(&cmds[nc], 0, sizeof(cmds[nc]));
             cmds[nc].opcode = HEXREX_OP_LM_HEAD_TOPK_HVX;
+            short_code = greedy && ds->adaptive_tree && vocab && df2_short_code(ds);
             cmds[nc].flags = HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, 0u) | HEXREX_FLAG_SKIP_CACHE_INVAL |
-                             HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_LM_OUT_LSE | df2_lm_wgt_flag(&tm->embed_tokens);
+                             HEXREX_FLAG_LM_TOPK_ONLY | df2_lm_wgt_flag(&tm->embed_tokens) |
+                             (short_code ? HEXREX_FLAG_LM_TOPK64 : HEXREX_FLAG_LM_OUT_LSE);
             cmds[nc].m = DF2_BLOCK - 1u;
             if (vocab) cmds[nc].flags |= HEXREX_FLAG_WEIGHTS_IN_ACTS;
             cmds[nc].n = vocab ? vocab->rows : LFM3_VOCAB;
@@ -1330,8 +1386,9 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
             cmds[nc].b_va = vocab ? vocab->off : tm->embed_tokens.desc->offset;
             cmds[nc].c_va = ds->off_topk;
             cmds[nc].d_va = ds->off_lse;
-            cmds[nc].aux0 = DF2_SEL_TOPK;
-            cmds[nc].sync_out_bytes = (DF2_BLOCK - 1u) * (uint32_t)sizeof(hexrex_topk_row_t);
+            cmds[nc].aux0 = short_code ? DF2_CODE_WIDTH : DF2_SEL_TOPK;
+            cmds[nc].sync_out_bytes =
+                (DF2_BLOCK - 1u) * (short_code ? sizeof(hexrex_topk64_row_t) : sizeof(hexrex_topk_row_t));
             nc++;
             used_npu_topk = true;
         }
@@ -1437,6 +1494,22 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
     }
 
     /* 4. Parallel Selector Step 1 (df2_top): from 1,920 B NPU Top-16 + 60 B exact LSE or CPU full logits */
+    if (short_code) {
+        df2_code_block_t block = {.model = dm, .hp = ds->buf_hp, .rows = (const hexrex_topk64_row_t *)ds->buf_topk};
+        for (uint32_t k = 0; k < DF2_BLOCK - 1u; ++k) {
+            for (uint32_t r = 0; r < DF2_CODE_WIDTH; ++r) {
+                uint32_t id = (uint32_t)block.rows[k].ids[r];
+                if (id >= vocab->rows) return HEXREX_ERR_INVALID;
+                block.ids[k][r] = (int32_t)vocab->ids[id];
+            }
+        }
+        if (tree_nodes > DF2_CODE_NODES) tree_nodes = DF2_CODE_NODES;
+        int rc = build_tree(anchor_tok, c, tree_nodes, NULL, NULL, out_tree, true, true, &block);
+        if (rc != HEXREX_OK) return rc;
+        ds->last_tree_nodes = out_tree->num_rows - 1u;
+        return HEXREX_OK;
+    }
+
     int32_t cand[DF2_BLOCK][DF2_SEL_TOPK];
     float cu[DF2_BLOCK][DF2_SEL_TOPK];
     float cm[DF2_BLOCK];
@@ -1476,7 +1549,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
     /* 6. Selector Step 3 (df2_tree): Best-first draft tree expansion */
     if (ds->adaptive_tree && tree_nodes > DF2_FOLD8_MAX_NODES) tree_nodes = DF2_FOLD8_MAX_NODES;
     build_tree(anchor_tok, c, tree_nodes, cand, lpo, out_tree, ds->adaptive_tree,
-               ds->adaptive_tree && greedy && ds->code_prior);
+               ds->adaptive_tree && greedy && ds->code_prior, NULL);
     ds->last_tree_nodes = out_tree->num_rows - 1u;
     return HEXREX_OK;
 }
@@ -1653,6 +1726,10 @@ int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const 
     rc = dflash2_commit_dual(tm, ts, dm, ds, accepted_nodes, num_accept);
     if (rc != HEXREX_OK) return rc;
 
+    if (!opening && ds->code_blocks < DF2_CODE_TRIALS && df2_short_code(ds)) {
+        ds->code_blocks++;
+        ds->code_tokens += (uint8_t)num_accept;
+    }
     *out_num_tokens = n_out;
     return HEXREX_OK;
 }

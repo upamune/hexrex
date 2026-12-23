@@ -326,8 +326,10 @@ static int test_opening_tree(void) {
 
     /* A new request must replace even an exact-length cache hit. */
     prompt[5] = 340;
+    ds.code_blocks = 8;
+    ds.code_tokens = 21;
     dflash2_prepare_vocab(&ds, prompt, n);
-    if (!ds.code_prior) return 1;
+    if (!ds.code_prior || ds.code_blocks || ds.code_tokens) return 1;
     prompt[5] = 75;
     prompt[4] = 55645;
     prompt[7] = 123;
@@ -364,19 +366,25 @@ static int test_pending_context(void) {
     const size_t kv = DF2_BLOCK * DF2_KV_HEADS * DF2_HEAD_DIM;
     int failed = ds.buf_xc + DF2_BLOCK * DF2_HIDDEN != ds.buf_ctx_x || ds.buf_k + kv != ds.buf_ctx_k ||
                  ds.buf_v + kv != ds.buf_ctx_v;
+    /* A Top-24 request uses the wide DSP row stride even with just 24 live IDs. */
+    failed |= ds.off_topk + (DF2_BLOCK - 1u) * sizeof(hexrex_topk64_row_t) > ds.off_lse;
     ds.batch_context = true;
     ds.ctx_len = 32u;
     ds.pending_ctx = DF2_BLOCK;
+    ds.code_blocks = 5;
+    ds.code_tokens = 22;
     dflash2_state_truncate(&ds, 21u);
-    failed |= ds.ctx_len != 21u || ds.pending_ctx != 5u;
+    failed |= ds.ctx_len != 21u || ds.pending_ctx != 5u || ds.code_blocks || ds.code_tokens;
     dflash2_state_truncate(&ds, 13u);
     failed |= ds.ctx_len != 13u || ds.pending_ctx != 0u;
     failed |= dflash2_flush_context(&dm, &ds) != HEXREX_OK;
 
     ds.pending_ctx = 14u;
     failed |= dflash2_flush_context(&dm, &ds) != HEXREX_ERR_INVALID || ds.ctx_len != 13u;
+    ds.code_blocks = 8;
+    ds.code_tokens = 40;
     dflash2_state_reset(&ds);
-    failed |= !ds.batch_context || ds.pending_ctx != 0u || ds.ctx_len != 0u;
+    failed |= !ds.batch_context || ds.pending_ctx != 0u || ds.ctx_len != 0u || ds.code_blocks || ds.code_tokens;
     dflash2_state_free(&ds);
     printf("[TEST_DFLASH2] Joined K/V layout, truncate and reset: %s\n", failed ? "FAIL" : "PASS");
     return failed;
