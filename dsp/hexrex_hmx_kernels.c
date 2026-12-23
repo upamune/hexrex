@@ -180,9 +180,14 @@ _Static_assert(64u * 10240u * sizeof(uint16_t) <= VTCM_SIZE_ACT, "two activation
 _Static_assert(2048u + FOLD8_SHORT_DEPTH * FOLD8_SHORT_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT,
                "short HX4 staging");
 _Static_assert(FOLD8_SHORT_TILES * 64u * 2048u <= VTCM_SIZE_WGT_SLOT, "short HX4 panel");
-_Static_assert(6144u / 32u >= (FOLD8_SHORT_DEPTH - 1u) * FOLD8_SHORT_TILES,
+/* Four up tiles let four workers each apply SwiGLU to one completed tile. */
+#define FOLD8_FFN_TILES 4u
+_Static_assert(2048u + FOLD8_SHORT_DEPTH * FOLD8_FFN_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT,
+               "FFN gate/up staging");
+_Static_assert(FOLD8_FFN_TILES * 64u * 2048u <= VTCM_SIZE_WGT_SLOT, "FFN gate/up panel");
+_Static_assert(6144u / 32u >= (FOLD8_SHORT_DEPTH - 1u) * FOLD8_FFN_TILES,
                "initial DMA submissions stay in the gate projection");
-_Static_assert((6144u / 32u) % FOLD8_SHORT_TILES == 0u && (7680u / 32u) % FOLD8_SHORT_TILES == 0u,
+_Static_assert((6144u / 32u) % FOLD8_FFN_TILES == 0u && (7680u / 32u) % FOLD8_FFN_TILES == 0u,
                "no panel may cross the gate/up boundary");
 /* FFN down uses the same queue with one 108 or 135 KiB tile per panel. */
 _Static_assert(2048u + FOLD8_SHORT_DEPTH * (7680u / 32u) * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "FFN down staging");
@@ -318,6 +323,7 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
      * also omit x, but keep their wide panels and separate activation area. */
     const int down = !ffn && hx4 && !j->lm_head && !j->x && (kt == 192u || kt == 240u);
     if (small) group = FOLD8_SHORT_TILES;
+    if (ffn) group = FOLD8_FFN_TILES;
     if (down) group = 1u;
     if (lm) group = j->top1 ? LM_GREEDY_TILES : LM_BANK_TILES;
     uint32_t split = j->width / 32u;
@@ -334,13 +340,30 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
         act = panel[1] + LM_BANK_BYTES;
     }
     int controller = lane == 0u;
-    int worker = lane || j->threads == 1u;
+    /* With all six HVX contexts, the controller unpacks the final stripe
+     * while waiting for the five workers. Counts are pairs of HX4 tiles.
+     * The longer reductions leave less time to help on large LM batches. */
+    uint32_t assist = 0u;
+    if (j->threads == 6u) {
+        if (ffn)
+            assist = 19u;
+        else if (down)
+            assist = kt == 240u ? 10u : 8u;
+        else if (small)
+            assist = 4u;
+        else if (lm && rows <= 16u)
+            assist = 44u;
+    }
+    int worker = lane || j->threads == 1u || assist;
     uint32_t id = lane ? lane - 1u : 0u;
+    const int parallel_glu = ffn && j->threads == 6u;
+    const int glu_worker = parallel_glu && lane && id < FOLD8_FFN_TILES;
     /* A fast worker can start the last DMA while a slower worker still
      * unpacks the previous use of that bank. Never repartition a tail:
      * truncate each worker's own stripe to the remaining units. */
-    const uint32_t lo = group * units * id / lanes;
-    const uint32_t limit = group * units * (id + 1u) / lanes;
+    const uint32_t shared = group * units - assist;
+    const uint32_t lo = controller && assist ? shared : shared * id / lanes;
+    const uint32_t limit = controller && assist ? group * units : shared * (id + 1u) / lanes;
     const uint32_t depth = (small || down) ? FOLD8_SHORT_DEPTH : hx4 ? 3u : 2u;
     const uint32_t lead = depth - 1u;
     uint8_t *stage = tile + 2048u;
@@ -385,6 +408,9 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
             if (nt >= 2u * group) {
                 while (atomic_load_explicit(&j->consumed, memory_order_acquire) < nt - group) {}
             }
+            /* Reusing this bank implies HMX has stored the up panel from
+             * two iterations ago. Its gate and up results stay in MOE. */
+            if (glu_worker && nt >= split + 2u * group) fold8_glu(j, nt - split - 2u * group + id, 1u);
             if (hx4) {
                 dsp_unpack_hx4_job_t job = {panel[bank], (const hx4_v81_tile_t *)src, staged};
                 dsp_unpack_hx4_worker(2u * lo, 2u * hi, &job);
@@ -418,9 +444,16 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
             }
             atomic_store_explicit(&j->consumed, nt + count, memory_order_release);
             /* Workers may refill the expanded bank during this panel's SwiGLU. */
-            if (ffn && nt >= split) fold8_glu(j, nt - split, count);
+            if (ffn && !parallel_glu && nt >= split) fold8_glu(j, nt - split, count);
         }
         bank ^= 1u;
+    }
+    /* The final two panels have no subsequent bank reuse. Finish both
+     * before the pool joins and starts the down projection. */
+    if (glu_worker) {
+        while (atomic_load_explicit(&j->consumed, memory_order_acquire) < tiles) {}
+        fold8_glu(j, split - 2u * group + id, 1u);
+        fold8_glu(j, split - group + id, 1u);
     }
     /* Drain even if an incomplete descriptor forced direct reads. */
     if (active) (void)Q6_R_dmwait();
