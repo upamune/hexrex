@@ -57,6 +57,27 @@ PROMPTS = [
 ]
 
 
+# Additional C function requests for the short phrase tables only.
+FUNCTIONS = [
+    "vector addition", "matrix multiplication", "array intersection", "Manhattan distance",
+    "convolution", "vector scaling", "outer product", "array reversal",
+    "maximum", "sine", "squared distance", "matrix subtraction",
+    "mean absolute error", "array merge", "elementwise division", "vector length",
+    "sum of absolute differences", "array concatenation", "median", "correlation",
+    "matrix scaling", "geometric mean", "array equality", "pairwise maximum",
+    "root mean square", "vector projection", "max pooling", "array copy",
+    "linear convolution", "matrix determinant", "norm", "complex multiplication",
+    "matrix vector multiplication", "mean squared error", "pairwise minimum", "array subtraction",
+    "Chebyshev distance", "vector rotation", "prefix maximum", "array addition",
+    "sum of squared differences", "tensor transpose", "reciprocal", "array multiplication",
+    "autocorrelation", "linear search", "matrix norm", "array union",
+    "vector division", "sum", "scalar addition", "elementwise subtraction",
+    "square", "matrix comparison", "array interleave", "array minimum",
+    "transpose multiplication", "bilinear interpolation", "vector comparison", "array scaling",
+    "covariance", "matrix diagonal extraction", "cross correlation", "mean",
+]
+
+
 def device_output(prompt):
     root = "/data/local/tmp/hexrex"
     command = [
@@ -80,7 +101,8 @@ def device_output(prompt):
 
 
 def collect():
-    for i, prompt in enumerate(PROMPTS):
+    prompts = PROMPTS + [f"Write a fast C {name} function." for name in FUNCTIONS]
+    for i, prompt in enumerate(prompts):
         if i:
             time.sleep(7)
         while True:
@@ -93,11 +115,100 @@ def collect():
         yield device_output(prompt)
 
 
+def phrase_tables(rows):
+    """Train short continuations without changing the original 40-prompt prior."""
+    frequency = Counter()
+    followers = defaultdict(Counter)
+    triples = defaultdict(Counter)
+    for row in rows:
+        frequency.update(row)
+        for i in range(1, len(row)):
+            for width in range(1, min(i, 5) + 1):
+                followers[tuple(row[i - width:i])][row[i]] += 1
+            if i >= 2 and i + 3 <= len(row):
+                triples[tuple(row[i - 2:i])][tuple(row[i:i + 3])] += 1
+
+    # Rare pairs must be reasonably frequent in both directions. Flag
+    # which punctuation tokens can still follow an inserted word.
+    terms = []
+    phrases = []
+    for key, choices in followers.items():
+        if len(key) == 1 and frequency[key[0]] <= 64:
+            for token, count in choices.items():
+                if count < 2 or 16 * count < frequency[key[0]]:
+                    continue
+                if frequency[token] > 32 or 8 * count < frequency[token]:
+                    continue
+                after = followers.get((token,), {})
+                mask = sum(1 << bit for bit, p in enumerate((20, 22, 39)) if after.get(p, 0) >= 2)
+                terms.append((key[0], token, mask))
+
+        if len(key) != 3:
+            continue
+        best = min(choices, key=lambda t: (-choices[t], t))
+        count = choices[best]
+        if count < 4 or (2 * count < sum(choices.values()) and count < 16):
+            continue
+        # Unroll up to four more majority predictions at calibration time.
+        path = [best]
+        while len(path) < 5:
+            history = key + tuple(path)
+            for width in range(min(len(history), 5), 2, -1):
+                votes = followers.get(history[-width:])
+                if not votes:
+                    continue
+                token = min(votes, key=lambda t: (-votes[t], t))
+                if votes[token] >= 2 and 2 * votes[token] >= sum(votes.values()):
+                    path.append(token)
+                    break
+            else:
+                break
+        phrases.append((*reversed(key), *path, *([-1] * (5 - len(path)))))
+
+    # When only two draft tokens are available, require a repeated
+    # three-token continuation with consistent second and third tokens.
+    for key, paths in triples.items():
+        choices = followers[key]
+        for path in sorted(paths, key=lambda seq: (-paths[seq], seq))[:3]:
+            count = paths[path]
+            first = choices[path[0]]
+            consistent = count == first and 3 * count >= sum(choices.values())
+            if count >= 2 and (consistent or (count >= 5 and 3 * count >= first)):
+                phrases.append((*reversed(key), -1, *path, -1, -1))
+    return sorted(terms), sorted(phrases, key=lambda entry: entry[:3])
+
+
+def print_phrases(rows):
+    terms, phrases = phrase_tables(rows)
+    print("""
+/* Candidate terms with a mask for trailing comma, period and question mark. */
+static const struct {
+    int32_t prev, next;
+    uint32_t punctuation;
+} df2_code_terms[] = {
+    // clang-format off""")
+    for i in range(0, len(terms), 5):
+        print("    " + " ".join(f"{{{a}, {b}, {mask}}}," for a, b, mask in terms[i:i + 5]))
+    print("""    // clang-format on
+};
+
+/* Three tokens (newest first), then up to five proposals. -1 pads both fields. */
+static const int32_t df2_code_phrases[][8] = {
+    // clang-format off""")
+    for entry in phrases:
+        print("    {" + ", ".join(map(str, entry)) + "},")
+    print("""    // clang-format on
+};""")
+
+
 def header(sequences):
+    sequences = list(sequences)
+    if len(sequences) != len(PROMPTS) + len(FUNCTIONS):
+        raise ValueError("Incomplete calibration corpus")
     counts = Counter()
     pairs = Counter()
     suffixes = defaultdict(Counter)
-    for row in sequences:
+    for row in sequences[:len(PROMPTS)]:
         for width in (4, 5):
             for i in range(width, len(row)):
                 key = tuple(reversed(row[i - width:i]))
@@ -148,9 +259,9 @@ static const int32_t df2_code_suffixes[][8] = {
     for entry in sorted(entries):
         print("    {" + ", ".join(map(str, entry)) + "},")
     print("""    // clang-format on
-};
-
-#endif""")
+};""")
+    print_phrases(sequences)
+    print("\n#endif")
 
 
 if __name__ == "__main__":

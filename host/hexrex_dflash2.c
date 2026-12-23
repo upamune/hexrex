@@ -987,16 +987,18 @@ static const int32_t *df2_code_continuation(const int32_t key[5]) {
     return NULL;
 }
 
-static void df2_try_child(dflash2_tree_t *tree, uint32_t parent, int32_t tok, uint32_t limit) {
-    if (tok < 0 || tree->num_rows >= limit) return;
+static int32_t df2_try_child(dflash2_tree_t *tree, uint32_t parent, int32_t tok, uint32_t limit) {
+    if (tok < 0 || tree->depth[parent] >= DF2_BLOCK - 1u) return -1;
     for (uint32_t j = parent + 1u; j < tree->num_rows; ++j) {
-        if (tree->parent_idx[j] == (int32_t)parent && tree->tokens[j] == tok) return;
+        if (tree->parent_idx[j] == (int32_t)parent && tree->tokens[j] == tok) return (int32_t)j;
     }
+    if (tree->num_rows >= limit) return -1;
     const uint32_t j = tree->num_rows++;
     tree->parent_idx[j] = (int32_t)parent;
     tree->tokens[j] = tok;
     tree->depth[j] = tree->depth[parent] + 1u;
     tree->pos_ids[j] = tree->pos_ids[parent] + 1u;
+    return (int32_t)j;
 }
 
 /* Prioritize two majority continuations, then follow frequent phrases
@@ -1028,6 +1030,119 @@ static void df2_extend_code(dflash2_tree_t *tree, uint32_t max_nodes) {
             }
         }
     }
+}
+
+/* Only "Write a fast C <subject> function." fits the calibration template.
+ * df2_short_code already checked the opening verb and final period. */
+static bool df2_function_request(const dflash2_state_t *ds) {
+    const uint32_t n = ds->opening_len;
+    return n >= 10u && n <= DF2_BLOCK - 3u && ds->opening[4] == 267 && ds->opening[5] == 5071 &&
+           ds->opening[6] == 340 && ds->opening[n - 2u] == 1446;
+}
+
+/* A result description often repeats the operation named in the request.
+ * Share any prefix already proposed by the model. */
+static void df2_copy_subject(const dflash2_state_t *ds, dflash2_tree_t *tree, uint32_t limit) {
+    const uint32_t rows = tree->num_rows;
+    for (uint32_t i = 1u; i < rows && tree->num_rows < limit; ++i) {
+        if (tree->tokens[i] != 278) continue; /* the */
+        const int32_t verb = tree->tokens[tree->parent_idx[i]];
+        if (verb != 11615 && verb != 91610 && verb != 22999) continue; /* returns, computes, compute */
+        int32_t j = (int32_t)i;
+        for (uint32_t k = 7u; k < ds->opening_len - 2u && j >= 0; ++k)
+            j = df2_try_child(tree, (uint32_t)j, ds->opening[k], limit);
+        if (j >= 0) df2_try_child(tree, (uint32_t)j, 22, limit);
+    }
+}
+
+/* On early, higher-scoring branches, suggest a rare term only if the
+ * draft ranks it in the top eight or already expects matching punctuation. */
+static void df2_insert_terms(dflash2_tree_t *tree, uint32_t i, uint32_t rows, const int32_t *ids, uint32_t limit) {
+    const size_t n = sizeof(df2_code_terms) / sizeof(df2_code_terms[0]);
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (df2_code_terms[mid].prev < tree->tokens[i])
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (size_t k = lo; k < n && df2_code_terms[k].prev == tree->tokens[i]; ++k) {
+        int32_t token = df2_code_terms[k].next;
+        for (uint32_t r = 0; r < 8u; ++r) {
+            if (ids[r] == token) {
+                df2_try_child(tree, i, token, limit);
+                break;
+            }
+        }
+        for (uint32_t r = i + 1u; r < rows; ++r) {
+            if (tree->parent_idx[r] != (int32_t)i) continue;
+            int32_t t = tree->tokens[r];
+            uint32_t flag = t == 20 ? 1u : t == 22 ? 2u : t == 39 ? 4u : 0u;
+            if (!(df2_code_terms[k].punctuation & flag)) continue;
+            int32_t child = df2_try_child(tree, i, token, limit);
+            if (child >= 0) df2_try_child(tree, (uint32_t)child, t, limit);
+        }
+    }
+}
+
+static void df2_append_phrase(dflash2_tree_t *tree, uint32_t i, uint32_t rows, uint32_t limit) {
+    const uint32_t p = (uint32_t)tree->parent_idx[i];
+    const int32_t last = tree->tokens[i], prev = tree->tokens[p];
+    const int32_t first = tree->depth[i] == 2u ? -1 : tree->tokens[tree->parent_idx[p]];
+    const size_t n = sizeof(df2_code_phrases) / sizeof(df2_code_phrases[0]);
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (df2_code_phrases[mid][0] < last)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (size_t k = lo; k < n && df2_code_phrases[k][0] == last; ++k) {
+        const int32_t *row = df2_code_phrases[k];
+        if (row[1] != prev || row[2] != first) continue;
+        int32_t j = (int32_t)i;
+        for (uint32_t r = 3u; r < 8u && row[r] >= 0; ++r) {
+            j = df2_try_child(tree, (uint32_t)j, row[r], limit);
+            /* Longer matches start a fresh branch. Two-token matches
+             * propose a complete triple, even across a shared prefix. */
+            if (j < 0 || (first >= 0 && (uint32_t)j < rows)) break;
+        }
+    }
+}
+
+static void df2_refine_function_tree(const dflash2_state_t *ds, const df2_code_block_t *block, dflash2_tree_t *tree,
+                                     uint32_t learned_rows, uint32_t max_nodes) {
+    if (!df2_function_request(ds)) return;
+    const uint32_t rows = tree->num_rows;
+    uint32_t limit = (max_nodes > DF2_MAX_TREE_NODES ? DF2_MAX_TREE_NODES : max_nodes) + 1u;
+    df2_copy_subject(ds, tree, limit);
+    if (limit > tree->num_rows + 6u) limit = tree->num_rows + 6u;
+    for (uint32_t i = 5u; i < rows && tree->num_rows < limit; ++i) {
+        const uint32_t depth = tree->depth[i];
+        if (depth < 2u || depth >= DF2_BLOCK - 1u) continue;
+        if (i <= 8u && depth >= 3u) df2_insert_terms(tree, i, rows, block->ids[depth], limit);
+        if (i >= 8u) df2_append_phrase(tree, i, rows, limit);
+    }
+
+    /* Trade width for depth. Preserve the first six learned nodes, raw
+     * top two, and early alternatives under the leading first token.
+     * Prefer the first two siblings when continuing a deeper branch.
+     * Prune after all lookups so that dropped rows cannot be refilled. */
+    uint64_t drop = 0;
+    for (uint32_t i = 7u; i < learned_rows; ++i) {
+        const uint32_t d = tree->depth[i], parent = (uint32_t)tree->parent_idx[i];
+        const int32_t *ids = block->ids[d - 1u];
+        const int32_t token = tree->tokens[i];
+        if (token == ids[0] || token == ids[1] || (parent == 1u && i <= 12u)) continue;
+        uint32_t siblings = 0;
+        for (uint32_t j = parent + 1u; j < i; ++j)
+            if (tree->parent_idx[j] == (int32_t)parent) ++siblings;
+        if (siblings < 2u && d >= 3u && (token == ids[2] || (d >= 4u && parent >= 4u))) continue;
+        drop |= UINT64_C(1) << i;
+    }
+    if (drop) df2_filter_tree(tree, DF2_BLOCK, drop);
 }
 
 static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
@@ -1618,7 +1733,9 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
         }
         int rc = build_tree(anchor_tok, c, tree_nodes, NULL, NULL, out_tree, true, true, &block);
         if (rc != HEXREX_OK) return rc;
+        const uint32_t learned_rows = out_tree->num_rows;
         df2_extend_code(out_tree, tree_nodes);
+        df2_refine_function_tree(ds, &block, out_tree, learned_rows, tree_nodes);
         ds->last_tree_nodes = out_tree->num_rows - 1u;
         return HEXREX_OK;
     }
