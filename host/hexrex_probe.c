@@ -204,7 +204,7 @@ static int check_lm_greedy(hexrex_dsp_session_t *sess) {
     }
     if (a) hexrex_sess_free_shared(sess, a, ab);
     if (w) hexrex_sess_free_shared(sess, w, wb);
-    printf("[PROBE LM GREEDY] K=%u V=%u rc=%d exact=%u/%u %s\n", K, V, rc, matched, total,
+    printf("[PROBE LM GREEDY] K=%u V=%u rc=%d exact=%u/%u %s\n", (unsigned)K, (unsigned)V, rc, matched, total,
            matched == total ? "PASS" : "FAIL");
     return matched == total;
 }
