@@ -17,6 +17,57 @@
 
 #include "../include/hexrex_lfm3.h"
 
+static inline uint64_t lfm3_align128(uint64_t v) {
+    return (v + 127ull) & ~127ull;
+}
+
+static inline void *lfm3_arena_ptr(void *base, uint64_t off) {
+    return (uint8_t *)base + off;
+}
+
+static inline uint64_t lfm3_w_off(const lfm3_model_t *m, const void *ptr) {
+    return (uint64_t)((const uint8_t *)ptr - (const uint8_t *)m->hxr.map_base);
+}
+
+static inline bool tensor_is_ring_linear(const hxr_tensor_t *t) {
+    return t && t->desc && (t->desc->dtype == HXR_DTYPE_HX4_V81 || t->desc->dtype == HXR_DTYPE_F16);
+}
+
+static inline hexrex_cmd_t make_linear_cmd(uint32_t M, uint64_t a_off, const hxr_tensor_t *w, uint64_t c_off,
+                                           uint32_t flags) {
+    hexrex_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    if (w->desc->dtype == HXR_DTYPE_F16) {
+        cmd.opcode = HEXREX_OP_LINEAR_F16_HVX;
+    } else {
+        cmd.opcode = (M <= 2u) ? HEXREX_OP_GEMV_HX4_HVX : HEXREX_OP_MATMUL_HX4_HMX;
+    }
+    cmd.flags = flags | HEXREX_FLAG_ACT_F32;
+    cmd.m = M;
+    cmd.n = w->desc->shape[0];
+    cmd.k = w->desc->shape[1];
+    cmd.a_va = a_off;
+    cmd.b_va = w->desc->offset;
+    cmd.c_va = c_off;
+    return cmd;
+}
+
+static inline hexrex_cmd_t make_rmsnorm_cmd(uint32_t M, uint32_t dim, uint64_t in_off, uint64_t w_off, uint64_t out_off,
+                                            float eps, uint32_t flags) {
+    hexrex_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = HEXREX_OP_RMSNORM_HVX;
+    cmd.flags = flags;
+    cmd.m = M;
+    cmd.n = dim;
+    cmd.k = dim;
+    cmd.a_va = in_off;
+    cmd.b_va = w_off;
+    cmd.c_va = out_off;
+    cmd.fparam0 = eps;
+    return cmd;
+}
+
 static int find_f32_ptr(const hxr_file_t *hf, const char *name, const float **out) {
     hxr_tensor_t t;
     if (hxr_find_tensor(hf, name, &t) != HEXREX_OK) return HEXREX_ERR_FORMAT;
@@ -30,7 +81,8 @@ int lfm3_model_load(lfm3_model_t *m, const char *hxr_path, hexrex_dsp_session_t 
     memset(m, 0, sizeof(*m));
     m->dsp = dsp;
 
-    int rc = hxr_open(&m->hxr, hxr_path, true);
+    const size_t conv_tail_bytes = (size_t)LFM3_NUM_LAYERS * LFM3_CONV_WIDTH * LFM3_HIDDEN * sizeof(float);
+    int rc = hxr_open_shared(&m->hxr, hxr_path, dsp, conv_tail_bytes);
     if (rc != HEXREX_OK) return rc;
     if (m->hxr.hdr.arch != HXR_ARCH_LFM3_1_7B) {
         hxr_close(&m->hxr);
@@ -89,6 +141,31 @@ int lfm3_model_load(lfm3_model_t *m, const char *hxr_path, hexrex_dsp_session_t 
         }
     }
 
+    /* Pre-transpose [2048, 7] -> [7, 2048] conv weights into DMA-BUF tail for HVX SHORTCONV7 */
+    if (m->hxr.dmabuf_sess != NULL && m->hxr.tail_offset > 0u) {
+        const size_t per_layer_bytes = (size_t)LFM3_CONV_WIDTH * LFM3_HIDDEN * sizeof(float);
+        uint32_t conv_idx = 0u;
+        bool ok = true;
+        for (uint32_t l = 0; l < LFM3_NUM_LAYERS; ++l) {
+            if (m->layers[l].type != 0u) continue;
+            const uint64_t off = (uint64_t)m->hxr.tail_offset + (uint64_t)conv_idx * (uint64_t)per_layer_bytes;
+            if (off + (uint64_t)per_layer_bytes > (uint64_t)m->hxr.dmabuf_size) {
+                ok = false;
+                break;
+            }
+            float *dst = (float *)lfm3_arena_ptr(m->hxr.map_base, off);
+            const float *src = m->layers[l].conv_weight;
+            for (uint32_t tap = 0u; tap < LFM3_CONV_WIDTH; ++tap) {
+                for (uint32_t d = 0u; d < LFM3_HIDDEN; ++d) {
+                    dst[(size_t)tap * LFM3_HIDDEN + d] = src[(size_t)d * LFM3_CONV_WIDTH + tap];
+                }
+            }
+            m->conv_w_tap_off[l] = off;
+            conv_idx++;
+        }
+        m->weights_ring_ready = ok;
+    }
+
     /* Precompute exact LFM3 RoPE inverse frequencies (verified vs modeling_lfm3.py:105-111):
      * - full_attention:    theta=1e6, partial_rotary_factor=0.5 -> first 32 angles over FULL dim=128, tail 32 = 0.0
      * - sliding_attention: theta=1e4, partial_rotary_factor=1.0 -> all 64 angles over dim=128 */
@@ -126,12 +203,60 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
     memset(st, 0, sizeof(*st));
     st->max_seq = max_seq;
     st->max_batch = max_batch;
+    st->acts_fd = -1;
+
+    /* Layout ONE contiguous 128B-aligned shared activation arena for zero-copy CDSP SPSC ring */
+    uint64_t cur = 0u;
+    st->off_h = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_HIDDEN * sizeof(float));
+    st->off_norm = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_HIDDEN * sizeof(float));
+    st->off_op = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_HIDDEN * sizeof(float));
+    st->off_bcx = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * 3u * LFM3_HIDDEN * sizeof(float));
+    st->off_q = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_HIDDEN * sizeof(float));
+    st->off_k = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_KV_HEADS * LFM3_HEAD_DIM * sizeof(float));
+    st->off_v = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_KV_HEADS * LFM3_HEAD_DIM * sizeof(float));
+    st->off_ffn1 = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_INTER * sizeof(float));
+    st->off_ffn3 = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_INTER * sizeof(float));
+    for (uint32_t l = 0; l < LFM3_NUM_LAYERS; ++l) {
+        if (m->layers[l].type == 0u) {
+            st->off_conv_state[l] = cur;
+            cur = lfm3_align128(cur + (uint64_t)LFM3_CONV_STATE * LFM3_HIDDEN * sizeof(float));
+        }
+    }
+    st->acts_bytes = (size_t)cur;
+
+    if (m->dsp && m->weights_ring_ready) {
+        st->acts_arena = (uint8_t *)hexrex_sess_alloc_shared(m->dsp, st->acts_bytes, &st->acts_fd);
+        if (st->acts_arena) st->acts_sess = m->dsp;
+    }
+    if (!st->acts_arena) {
+        if (posix_memalign((void **)&st->acts_arena, 128u, st->acts_bytes) != 0) goto oom;
+        memset(st->acts_arena, 0, st->acts_bytes);
+    }
+
+    st->buf_h = (float *)lfm3_arena_ptr(st->acts_arena, st->off_h);
+    st->buf_norm = (float *)lfm3_arena_ptr(st->acts_arena, st->off_norm);
+    st->buf_op = (float *)lfm3_arena_ptr(st->acts_arena, st->off_op);
+    st->buf_bcx = (float *)lfm3_arena_ptr(st->acts_arena, st->off_bcx);
+    st->buf_q = (float *)lfm3_arena_ptr(st->acts_arena, st->off_q);
+    st->buf_k = (float *)lfm3_arena_ptr(st->acts_arena, st->off_k);
+    st->buf_v = (float *)lfm3_arena_ptr(st->acts_arena, st->off_v);
+    st->buf_ffn1 = (float *)lfm3_arena_ptr(st->acts_arena, st->off_ffn1);
+    st->buf_ffn3 = (float *)lfm3_arena_ptr(st->acts_arena, st->off_ffn3);
 
     for (uint32_t l = 0; l < LFM3_NUM_LAYERS; ++l) {
         if (m->layers[l].type == 0u) {
-            st->conv_state[l] = (float *)calloc((size_t)LFM3_CONV_STATE * LFM3_HIDDEN, sizeof(float));
+            st->conv_state[l] = (float *)lfm3_arena_ptr(st->acts_arena, st->off_conv_state[l]);
             st->tree_bx[l] = (float *)calloc((size_t)max_batch * LFM3_HIDDEN, sizeof(float));
-            if (!st->conv_state[l] || !st->tree_bx[l]) goto oom;
+            if (!st->tree_bx[l]) goto oom;
         } else {
             const size_t kv_elems = (size_t)max_seq * LFM3_KV_HEADS * LFM3_HEAD_DIM;
             st->k_cache[l] = (uint16_t *)calloc(kv_elems, sizeof(uint16_t));
@@ -143,20 +268,18 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
     }
 
     st->tap_hidden = (float *)calloc((size_t)max_batch * LFM3_NUM_TAPS * LFM3_HIDDEN, sizeof(float));
-    st->buf_h = (float *)calloc((size_t)max_batch * LFM3_HIDDEN, sizeof(float));
-    st->buf_norm = (float *)calloc((size_t)max_batch * LFM3_HIDDEN, sizeof(float));
-    st->buf_op = (float *)calloc((size_t)max_batch * LFM3_HIDDEN, sizeof(float));
-    st->buf_bcx = (float *)calloc((size_t)max_batch * 3u * LFM3_HIDDEN, sizeof(float));
-    st->buf_q = (float *)calloc((size_t)max_batch * LFM3_HIDDEN, sizeof(float));
-    st->buf_k = (float *)calloc((size_t)max_batch * LFM3_KV_HEADS * LFM3_HEAD_DIM, sizeof(float));
-    st->buf_v = (float *)calloc((size_t)max_batch * LFM3_KV_HEADS * LFM3_HEAD_DIM, sizeof(float));
     st->buf_gate = (float *)calloc((size_t)max_batch * LFM3_HEADS, sizeof(float));
-    st->buf_ffn1 = (float *)calloc((size_t)max_batch * LFM3_INTER, sizeof(float));
-    st->buf_ffn3 = (float *)calloc((size_t)max_batch * LFM3_INTER, sizeof(float));
     st->buf_logits = (float *)calloc((size_t)max_batch * LFM3_VOCAB, sizeof(float));
-    if (!st->tap_hidden || !st->buf_h || !st->buf_norm || !st->buf_op || !st->buf_bcx || !st->buf_q || !st->buf_k ||
-        !st->buf_v || !st->buf_gate || !st->buf_ffn1 || !st->buf_ffn3 || !st->buf_logits) {
+    if (!st->tap_hidden || !st->buf_gate || !st->buf_logits) {
         goto oom;
+    }
+
+    /* Bind persistent SPSC ring worker over DMA-BUF weights + activation arenas */
+    if (st->acts_sess && m->weights_ring_ready) {
+        if (hexrex_sess_bind_ring(m->dsp, m->hxr.map_base, m->hxr.dmabuf_fd, (uint64_t)m->hxr.dmabuf_size,
+                                  st->acts_arena, st->acts_fd, (uint64_t)st->acts_bytes) == HEXREX_OK) {
+            st->dsp_ring_active = true;
+        }
     }
     return HEXREX_OK;
 
@@ -177,26 +300,26 @@ void lfm3_state_reset(lfm3_state_t *st) {
 
 void lfm3_state_free(lfm3_state_t *st) {
     if (!st) return;
+    if (st->dsp_ring_active && st->acts_sess) {
+        hexrex_sess_unbind_ring(st->acts_sess);
+    }
     for (uint32_t l = 0; l < LFM3_NUM_LAYERS; ++l) {
         free(st->k_cache[l]);
         free(st->v_cache[l]);
-        free(st->conv_state[l]);
         free(st->tree_bx[l]);
         free(st->tree_k[l]);
         free(st->tree_v[l]);
     }
     free(st->tap_hidden);
-    free(st->buf_h);
-    free(st->buf_norm);
-    free(st->buf_op);
-    free(st->buf_bcx);
-    free(st->buf_q);
-    free(st->buf_k);
-    free(st->buf_v);
     free(st->buf_gate);
-    free(st->buf_ffn1);
-    free(st->buf_ffn3);
     free(st->buf_logits);
+    if (st->acts_arena) {
+        if (st->acts_sess) {
+            hexrex_sess_free_shared(st->acts_sess, st->acts_arena, st->acts_bytes);
+        } else {
+            free(st->acts_arena);
+        }
+    }
     memset(st, 0, sizeof(*st));
 }
 
@@ -358,6 +481,88 @@ static int tap_slot_for_layer(uint32_t l) {
     return -1;
 }
 
+static int lfm3_ring_conv_full_layer(const lfm3_model_t *m, const lfm3_state_t *st, const lfm3_layer_w_t *lw,
+                                     uint32_t l, uint32_t M, float eps, bool dsp_h_hot, bool need_host_read) {
+    const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+    hexrex_cmd_t cmds[11];
+    cmds[0] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_h, lfm3_w_off(m, lw->operator_norm), st->off_norm, eps,
+                               (dsp_h_hot ? HEXREX_FLAG_SKIP_CACHE_INVAL : 0u) | HEXREX_FLAG_SKIP_CACHE_FLUSH);
+    cmds[1] = make_linear_cmd(M, st->off_norm, &lw->conv_in_proj, st->off_bcx, mid);
+
+    memset(&cmds[2], 0, sizeof(cmds[2]));
+    cmds[2].opcode = HEXREX_OP_SHORTCONV7_HVX;
+    cmds[2].flags = mid;
+    cmds[2].m = M;
+    cmds[2].n = LFM3_HIDDEN;
+    cmds[2].k = LFM3_HIDDEN;
+    cmds[2].a_va = st->off_bcx;
+    cmds[2].b_va = m->conv_w_tap_off[l];
+    cmds[2].c_va = st->off_norm;
+    cmds[2].d_va = st->off_conv_state[l];
+
+    cmds[3] = make_linear_cmd(M, st->off_norm, &lw->conv_out_proj, st->off_op, mid);
+    cmds[4] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_op, lfm3_w_off(m, lw->post_operator_norm), st->off_h, eps,
+                               HEXREX_FLAG_FUSE_RESIDUAL | mid);
+    cmds[5] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_h, lfm3_w_off(m, lw->ffn_norm), st->off_norm, eps, mid);
+    cmds[6] = make_linear_cmd(M, st->off_norm, &lw->w1, st->off_ffn1, mid);
+    cmds[7] = make_linear_cmd(M, st->off_norm, &lw->w3, st->off_ffn3, mid);
+
+    memset(&cmds[8], 0, sizeof(cmds[8]));
+    cmds[8].opcode = HEXREX_OP_SWIGLU_HVX;
+    cmds[8].flags = mid;
+    cmds[8].m = M;
+    cmds[8].n = LFM3_INTER;
+    cmds[8].k = LFM3_INTER;
+    cmds[8].a_va = st->off_ffn1;
+    cmds[8].b_va = st->off_ffn3;
+    cmds[8].c_va = st->off_ffn1;
+
+    cmds[9] = make_linear_cmd(M, st->off_ffn1, &lw->w2, st->off_op, mid);
+    cmds[10] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_op, lfm3_w_off(m, lw->post_ffn_norm), st->off_h, eps,
+                                HEXREX_FLAG_FUSE_RESIDUAL | HEXREX_FLAG_SKIP_CACHE_INVAL |
+                                    (need_host_read ? 0u : HEXREX_FLAG_SKIP_CACHE_FLUSH));
+    return hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, 11u);
+}
+
+static int lfm3_ring_postop_ffn_batch(const lfm3_model_t *m, const lfm3_state_t *st, const lfm3_layer_w_t *lw,
+                                      const hxr_tensor_t *out_proj, uint32_t M, float eps, bool need_host_read) {
+    const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+    hexrex_cmd_t cmds[8];
+    cmds[0] = make_linear_cmd(M, st->off_norm, out_proj, st->off_op, HEXREX_FLAG_SKIP_CACHE_FLUSH);
+    cmds[1] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_op, lfm3_w_off(m, lw->post_operator_norm), st->off_h, eps,
+                               HEXREX_FLAG_FUSE_RESIDUAL | mid);
+    cmds[2] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_h, lfm3_w_off(m, lw->ffn_norm), st->off_norm, eps, mid);
+    cmds[3] = make_linear_cmd(M, st->off_norm, &lw->w1, st->off_ffn1, mid);
+    cmds[4] = make_linear_cmd(M, st->off_norm, &lw->w3, st->off_ffn3, mid);
+
+    memset(&cmds[5], 0, sizeof(cmds[5]));
+    cmds[5].opcode = HEXREX_OP_SWIGLU_HVX;
+    cmds[5].flags = mid;
+    cmds[5].m = M;
+    cmds[5].n = LFM3_INTER;
+    cmds[5].k = LFM3_INTER;
+    cmds[5].a_va = st->off_ffn1;
+    cmds[5].b_va = st->off_ffn3;
+    cmds[5].c_va = st->off_ffn1;
+
+    cmds[6] = make_linear_cmd(M, st->off_ffn1, &lw->w2, st->off_op, mid);
+    cmds[7] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_op, lfm3_w_off(m, lw->post_ffn_norm), st->off_h, eps,
+                               HEXREX_FLAG_FUSE_RESIDUAL | HEXREX_FLAG_SKIP_CACHE_INVAL |
+                                   (need_host_read ? 0u : HEXREX_FLAG_SKIP_CACHE_FLUSH));
+    return hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, 8u);
+}
+
+static bool lfm3_layer_is_ring_ready(const lfm3_layer_w_t *lw) {
+    if (!tensor_is_ring_linear(&lw->w1) || !tensor_is_ring_linear(&lw->w2) || !tensor_is_ring_linear(&lw->w3)) {
+        return false;
+    }
+    if (lw->type == 0u) {
+        return tensor_is_ring_linear(&lw->conv_in_proj) && tensor_is_ring_linear(&lw->conv_out_proj);
+    }
+    return tensor_is_ring_linear(&lw->q_proj) && tensor_is_ring_linear(&lw->k_proj) &&
+           tensor_is_ring_linear(&lw->v_proj) && tensor_is_ring_linear(&lw->o_proj);
+}
+
 /* Unified core forward kernel for both sequential (tree_mode=false) and DFlash2 tree (tree_mode=true) */
 static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens,
                              const uint32_t *pos_ids,     /* length M */
@@ -380,8 +585,138 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
     }
 
     /* 2. 24-layer LFM3 Tri-Hybrid Backbone */
+    bool dsp_h_hot = false;
     for (uint32_t l = 0; l < LFM3_NUM_LAYERS; ++l) {
         const lfm3_layer_w_t *lw = &m->layers[l];
+        const bool ring_layer = st->dsp_ring_active && lfm3_layer_is_ring_ready(lw);
+        const bool is_tap = capture_taps && (tap_slot_for_layer(l) >= 0);
+        const bool next_is_conv_seq = !tree_mode && (l + 1u < LFM3_NUM_LAYERS) && (m->layers[l + 1u].type == 0u) &&
+                                      st->dsp_ring_active && lfm3_layer_is_ring_ready(&m->layers[l + 1u]);
+        const bool need_host_read = (l + 1u == LFM3_NUM_LAYERS) || is_tap || !next_is_conv_seq;
+
+        if (ring_layer && lw->type == 0u && !tree_mode) {
+            /* Full 11-op fused Conv + SwiGLU layer on Hexagon v81 CDSP (1 ring batch, 0 FastRPC RPCs!) */
+            int rc = lfm3_ring_conv_full_layer(m, st, lw, l, M, eps, dsp_h_hot, need_host_read);
+            if (rc != HEXREX_OK) return rc;
+            dsp_h_hot = !need_host_read;
+            goto layer_capture_taps;
+        }
+
+        if (ring_layer && lw->type == 0u && tree_mode) {
+            /* Tree-mode Conv: 2-op DSP pre-op + host tree ShortConv-7 + 8-op DSP post-op+FFN */
+            hexrex_cmd_t pre[2];
+            pre[0] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_h, lfm3_w_off(m, lw->operator_norm), st->off_norm, eps,
+                                      (dsp_h_hot ? HEXREX_FLAG_SKIP_CACHE_INVAL : 0u) | HEXREX_FLAG_SKIP_CACHE_FLUSH);
+            pre[1] = make_linear_cmd(M, st->off_norm, &lw->conv_in_proj, st->off_bcx, HEXREX_FLAG_SKIP_CACHE_INVAL);
+            int rc = hexrex_sess_ring_exec_batch(m->dsp, pre, NULL, 2u);
+            if (rc != HEXREX_OK) return rc;
+
+            const float *cstate = st->conv_state[l];
+            float *tbx = st->tree_bx[l];
+            for (uint32_t r = 0; r < M; ++r) {
+                const float *bcx = st->buf_bcx + (size_t)r * (3u * LFM3_HIDDEN);
+                const float *B = bcx;
+                const float *X = bcx + 2u * LFM3_HIDDEN;
+                float *bx_dst = tbx + (size_t)r * LFM3_HIDDEN;
+                for (uint32_t d = 0; d < LFM3_HIDDEN; ++d) bx_dst[d] = B[d] * X[d];
+            }
+            for (uint32_t r = 0; r < M; ++r) {
+                const float *bcx = st->buf_bcx + (size_t)r * (3u * LFM3_HIDDEN);
+                const float *C = bcx + LFM3_HIDDEN;
+                const float *bx0 = tbx + (size_t)r * LFM3_HIDDEN;
+                float *y_pre = st->buf_norm + (size_t)r * LFM3_HIDDEN;
+                const float *taps[6];
+                int32_t cur = parent_idx[r];
+                int cache_back = 0;
+                for (int k = 5; k >= 0; --k) {
+                    if (cur >= 0) {
+                        taps[k] = tbx + (size_t)cur * LFM3_HIDDEN;
+                        cur = parent_idx[cur];
+                    } else {
+                        int cs_idx = 5 - cache_back;
+                        taps[k] = (cs_idx >= 0) ? (cstate + (size_t)cs_idx * LFM3_HIDDEN) : NULL;
+                        cache_back++;
+                    }
+                }
+                for (uint32_t d = 0; d < LFM3_HIDDEN; ++d) {
+                    const float *w = lw->conv_weight + (size_t)d * 7u;
+                    float acc = (taps[0] ? taps[0][d] * w[0] : 0.0f) + (taps[1] ? taps[1][d] * w[1] : 0.0f) +
+                                (taps[2] ? taps[2][d] * w[2] : 0.0f) + (taps[3] ? taps[3][d] * w[3] : 0.0f) +
+                                (taps[4] ? taps[4][d] * w[4] : 0.0f) + (taps[5] ? taps[5][d] * w[5] : 0.0f) +
+                                bx0[d] * w[6];
+                    y_pre[d] = C[d] * acc;
+                }
+            }
+            rc = lfm3_ring_postop_ffn_batch(m, st, lw, &lw->conv_out_proj, M, eps, true);
+            if (rc != HEXREX_OK) return rc;
+            dsp_h_hot = false;
+            goto layer_capture_taps;
+        }
+
+        if (ring_layer && lw->type != 0u) {
+            /* Attention layer: 4-op DSP pre-op + host gate/RoPE/GQA + 8-op DSP post-op+FFN */
+            const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+            hexrex_cmd_t pre[4];
+            pre[0] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_h, lfm3_w_off(m, lw->operator_norm), st->off_norm, eps,
+                                      (dsp_h_hot ? HEXREX_FLAG_SKIP_CACHE_INVAL : 0u) | HEXREX_FLAG_SKIP_CACHE_FLUSH);
+            pre[1] = make_linear_cmd(M, st->off_norm, &lw->q_proj, st->off_q, mid);
+            pre[2] = make_linear_cmd(M, st->off_norm, &lw->k_proj, st->off_k, mid);
+            pre[3] = make_linear_cmd(M, st->off_norm, &lw->v_proj, st->off_v, HEXREX_FLAG_SKIP_CACHE_INVAL);
+            int rc = hexrex_sess_ring_exec_batch(m->dsp, pre, NULL, 4u);
+            if (rc != HEXREX_OK) return rc;
+
+            hexrex_linear_f32(NULL, st->buf_norm, &lw->gate_proj, st->buf_gate, M);
+            const float *inv_freq = (lw->type == 1u) ? m->inv_freq_full : m->inv_freq_sliding;
+            for (uint32_t r = 0; r < M; ++r) {
+                const uint32_t pos = pos_ids[r];
+                float rope_c[LFM3_HEAD_DIM / 2u], rope_s[LFM3_HEAD_DIM / 2u];
+                precompute_rope_cs(rope_c, rope_s, inv_freq, pos, LFM3_HEAD_DIM / 2u);
+
+                float *qr = st->buf_q + (size_t)r * LFM3_HIDDEN;
+                float *kr = st->buf_k + (size_t)r * kv_dim;
+                const float *vr = st->buf_v + (size_t)r * kv_dim;
+
+                for (uint32_t h = 0; h < LFM3_HEADS; ++h) {
+                    float *qh = qr + h * LFM3_HEAD_DIM;
+                    hexrex_rmsnorm_f32(qh, qh, lw->q_norm, LFM3_HEAD_DIM, eps);
+                    apply_rope_neox_precomp(qh, rope_c, rope_s, LFM3_HEAD_DIM / 2u);
+                }
+
+                uint16_t *k_dst =
+                    tree_mode ? (st->tree_k[l] + (size_t)r * kv_dim) : (st->k_cache[l] + (size_t)pos * kv_dim);
+                uint16_t *v_dst =
+                    tree_mode ? (st->tree_v[l] + (size_t)r * kv_dim) : (st->v_cache[l] + (size_t)pos * kv_dim);
+
+                for (uint32_t kvh = 0; kvh < LFM3_KV_HEADS; ++kvh) {
+                    float *kh = kr + kvh * LFM3_HEAD_DIM;
+                    hexrex_rmsnorm_f32(kh, kh, lw->k_norm, LFM3_HEAD_DIM, eps);
+                    apply_rope_neox_precomp(kh, rope_c, rope_s, LFM3_HEAD_DIM / 2u);
+                    uint16_t *kd = k_dst + kvh * LFM3_HEAD_DIM;
+                    uint16_t *vd = v_dst + kvh * LFM3_HEAD_DIM;
+                    const float *vh = vr + kvh * LFM3_HEAD_DIM;
+                    for (uint32_t d = 0; d < LFM3_HEAD_DIM; ++d) {
+                        kd[d] = hexrex_f32_to_fp16(kh[d]);
+                        vd[d] = hexrex_f32_to_fp16(vh[d]);
+                    }
+                }
+            }
+
+            lfm3_attn_job_t ajob = {st, lw, pos_ids, parent_idx, l, M, tree_mode, attn_scale};
+            const uint32_t total_heads = M * LFM3_HEADS;
+            if ((uint64_t)total_heads * (st->cur_pos + M) >= 512u) {
+                hexrex_parallel_for(total_heads, lfm3_attn_worker, &ajob);
+            } else {
+                lfm3_attn_worker(0u, total_heads, &ajob);
+            }
+
+            rc = lfm3_ring_postop_ffn_batch(m, st, lw, &lw->o_proj, M, eps, need_host_read);
+            if (rc != HEXREX_OK) return rc;
+            dsp_h_hot = !need_host_read;
+            goto layer_capture_taps;
+        }
+
+        /* Standard Host CPU path (when CDSP ring is inactive or weights are non-HX4) */
+        dsp_h_hot = false;
 
         /* Pre-operator RMSNorm */
         for (uint32_t r = 0; r < M; ++r) {
@@ -547,6 +882,7 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
             for (uint32_t d = 0; d < LFM3_HIDDEN; ++d) h[d] += op[d];
         }
 
+    layer_capture_taps:
         /* Capture DFlash2 post-layer tap hidden states at layers {2, 6, 10, 18, 22} */
         if (capture_taps) {
             int tslot = tap_slot_for_layer(l);

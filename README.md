@@ -18,22 +18,23 @@
 | :--- | :--- |
 | `idl/hexrex_dsp.idl` | Qualcomm `qaic` FastRPC IDL (`libhexrex_skel.so` ↔ ARM64 stub) |
 | `dsp/hexrex_hmx_v81.h` | Hexagon v81 HMX 32×32 FP16/W8A8 crouton intrinsics (`80-N2040-62 Rev. AA`) |
-| `dsp/hexrex_hvx_v81.h` | HVX-128B zero-transpose `HX4_V81` unpack, `M=1` `qf32` GEMV, and LFM3 ShortConv-7 |
-| `dsp/hexrex_hmx_kernels.c` | HMX FP16/HX4 matmul, **VTCM-fused MoE**, and **HMX Chunk-32 Gated DeltaNet** |
-| `dsp/hexrex_skel.c` | CDSP Unsigned PD skeleton (`HAP_compute_res_acquire` 8 MiB VTCM + HMX lock + `TURBO_L5`) |
-| `dsp/hexrex_sim_main.c` | Official Qualcomm `hexagon-sim` QuRT simulator verification harness |
-| `dsp/hexrex_skel_sim_harness.c` | QuRT-backed HAP VTCM/HMX/FD runtime executing production `dsp/hexrex_skel.c` on `hexagon-sim` |
-| `include/hexrex_ring.h` | 128 B cacheline-aligned lock-free C11 SPSC Host ↔ DSP / Worker ring buffer (`6.87 M ops/s`, `0.46 us` RTT) |
-| `host/hexrex_fastrpc.c` | Unrooted CDSP Unsigned PD transport (`libcdsprpc.so` + `rpcmem` ≤ 2.80 GiB) & loopback |
-| `host/hexrex_hxr.c` / `host/hexrex_quant.c` | Zero-copy `mmap` `.hxr` v1 loader, MSE-optimal `HX4_V81` quantizer, and `seq_cst` Dekker spin-park pool |
+| `dsp/hexrex_hvx_v81.h` | HVX-128B zero-transpose `HX4_V81` unpack, `M=1` `qf32` GEMV, fused RMSNorm+Residual, SwiGLU & ShortConv-7 |
+| `dsp/hexrex_dsp_pool.h` | Persistent QuRT 6× HVX-128B worker pool (`qurt_sem_t`, zero SMT theft, 2.7×–3.1× decode scaling) |
+| `dsp/hexrex_hmx_kernels.c` | HMX FP16/HX4 matmul (1-insn FP32→crouton), 6×HVX FP16 linear, **VTCM-fused MoE**, and **HMX Chunk-32 DeltaNet** |
+| `dsp/hexrex_skel.c` | CDSP Unsigned PD skeleton (8 MiB VTCM, HMX lock, `TURBO_L5`, persistent 6×HVX SPSC ring worker, cache-skip fusion) |
+| `dsp/hexrex_sim_main.c` | Official Qualcomm `hexagon-sim` QuRT simulator verification harness (`-mv79na_1` & `-mv81na_2` 6×HVX scaling) |
+| `dsp/hexrex_skel_sim_harness.c` | QuRT-backed HAP VTCM/HMX/FD runtime executing production `dsp/hexrex_skel.c` full 11-op real `LFM3-1.7B` Layer-0 on `hexagon-sim` |
+| `include/hexrex_ring.h` | 128 B cacheline-aligned lock-free C11 SPSC Host ↔ DSP / Worker ring buffer (`6.4–7.0 M ops/s`, `0.46 us` RTT) |
+| `host/hexrex_fastrpc.c` | Unrooted CDSP Unsigned PD transport (`libcdsprpc.so` + `rpcmem` ≤ 2.80 GiB), persistent ring bind & opcode-parity loopback |
+| `host/hexrex_hxr.c` / `host/hexrex_quant.c` | Zero-copy `mmap` & DMA-BUF shared `.hxr` v1 loader (`hxr_open_shared`), MSE-optimal `HX4_V81` quantizer, and Dekker spin-park pool |
 | `host/hexrex_tokenizer.c` | Pure-C11 BPE + ChatML special-token tokenizer (UTF-8 / Japanese / code verified) |
-| `host/hexrex_lfm3.c` | 24-layer `LFM3-1.7B` tri-hybrid engine + bit-exact tree verification & Conv-7/KV commit |
+| `host/hexrex_lfm3.c` | 24-layer `LFM3-1.7B` tri-hybrid engine: zero-copy DMA-BUF 11-op Conv+SwiGLU & 4+8-op Attn SPSC ring offload + bit-exact tree commit |
 | `host/hexrex_dflash2.c` | 5-layer `DFlash2` bidirectional dynamic-conv drafter, rank-256 lattice & best-first tree |
 | `host/hexrex_ufs.c` | Bounded-RAM UFS 4.0 LRU expert slab cache + zero-RAM-pinning `.hxen` Engram streamer |
 | `host/hexrex_qwen4.c` | `Qwen4-35B-A3B` engine (4-stream Sinkhorn mHC, Gated DeltaNet, 256-expert Top-8 MoE, Engram) |
 | `host/hexrex_server.c` | Pure-C11 `127.0.0.1` OpenAI HTTP/SSE server, `<tool_call>` parser & embedded dark-mode UI |
 | `formal/*.qnt`, `formal/verify_z3_proofs.py` | Quint temporal models (30,000 traces) & Z3 SMT proofs (VTCM, `HX4_V81`, DeltaNet, SPSC, Sliding-Window) |
-| `tests/pbt/*` | TSan concurrency stress, ASan+UBSan+LSan boundary PBT, and Hypothesis fuzz/stateful test suites |
+| `tests/pbt/*` | TSan concurrency stress (4 suites), ASan+UBSan+LSan boundary PBT, and Hypothesis fuzz/stateful test suites |
 | `.clang-format`, `.clang-tidy`, `scripts/run_lint.sh` | Fast parallel C11 formatting (`clang-format` 18) & content-hash cached static analysis (`cppcheck` + `clang-tidy` 18 CSA) |
 | `.github/workflows/ci.yml`, `scripts/ci_fast_apt.sh` | Ultra-fast 6-job fan-out GitHub Actions CI (`ccache`, `uv`, `.deb`/content-hash caches, GCC+Clang+NDK+QEMU, PBT, Formal) |
 | `scripts/verify_no_device_audit.py` | Android ARM64 & Hexagon v81 ELF/ABI/LLVM-codegen audit + Fold8 Ultra analytical digital twin |
@@ -47,7 +48,7 @@
 
 ```bash
 # 1. Modern C11 Formatting & Fast Parallel Static Analysis (clang-format 18 + cppcheck + clang-tidy 18)
-make format            # Auto-format all 37 C/H files (.clang-format)
+make format            # Auto-format all 38 C/H files (.clang-format)
 make format-check      # Zero-diff formatting gate
 make lint-fast         # Fast edit-loop check: cppcheck + AST-only clang-tidy (parallel)
 make lint              # Full check: compile_commands.json + cppcheck + clang-tidy 18 CSA (parallel)
@@ -55,7 +56,7 @@ make lint              # Full check: compile_commands.json + cppcheck + clang-ti
 # 2. Build Host x86_64, Hexagon v81 CDSP skel, QuRT Sim ELFs, and Android ARM64 binaries
 make all
 
-# 3. Run official Qualcomm hexagon-sim kernels & production FastRPC skel w/ real LFM3-1.7B Layer-0 weights
+# 3. Run official Qualcomm hexagon-sim kernels (incl. 6x HVX scaling) & production FastRPC skel full Layer-0
 make run-sim
 make run-skel-sim
 
@@ -112,18 +113,20 @@ adb push /path/to/lfm3-1.7b-hx4.hxr /path/to/lfm3-dflash2-hx4.hxr /path/to/token
 
 > **Hardware Environment Transparency**: All measurements below were collected in this Linux x86_64 VM using official Qualcomm `hexagon-sim` (SDK 6.7.0.0), `qemu-aarch64` (ARMv8.7-A + dotprod + FP16), Hugging Face PyTorch CPU reference, and host 4-vCPU AVX-512 execution. Because no physical Galaxy Z Fold8 Ultra is connected over ADB in this VM, physical Fold8 Ultra CDSP tok/s and SoC thermal throttling are **not** fabricated and must be collected on-device via `./scripts/fold8_loop.sh`.
 
-### Tuned Kernel & Host Performance (Before → After)
+### Tuned Kernel, Multi-HVX Scaling & Host Performance
 
 | Target | Benchmark | Before | After | Speedup | Accuracy |
 | :--- | :--- | ---: | ---: | :---: | :--- |
-| `hexagon-sim -mv79na_1` | Phase 0 HMX FP16 (`32×128×64`) | `64,288 cyc` | **`5,928 cyc`** | **10.8×** | `cos=1.000000` (`44.2 MAC/cyc`) |
-| `hexagon-sim -mv79na_1` | Phase 1 `HX4_V81` Unpack + HMX (`M=32`) | `128,380 cyc` | **`4,076 cyc`** | **31.5×** | `cos_dq=1.000000` |
-| `hexagon-sim -mv79na_1` | Phase 1 `HX4_V81` HVX GEMV (`M=1`) | `208,100 cyc` | **`10,848 cyc`** | **19.2×** | `cos=1.000000` |
-| `hexagon-sim -mv81na_2` | Phase 1 `HX4_V81` HVX GEMV (`M=1`) | `156,468 cyc` | **`8,529 cyc`** | **18.3×** | `cos=1.000000` |
-| `hexagon-sim -mv79na_1` | Phase 3 VTCM-Fused MoE (`H=128, I=64`) | `156,788 cyc` | **`10,076 cyc`** | **15.6×** | `cos=1.000000` (0 LPDDR tmp) |
-| `hexagon-sim -mv81na_2` | Phase 3 VTCM-Fused MoE (`H=128, I=64`) | `117,567 cyc` | **`7,485 cyc`** | **15.7×** | `cos=1.000000` (0 LPDDR tmp) |
+| `hexagon-sim -mv79na_1` | Phase 0 HMX FP16 (`32×128×64`) | `64,288 cyc` | **`5,932 cyc`** | **10.8×** | `cos=1.000000` (`44.2 MAC/cyc`) |
+| `hexagon-sim -mv79na_1` | Phase 1 `HX4_V81` Unpack + HMX (`M=32`) | `128,380 cyc` | **`4,828 cyc`** | **26.6×** | `cos_dq=1.000000` |
+| `hexagon-sim -mv79na_1` | Phase 1 `HX4_V81` HVX GEMV (`M=1`, 1T) | `208,100 cyc` | **`10,596 cyc`** | **19.6×** | `cos=1.000000` |
+| `hexagon-sim -mv81na_2` | Phase 1 `HX4_V81` HVX GEMV (`M=1`, 1T) | `156,468 cyc` | **`8,436 cyc`** | **18.5×** | `cos=1.000000` |
+| `hexagon-sim -mv81na_2` | **6× HVX-128B Multi-Thread GEMV** (`512×256`) | `31,308 cyc` (1T) | **`10,026 cyc` (6T)** | **3.12×** | `max_diff=0.0000000` (6 HVX) |
+| `hexagon-sim -mv81na_2` | **6× HVX-128B Multi-Thread VTCM MoE** (`256×256`) | `57,429 cyc` (1T) | **`21,440 cyc` (6T)** | **2.68×** | `max_diff=0.0000000` (6 HVX) |
+| `hexagon-sim -mv79na_1` | **6× HVX-128B Multi-Thread GEMV / MoE** | `42,532 / 78,876` | **`14,532 / 32,720`** | **2.93× / 2.41×** | `max_diff=0.0000000` (6 HVX) |
+| `hexagon-sim -mv79na_1` | **Full 11-Op LFM3 Layer-0 (`M=1` vs `M=32`)** | `69,679 cyc/tok` | **`8,809 cyc/tok`** | **7.9×/tok** | `h_cos=1.000000`, `state_cos=1.000000` |
 | `hexagon-sim -mv79na_1` | Phase 3 HMX+VTCM Fused DeltaNet (`C=32`) | `13,276,268 cyc` | **`363,944 cyc`** | **36.5×** | `cos=1.000000` |
-| Host x86_64 AVX-512 | Lock-Free SPSC Ring (`test_ring`) | `2.12 us` / `5.09M/s` | **`0.46 us` / `6.87M/s`** | **4.6× RTT** | 200k ops, 0 errors |
+| Host x86_64 AVX-512 | Lock-Free SPSC Ring (`test_ring`) | `2.12 us` / `5.09M/s` | **`0.46 us` / `6.43M/s`** | **4.6× RTT** | 200k ops + 12-op fused batch PASS |
 | Host x86_64 AVX-512 | `LFM3-1.7B` Prefill / Decode / DFlash2 `tree=33` | `12.8 / 3.49 / 0.81` | **`29.1 / 5.00 / 3.66 tok/s`** | **2.2×–4.5×** | 100% exact greedy, `6.73 tok/cyc` |
 
 ### End-to-End Verification Gates
@@ -131,11 +134,12 @@ adb push /path/to/lfm3-1.7b-hx4.hxr /path/to/lfm3-dflash2-hx4.hxr /path/to/token
 | Gate | Scope | Verified Result |
 | :--- | :--- | :--- |
 | **Phase 1 (`LFM3-1.7B`)** | `verify_phase1_lfm3.py` vs PyTorch | BF16 **`cos=0.999990`** (12/12 exact); `HX4_V81` (1,395.7 MiB): **`Top-100 cos=0.996010`**, **`KL=0.000402 nats`**, 12/12 exact, Peak RSS **`1,440.8 MiB`** |
+| **Zero-Copy Full-Layer Ring** | `HEXREX_FORCE_RING_LOOPBACK=1` on real `LFM3-1.7B` | **275/275** seq ops (13×11-op Conv+SwiGLU + 11×(4+8)-op Attn) & **262/262** tree ops via persistent SPSC ring: exact tokens, 128k logits **`cos=0.99999986`**, 512k tree **`cos=0.99999908`** |
 | **Phase 2 (`DFlash2`)** | `verify_phase2_dflash2.py` (`tree=15, 33`) | Tree vs Seq Conv-7/KV **`max_abs_diff=0.000000`**; 3-prompt real weights: **100% exact greedy**, mean accept **`6.73 tok/cycle`**, Peak RSS **`1,650 MiB`** |
 | **Phase 3 (`Qwen4-35B-A3B`)** | `verify_phase3_qwen4.py` + 4 GiB UFS Engram | FP32 **`cos=1.000000`** (`PeakRSS=7.84 MiB`), `HX4_V81` **`cos=0.996393`**, Peak RSS **`6.40 MiB`** (<< 6 GiB ceiling) |
 | **Phase 4 (`HTTP/SSE API`)** | `verify_phase4_api.py` (7 endpoints) | `/health`, `/` UI, `/v1/models`, JSON + SSE + `tools` + `<think>`, `/metrics` (`ring_ops=220`) — **7/7 PASS** |
-| **Production Skel on `hexagon-sim`** | `make run-skel-sim` (real `LFM3-1.7B` Layer-0) | Per-thread HVX/HMX lock, OOB rejection, `ffn_norm` (`cos=1.000000`, `1,232 cyc`), `w1` `M=32`/`M=1` (`cos=1.000000`), live 2-thread SPSC ring (`cos=1.000000`) |
-| **ARMv8.7 NEON+FP16 (QEMU)** | `make verify-arm64-qemu` + real `hexrex-cli` | `test_hx4`, `test_ring`, `test_tokenizer`, `test_dflash2_tree` (`diff=0.000000`), live `LFM3-1.7B` output **100% identical to x86_64 AVX-512** |
-| **ELF/ABI & LLVM Audit** | `scripts/verify_no_device_audit.py` | 5 Android ARM64 binaries + `libhexrex_skel.so` (v81, 8 FastRPC exports, 21 HMX / 273 HVX insns, 0 LLVM 21 `qf32+vror` hazards) |
-| **Formal & Sanitizer PBT** | `make formal` & `make pbt` | Quint **30,000 traces (0 violations)**, Z3 **5/5 QED**, TSan **0 races**, ASan+UBSan+LSan **0 leaks/UB**, Hypothesis **5/5 suites PASS** |
-| **C11 Format & Static Lint** | `make format-check` & `make lint` | `clang-format` 18 (**0 violations** across 37 files), `cppcheck` (**0 warnings**), `clang-tidy` 18 CSA (**0 errors/warnings** across 19 TUs) |
+| **Production Skel on `hexagon-sim`** | `make run-skel-sim` (real `LFM3-1.7B` Layer-0) | Live persistent SPSC ring (`active_hvx=6`, `has_hmx=2`, `8 MiB VTCM`): **full 11-op Conv+SwiGLU `M=1` (`69,679 cyc`) & `M=32` (`281,889 cyc`)**, both **`h_cos=1.000000`, `state_cos=1.000000`** |
+| **ARMv8.7 NEON+FP16 (QEMU)** | `make verify-arm64-qemu` + real `hexrex-cli` | `test_hx4`, `test_ring` (incl. 12-op fused batch), `test_tokenizer`, `test_dflash2_tree` — **ALL PASS** |
+| **ELF/ABI & LLVM Audit** | `scripts/verify_no_device_audit.py` | 5 Android ARM64 binaries + `libhexrex_skel.so` (`46,232 B`, v81, 8 FastRPC exports, 21 HMX / **359 HVX** insns, 0 LLVM 21 `qf32+vror` hazards) |
+| **Formal & Sanitizer PBT** | `make formal` & `make pbt` | Quint **30,000 traces (0 violations)**, Z3 **5/5 QED**, TSan **4/4 (0 races)**, ASan+UBSan+LSan **0 leaks/UB**, Hypothesis **5/5 suites PASS** |
+| **C11 Format & Static Lint** | `make format-check` & `make lint` | `clang-format` 18 (**0 violations** across 38 files), `cppcheck` (**0 warnings**), `clang-tidy` 18 CSA (**0 errors/warnings** across 19 TUs) |

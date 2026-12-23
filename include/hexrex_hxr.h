@@ -22,6 +22,12 @@ typedef struct {
     hxr_header_t hdr;
     hxr_tensor_desc_t *descs;
     bool no_mmap; /* true for UFS streaming mode (> RAM budget) */
+
+    /* Optional contiguous DMA-BUF / shared-arena backing for zero-copy CDSP SPSC ring */
+    hexrex_dsp_session_t *dmabuf_sess;
+    int dmabuf_fd;
+    size_t dmabuf_size;
+    size_t tail_offset; /* 128B-aligned byte offset after file payload for DSP-native tables */
 } hxr_file_t;
 
 typedef struct {
@@ -31,6 +37,7 @@ typedef struct {
 
 /* Open / close .hxr file (mmap_all=true maps whole file; false opens fd for UFS pread) */
 int hxr_open(hxr_file_t *hf, const char *path, bool mmap_all);
+int hxr_open_shared(hxr_file_t *hf, const char *path, hexrex_dsp_session_t *sess, size_t extra_tail_bytes);
 void hxr_close(hxr_file_t *hf);
 
 /* Find tensor by exact name; returns HEXREX_OK or HEXREX_ERR_FORMAT */

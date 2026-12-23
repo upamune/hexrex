@@ -116,9 +116,9 @@ run_one_tidy() {
     fi
 
     if [[ "$TIDY_MODE" == "fast" ]]; then
-        clang-tidy -p build --checks='-clang-analyzer-*' --quiet "$src"
+        clang-tidy -p build --checks='-clang-analyzer-*' --quiet "$src" || return 1
     else
-        clang-tidy -p build --quiet "$src"
+        clang-tidy -p build --quiet "$src" || return 1
     fi
 
     if [[ -n "$stamp" ]]; then
@@ -128,5 +128,5 @@ run_one_tidy() {
 export -f run_one_tidy
 
 echo "=== [LINT 3/3] Parallel clang-tidy (${TIDY_MODE}, -P ${NPROC}, cache=${USE_CACHE}, LPT-scheduled) ==="
-ls -S "${TIDY_SRCS[@]}" | xargs -P "${NPROC}" -I{} bash -c 'run_one_tidy "$@"' _ {}
+ls -S "${TIDY_SRCS[@]}" | xargs -P "${NPROC}" -I{} bash -euo pipefail -c 'run_one_tidy "$@"' _ {}
 echo "[PASS] clang-tidy (${TIDY_MODE}) found 0 errors/warnings across ${#TIDY_SRCS[@]} translation units!"

@@ -34,12 +34,21 @@
 #include "hexrex_vtcm.h"
 #include "hexrex_hmx_v81.h"
 #include "hexrex_hvx_v81.h"
+#include "hexrex_dsp_pool.h"
+
+extern void hexrex_v81_set_active_pool(hexrex_dsp_pool_t *pool);
 
 extern int hexrex_v81_matmul_fp16_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *a_fp16, const uint16_t *b_kn_fp16,
                                       uint16_t *c_fp16, uint32_t M, uint32_t N, uint32_t K);
 
 extern int hexrex_v81_matmul_hx4_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *a_fp16, const hx4_v81_tile_t *w_hx4,
                                      float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
+
+extern int hexrex_v81_matmul_hx4_f32_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
+                                         float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
+
+extern int hexrex_v81_linear_f16_f32_hvx(const float *x_f32, const uint16_t *w_f16, float *y_f32, uint32_t M,
+                                         uint32_t N, uint32_t K);
 
 extern int hexrex_v81_moe_vtcm_fused_expert(const hexrex_vtcm_t *vtcm, const float *x_in_f32,
                                             const hx4_v81_tile_t *w_gate_hx4, const hx4_v81_tile_t *w_up_hx4,
@@ -58,6 +67,8 @@ typedef struct {
     uint32_t vtcm_total;
     uint32_t vtcm_avail;
     uint32_t max_hw_threads;
+    hexrex_dsp_pool_t hvx_pool;
+    _Atomic uint32_t pool_in_use;
 } hexrex_skel_ctx_t;
 
 typedef struct {
@@ -200,15 +211,21 @@ int hexrex_dsp_open(const char *uri, remote_handle64 *h) {
         skel_coproc_release(ctx, &probe_g);
     }
 
+    (void)hexrex_dsp_pool_init(&ctx->hvx_pool, HEXREX_DSP_MAX_WORKERS);
+    atomic_init(&ctx->pool_in_use, 0u);
+
     *h = (remote_handle64)(uintptr_t)ctx;
-    FARF(HIGH, "hexrex_dsp_open: threads=%u vtcm=%u hmx=%d turbo=%d", (unsigned)ctx->max_hw_threads,
-         (unsigned)ctx->vtcm.size, ctx->hmx_available, ctx->turbo_voted);
+    FARF(HIGH, "hexrex_dsp_open: threads=%u workers=%u vtcm=%u hmx=%d turbo=%d", (unsigned)ctx->max_hw_threads,
+         (unsigned)ctx->hvx_pool.num_workers, (unsigned)ctx->vtcm.size, ctx->hmx_available, ctx->turbo_voted);
     return AEE_SUCCESS;
 }
 
 int hexrex_dsp_close(remote_handle64 h) {
     hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)(uintptr_t)h;
     if (!ctx) return AEE_SUCCESS;
+
+    hexrex_v81_set_active_pool(NULL);
+    hexrex_dsp_pool_destroy(&ctx->hvx_pool);
 
     if (ctx->vtcm.acquired_via_hap && ctx->vtcm.ctx_handle != 0u) {
         HAP_compute_res_release(ctx->vtcm.ctx_handle);
@@ -300,13 +317,65 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         break;
     case HEXREX_OP_MATMUL_HX4_HMX:
     case HEXREX_OP_GEMV_HX4_HVX:
-        rc = hexrex_v81_matmul_hx4_hmx(&ctx->vtcm, (const uint16_t *)(acts_base + cmd->a_va),
-                                       (const hx4_v81_tile_t *)(weights_base + cmd->b_va),
-                                       (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+        if (cmd->flags & HEXREX_FLAG_ACT_F32) {
+            rc = hexrex_v81_matmul_hx4_f32_hmx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
+                                               (const hx4_v81_tile_t *)(weights_base + cmd->b_va),
+                                               (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+        } else {
+            rc = hexrex_v81_matmul_hx4_hmx(&ctx->vtcm, (const uint16_t *)(acts_base + cmd->a_va),
+                                           (const hx4_v81_tile_t *)(weights_base + cmd->b_va),
+                                           (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+        }
         break;
-    case HEXREX_OP_RMSNORM_HVX:
-        hexrex_hvx_rmsnorm_f32((float *)(acts_base + cmd->c_va), (const float *)(acts_base + cmd->a_va),
-                               (const float *)(weights_base + cmd->b_va), cmd->k, cmd->fparam0);
+    case HEXREX_OP_RMSNORM_HVX: {
+        const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
+        const uint32_t dim = cmd->k;
+        const float *in_p = (const float *)(acts_base + cmd->a_va);
+        const float *w_p = (const float *)(weights_base + cmd->b_va);
+        float *out_p = (float *)(acts_base + cmd->c_va);
+        if (cmd->flags & HEXREX_FLAG_FUSE_RESIDUAL) {
+            for (uint32_t r = 0u; r < rows; ++r) {
+                hexrex_hvx_rmsnorm_residual_add_f32(out_p + (size_t)r * dim, in_p + (size_t)r * dim, w_p, dim,
+                                                    cmd->fparam0);
+            }
+        } else {
+            for (uint32_t r = 0u; r < rows; ++r) {
+                hexrex_hvx_rmsnorm_f32(out_p + (size_t)r * dim, in_p + (size_t)r * dim, w_p, dim, cmd->fparam0);
+            }
+        }
+        break;
+    }
+    case HEXREX_OP_SHORTCONV7_HVX: {
+        const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
+        const uint32_t dim = cmd->k;
+        const float *bcx_all = (const float *)(acts_base + cmd->a_va);
+        const float *w_tap = (const float *)(weights_base + cmd->b_va);
+        float *y_all = (float *)(acts_base + cmd->c_va);
+        float *state_6xD = (float *)(acts_base + cmd->d_va);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float *bcx = bcx_all + (size_t)r * (3u * dim);
+            hexrex_hvx_lfm3_shortconv7_step(y_all + (size_t)r * dim, bcx, bcx + dim, bcx + 2u * dim, w_tap, state_6xD,
+                                            dim);
+        }
+        break;
+    }
+    case HEXREX_OP_SWIGLU_HVX: {
+        const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
+        const uint32_t total = rows * cmd->k;
+        hexrex_hvx_swiglu_array_f32((float *)(acts_base + cmd->c_va), (const float *)(acts_base + cmd->a_va),
+                                    (const float *)(acts_base + cmd->b_va), total);
+        break;
+    }
+    case HEXREX_OP_RESIDUAL_ADD_HVX: {
+        const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
+        const uint32_t total = rows * cmd->k;
+        hexrex_hvx_residual_add_f32((float *)(acts_base + cmd->c_va), (const float *)(acts_base + cmd->a_va), total);
+        break;
+    }
+    case HEXREX_OP_LINEAR_F16_HVX:
+        rc = hexrex_v81_linear_f16_f32_hvx((const float *)(acts_base + cmd->a_va),
+                                           (const uint16_t *)(weights_base + cmd->b_va),
+                                           (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
         break;
     case HEXREX_OP_MOE_VTCM_FUSED:
         rc = hexrex_v81_moe_vtcm_fused_expert(
@@ -332,6 +401,23 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
     return rc;
 }
 
+static int skel_pool_try_activate(hexrex_skel_ctx_t *ctx) {
+    if (atomic_exchange_explicit(&ctx->pool_in_use, 1u, memory_order_acq_rel) == 0u) {
+        (void)hexrex_dsp_pool_acquire_hvx(&ctx->hvx_pool);
+        hexrex_v81_set_active_pool(&ctx->hvx_pool);
+        return 1;
+    }
+    return 0;
+}
+
+static void skel_pool_deactivate(hexrex_skel_ctx_t *ctx, int owned) {
+    if (owned) {
+        hexrex_v81_set_active_pool(NULL);
+        hexrex_dsp_pool_release_hvx(&ctx->hvx_pool);
+        atomic_store_explicit(&ctx->pool_in_use, 0u, memory_order_release);
+    }
+}
+
 AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t shm_bytes, int32_t weights_fd,
                                      uint64_t weights_bytes, int32_t acts_fd, uint64_t acts_bytes) {
     hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)(uintptr_t)h;
@@ -350,11 +436,12 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
         HAP_mmap_put(shm_fd);
         return AEE_ERESOURCENOTFOUND;
     }
+    int pool_owned = skel_pool_try_activate(ctx);
 
     hexrex_ring_shm_t *shm = (hexrex_ring_shm_t *)shm_va;
     shm->dsp_arch = 0x81u;
     shm->vtcm_bytes = ctx->vtcm.size;
-    shm->num_hvx = 6u;
+    shm->num_hvx = 1u + (pool_owned ? ctx->hvx_pool.active_workers : 0u);
     shm->has_hmx = (uint32_t)g.hmx_mode;
     atomic_store_explicit(&shm->dsp_ready, 1u, memory_order_release);
     qurt_mem_cache_clean((qurt_addr_t)shm, sizeof(*shm), QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
@@ -375,14 +462,14 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
         if (!hexrex_ring_sq_pop(shm, &cmd)) continue;
         if (cmd.opcode == HEXREX_OP_SHUTDOWN) break;
 
-        /* Invalidate activation input slice across SMMU L2 boundary */
-        if (a_va && acts_bytes > 0) {
+        /* Invalidate activation slice only when host produced fresh inputs (skip inside fused DSP layer batches!) */
+        if (a_va && acts_bytes > 0 && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_INVAL)) {
             qurt_mem_cache_clean((qurt_addr_t)a_va, (qurt_size_t)acts_bytes, QURT_MEM_CACHE_INVALIDATE,
                                  QURT_MEM_DCACHE);
         }
         hexrex_cpl_t cpl;
         dispatch_cmd(ctx, &cmd, (uint8_t *)w_va, (uint8_t *)a_va, &cpl);
-        if (a_va && acts_bytes > 0) {
+        if (a_va && acts_bytes > 0 && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_FLUSH)) {
             qurt_mem_cache_clean((qurt_addr_t)a_va, (qurt_size_t)acts_bytes, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
         }
         while (!hexrex_ring_cq_push(shm, &cpl)) {
@@ -395,6 +482,7 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
         qurt_mem_cache_clean((qurt_addr_t)shm, sizeof(*shm), QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
     }
 
+    skel_pool_deactivate(ctx, pool_owned);
     skel_coproc_release(ctx, &g);
     if (a_va) HAP_mmap_put(acts_fd);
     if (w_va) HAP_mmap_put(weights_fd);
@@ -424,6 +512,7 @@ AEEResult hexrex_dsp_exec_batch(remote_handle64 h, const uint8_t *cmd_bytes, int
         if (w_va) HAP_mmap_put(weights_fd);
         return AEE_ERESOURCENOTFOUND;
     }
+    int pool_owned = skel_pool_try_activate(ctx);
 
     const hexrex_cmd_t *cmds = (const hexrex_cmd_t *)cmd_bytes;
     hexrex_cpl_t *cpls = (hexrex_cpl_t *)cpl_bytes;
@@ -431,6 +520,7 @@ AEEResult hexrex_dsp_exec_batch(remote_handle64 h, const uint8_t *cmd_bytes, int
     for (uint32_t i = 0; i < n_cmds; ++i) {
         dispatch_cmd(ctx, &cmds[i], (uint8_t *)w_va, (uint8_t *)a_va, &cpls[i]);
     }
+    skel_pool_deactivate(ctx, pool_owned);
     skel_coproc_release(ctx, &g);
     if (a_va) HAP_mmap_put(acts_fd);
     if (w_va) HAP_mmap_put(weights_fd);

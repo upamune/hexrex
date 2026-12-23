@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <math.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -202,6 +203,8 @@ int hxr_open(hxr_file_t *hf, const char *path, bool mmap_all) {
     if (!hf || !path) return HEXREX_ERR_INVALID;
     pthread_once(&g_lut_once, init_luts);
     memset(hf, 0, sizeof(*hf));
+    hf->fd = -1;
+    hf->dmabuf_fd = -1;
     hf->fd = open(path, O_RDONLY);
     if (hf->fd < 0) return HEXREX_ERR_IO;
 
@@ -279,12 +282,80 @@ int hxr_open(hxr_file_t *hf, const char *path, bool mmap_all) {
     return HEXREX_OK;
 }
 
+int hxr_open_shared(hxr_file_t *hf, const char *path, hexrex_dsp_session_t *sess, size_t extra_tail_bytes) {
+    if (!hf || !path) return HEXREX_ERR_INVALID;
+    const char *force_env = getenv("HEXREX_FORCE_RING_LOOPBACK");
+    const bool want_shared = (sess != NULL) && (hexrex_sess_is_cdsp(sess) || (force_env && force_env[0] == '1'));
+    if (!want_shared) {
+        return hxr_open(hf, path, true);
+    }
+
+    int rc = hxr_open(hf, path, false);
+    if (rc != HEXREX_OK) return rc;
+
+    const size_t aligned_file = (hf->file_size + 127u) & ~(size_t)127u;
+    const size_t aligned_tail = (extra_tail_bytes + 127u) & ~(size_t)127u;
+    bool overflow = (aligned_file < hf->file_size) || (aligned_tail < extra_tail_bytes) ||
+                    (aligned_file > (size_t)-1 - aligned_tail);
+    const size_t total_bytes = overflow ? 0u : (aligned_file + aligned_tail);
+
+    if (!overflow && total_bytes > 0u && total_bytes <= HEXREX_DMABUF_CEILING) {
+        int dmabuf_fd = -1;
+        void *buf = hexrex_sess_alloc_shared(sess, total_bytes, &dmabuf_fd);
+        if (buf != NULL) {
+            uint8_t *dst = (uint8_t *)buf;
+            size_t done = 0u;
+            while (done < hf->file_size) {
+                size_t chunk = hf->file_size - done;
+                if (chunk > (4u * 1024u * 1024u)) chunk = 4u * 1024u * 1024u;
+                ssize_t r = pread(hf->fd, dst + done, chunk, (off_t)done);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) {
+                    hexrex_sess_free_shared(sess, buf, total_bytes);
+                    hxr_close(hf);
+                    return HEXREX_ERR_IO;
+                }
+                done += (size_t)r;
+            }
+            if (total_bytes > hf->file_size) {
+                memset(dst + hf->file_size, 0, total_bytes - hf->file_size);
+            }
+            hf->map_base = buf;
+            hf->no_mmap = false;
+            hf->dmabuf_sess = sess;
+            hf->dmabuf_fd = dmabuf_fd;
+            hf->dmabuf_size = total_bytes;
+            hf->tail_offset = aligned_file;
+            return HEXREX_OK;
+        }
+    }
+
+    /* Clean fallback to zero-copy read-only mmap when DMA-BUF ceiling or allocation fails */
+    void *m = mmap(NULL, hf->file_size, PROT_READ, MAP_PRIVATE, hf->fd, 0);
+    if (m == MAP_FAILED) {
+        hxr_close(hf);
+        return HEXREX_ERR_NOMEM;
+    }
+    madvise(m, hf->file_size, MADV_WILLNEED);
+    hf->map_base = m;
+    hf->no_mmap = false;
+    return HEXREX_OK;
+}
+
 void hxr_close(hxr_file_t *hf) {
     if (!hf) return;
     if (hf->map_base) {
-        munmap(hf->map_base, hf->file_size);
+        if (hf->dmabuf_sess) {
+            hexrex_sess_free_shared(hf->dmabuf_sess, hf->map_base, hf->dmabuf_size);
+        } else {
+            munmap(hf->map_base, hf->file_size);
+        }
         hf->map_base = NULL;
     }
+    hf->dmabuf_sess = NULL;
+    hf->dmabuf_fd = -1;
+    hf->dmabuf_size = 0u;
+    hf->tail_offset = 0u;
     if (hf->descs) {
         free(hf->descs);
         hf->descs = NULL;
@@ -1154,7 +1225,7 @@ int hexrex_linear_f32(hexrex_dsp_session_t *sess, const float *x_mk, const hxr_t
     const uint32_t N = w_nk->desc->shape[0];
     const uint32_t K = w_nk->desc->shape[1];
 
-    if (sess != NULL && w_nk->desc->dtype == HXR_DTYPE_HX4_V81) {
+    if (sess != NULL && !hexrex_sess_is_ring_bound(sess) && w_nk->desc->dtype == HXR_DTYPE_HX4_V81) {
         hexrex_hw_info_t hw;
         if (hexrex_sess_query_hw(sess, &hw) == HEXREX_OK && hw.dsp_arch == 0x81u && hw.hmx_available) {
             size_t need = (size_t)M * K;

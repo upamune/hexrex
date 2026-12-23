@@ -311,8 +311,9 @@ static inline HVX_Vector hexrex_hvx_vadd_sf_ror(HVX_Vector v_sf, int32_t bytes) 
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_sf, Q6_V_vror_VR(v_sf, bytes)));
 }
 
-static __attribute__((noinline)) void hexrex_hvx_rmsnorm_f32(float *restrict out, const float *restrict in,
-                                                             const float *restrict weight, uint32_t dim, float eps) {
+static __attribute__((noinline, unused)) void hexrex_hvx_rmsnorm_f32(float *restrict out, const float *restrict in,
+                                                                     const float *restrict weight, uint32_t dim,
+                                                                     float eps) {
     HVX_Vector v_ss_sf = Q6_V_vzero();
     const uint32_t nvecs = dim >> 5;
 #pragma nounroll
@@ -351,8 +352,76 @@ static __attribute__((noinline)) void hexrex_hvx_rmsnorm_f32(float *restrict out
     }
 }
 
+/* Fused LFM3 Sandwich Post-Norm + Residual Add: h_io[d] += rmsnorm(op_in, weight)[d] */
+static __attribute__((noinline, unused)) void hexrex_hvx_rmsnorm_residual_add_f32(float *restrict h_io,
+                                                                                  const float *restrict op_in,
+                                                                                  const float *restrict weight,
+                                                                                  uint32_t dim, float eps) {
+    HVX_Vector v_ss_sf = Q6_V_vzero();
+    const uint32_t nvecs = dim >> 5;
+#pragma nounroll
+    for (uint32_t v = 0; v < nvecs; ++v) {
+        HVX_Vector vx = hexrex_vloadu(op_in + (v << 5));
+        v_ss_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vx, vx), v_ss_sf));
+    }
+    v_ss_sf = hexrex_hvx_vadd_sf_ror(v_ss_sf, 64);
+    v_ss_sf = hexrex_hvx_vadd_sf_ror(v_ss_sf, 32);
+    v_ss_sf = hexrex_hvx_vadd_sf_ror(v_ss_sf, 16);
+    v_ss_sf = hexrex_hvx_vadd_sf_ror(v_ss_sf, 8);
+    v_ss_sf = hexrex_hvx_vadd_sf_ror(v_ss_sf, 4);
+    float partial[32] __attribute__((aligned(128)));
+    *(HVX_Vector *)partial = v_ss_sf;
+    float mean_sq = partial[0] / (float)dim + eps;
+
+    union {
+        float f;
+        uint32_t u;
+    } g;
+    g.f = mean_sq;
+    g.u = 0x5f375a86u - (g.u >> 1);
+    float inv = g.f;
+    inv = inv * (1.5f - 0.5f * mean_sq * inv * inv);
+    inv = inv * (1.5f - 0.5f * mean_sq * inv * inv);
+    inv = inv * (1.5f - 0.5f * mean_sq * inv * inv);
+
+    HVX_Vector v_inv = hexrex_hvx_splat_f32(inv);
+#pragma nounroll
+    for (uint32_t v = 0; v < nvecs; ++v) {
+        const uint32_t off = v << 5;
+        HVX_Vector vx = hexrex_vloadu(op_in + off);
+        HVX_Vector vw = hexrex_vloadu(weight + off);
+        HVX_Vector vh = hexrex_vloadu(h_io + off);
+        HVX_Vector vn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vx, v_inv));
+        HVX_Vector vnw = Q6_Vqf32_vmpy_VsfVsf(vn, vw);
+        hexrex_vstoreu(h_io + off, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(vnw, vh)));
+    }
+}
+
+/* Pure HVX-128B elementwise SwiGLU: out[i] = silu(gate[i]) * up[i] (count % 32 == 0) */
+static inline void hexrex_hvx_swiglu_array_f32(float *out, const float *gate, const float *up, uint32_t count) {
+    const uint32_t nvecs = count >> 5;
+    for (uint32_t v = 0; v < nvecs; ++v) {
+        const uint32_t off = v << 5;
+        HVX_Vector vg = hexrex_vloadu(gate + off);
+        HVX_Vector vu = hexrex_vloadu(up + off);
+        hexrex_vstoreu(out + off, hexrex_hvx_swiglu_f32(vg, vu));
+    }
+}
+
+/* Pure HVX-128B elementwise residual add: dst[i] += src[i] (count % 32 == 0) */
+static inline void hexrex_hvx_residual_add_f32(float *dst, const float *src, uint32_t count) {
+    const uint32_t nvecs = count >> 5;
+    for (uint32_t v = 0; v < nvecs; ++v) {
+        const uint32_t off = v << 5;
+        HVX_Vector vd = hexrex_vloadu(dst + off);
+        HVX_Vector vs = hexrex_vloadu(src + off);
+        hexrex_vstoreu(dst + off, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(vd, vs)));
+    }
+}
+
 /* ============================================================================
- * 5. HVX-128B LFM3 Width-7 Gated ShortConv Decode Step (D = 2048 = 64 HVX vecs)
+ * 5. HVX-128B LFM3 Width-7 Gated ShortConv Decode Step (D % 32 == 0, D = 2048)
+ *    Uses unaligned-safe HVX loads/stores so arbitrary activation arena offsets work.
  * ============================================================================ */
 static inline void hexrex_hvx_lfm3_shortconv7_step(float *restrict out_y, const float *restrict B,
                                                    const float *restrict C, const float *restrict X,
@@ -361,41 +430,35 @@ static inline void hexrex_hvx_lfm3_shortconv7_step(float *restrict out_y, const 
     const uint32_t nvecs = dim >> 5;
     for (uint32_t v = 0; v < nvecs; ++v) {
         const uint32_t off = v << 5;
-        HVX_Vector vB = *(const HVX_Vector *)(B + off);
-        HVX_Vector vC = *(const HVX_Vector *)(C + off);
-        HVX_Vector vX = *(const HVX_Vector *)(X + off);
+        HVX_Vector vB = hexrex_vloadu(B + off);
+        HVX_Vector vC = hexrex_vloadu(C + off);
+        HVX_Vector vX = hexrex_vloadu(X + off);
         HVX_Vector vbx = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vB, vX));
 
-        HVX_Vector v_acc = Q6_Vqf32_vmpy_VsfVsf(vbx, *(const HVX_Vector *)(w_tap_major + 6u * dim + off));
-        HVX_Vector vs0 = *(const HVX_Vector *)(state_6xD + 0u * dim + off);
-        HVX_Vector vs1 = *(const HVX_Vector *)(state_6xD + 1u * dim + off);
-        HVX_Vector vs2 = *(const HVX_Vector *)(state_6xD + 2u * dim + off);
-        HVX_Vector vs3 = *(const HVX_Vector *)(state_6xD + 3u * dim + off);
-        HVX_Vector vs4 = *(const HVX_Vector *)(state_6xD + 4u * dim + off);
-        HVX_Vector vs5 = *(const HVX_Vector *)(state_6xD + 5u * dim + off);
+        HVX_Vector v_acc = Q6_Vqf32_vmpy_VsfVsf(vbx, hexrex_vloadu(w_tap_major + 6u * dim + off));
+        HVX_Vector vs0 = hexrex_vloadu(state_6xD + 0u * dim + off);
+        HVX_Vector vs1 = hexrex_vloadu(state_6xD + 1u * dim + off);
+        HVX_Vector vs2 = hexrex_vloadu(state_6xD + 2u * dim + off);
+        HVX_Vector vs3 = hexrex_vloadu(state_6xD + 3u * dim + off);
+        HVX_Vector vs4 = hexrex_vloadu(state_6xD + 4u * dim + off);
+        HVX_Vector vs5 = hexrex_vloadu(state_6xD + 5u * dim + off);
 
-        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(
-            v_acc, Q6_Vqf32_vmpy_VsfVsf(vs0, *(const HVX_Vector *)(w_tap_major + 0u * dim + off)));
-        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(
-            v_acc, Q6_Vqf32_vmpy_VsfVsf(vs1, *(const HVX_Vector *)(w_tap_major + 1u * dim + off)));
-        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(
-            v_acc, Q6_Vqf32_vmpy_VsfVsf(vs2, *(const HVX_Vector *)(w_tap_major + 2u * dim + off)));
-        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(
-            v_acc, Q6_Vqf32_vmpy_VsfVsf(vs3, *(const HVX_Vector *)(w_tap_major + 3u * dim + off)));
-        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(
-            v_acc, Q6_Vqf32_vmpy_VsfVsf(vs4, *(const HVX_Vector *)(w_tap_major + 4u * dim + off)));
-        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(
-            v_acc, Q6_Vqf32_vmpy_VsfVsf(vs5, *(const HVX_Vector *)(w_tap_major + 5u * dim + off)));
+        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(v_acc, Q6_Vqf32_vmpy_VsfVsf(vs0, hexrex_vloadu(w_tap_major + 0u * dim + off)));
+        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(v_acc, Q6_Vqf32_vmpy_VsfVsf(vs1, hexrex_vloadu(w_tap_major + 1u * dim + off)));
+        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(v_acc, Q6_Vqf32_vmpy_VsfVsf(vs2, hexrex_vloadu(w_tap_major + 2u * dim + off)));
+        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(v_acc, Q6_Vqf32_vmpy_VsfVsf(vs3, hexrex_vloadu(w_tap_major + 3u * dim + off)));
+        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(v_acc, Q6_Vqf32_vmpy_VsfVsf(vs4, hexrex_vloadu(w_tap_major + 4u * dim + off)));
+        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(v_acc, Q6_Vqf32_vmpy_VsfVsf(vs5, hexrex_vloadu(w_tap_major + 5u * dim + off)));
 
-        *(HVX_Vector *)(state_6xD + 0u * dim + off) = vs1;
-        *(HVX_Vector *)(state_6xD + 1u * dim + off) = vs2;
-        *(HVX_Vector *)(state_6xD + 2u * dim + off) = vs3;
-        *(HVX_Vector *)(state_6xD + 3u * dim + off) = vs4;
-        *(HVX_Vector *)(state_6xD + 4u * dim + off) = vs5;
-        *(HVX_Vector *)(state_6xD + 5u * dim + off) = vbx;
+        hexrex_vstoreu(state_6xD + 0u * dim + off, vs1);
+        hexrex_vstoreu(state_6xD + 1u * dim + off, vs2);
+        hexrex_vstoreu(state_6xD + 2u * dim + off, vs3);
+        hexrex_vstoreu(state_6xD + 3u * dim + off, vs4);
+        hexrex_vstoreu(state_6xD + 4u * dim + off, vs5);
+        hexrex_vstoreu(state_6xD + 5u * dim + off, vbx);
 
         HVX_Vector v_conv = Q6_Vsf_equals_Vqf32(v_acc);
-        *(HVX_Vector *)(out_y + off) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vC, v_conv));
+        hexrex_vstoreu(out_y + off, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vC, v_conv)));
     }
 }
 

@@ -25,7 +25,7 @@ HEX_OBJDUMP = "/home/antigravity/toolchains/6.7.0.0/tools/HEXAGON_Tools/21.0.04/
 
 ALLOWED_CDSP_PREFIXES = (
     "HAP_", "compute_resource_", "qurt_", "__hexagon_",
-    "malloc", "calloc", "free", "memcpy", "memset", "fabs",
+    "malloc", "calloc", "memalign", "free", "memcpy", "memset", "strlcpy", "fabs",
     "__cxa_finalize", "__register_frame_info", "__deregister_frame_info",
     "",
 )

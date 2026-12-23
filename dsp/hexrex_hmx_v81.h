@@ -194,6 +194,34 @@ static inline void hexrex_pack_act_fp16_to_vtcm(uint8_t *restrict vtcm_act, cons
 }
 
 /* ============================================================================
+ * Direct HVX-128B FP32 -> HMX FP16 Activation Crouton Packer (ZERO vshuff!)
+ * Exploits Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0)):
+ *   Converts row 2*s_pair+0 (lo -> EVEN FP16 lanes) and row 2*s_pair+1
+ *   (hi -> ODD FP16 lanes) from FP32 directly into HMX crouton order in 1 insn!
+ * ============================================================================ */
+static inline void hexrex_pack_act_f32_to_vtcm(uint8_t *restrict vtcm_act, const float *restrict a_f32,
+                                               uint32_t m_valid, uint32_t k_dim, uint32_t a_row_stride) {
+    typedef HVX_Vector hvx_u_t __attribute__((aligned(1)));
+    const uint32_t n_ktiles = k_dim >> 5; /* K / 32 */
+    const HVX_Vector vzero = Q6_V_vzero();
+
+    for (uint32_t s_pair = 0; s_pair < 16u; ++s_pair) {
+        const uint32_t r0 = s_pair * 2u;
+        const uint32_t r1 = r0 + 1u;
+        const float *p0 = (r0 < m_valid) ? (a_f32 + (size_t)r0 * a_row_stride) : NULL;
+        const float *p1 = (r1 < m_valid) ? (a_f32 + (size_t)r1 * a_row_stride) : NULL;
+
+        for (uint32_t kt = 0; kt < n_ktiles; ++kt) {
+            HVX_Vector v0 = p0 ? *(const hvx_u_t *)(p0 + (kt << 5)) : vzero;
+            HVX_Vector v1 = p1 ? *(const hvx_u_t *)(p1 + (kt << 5)) : vzero;
+            HVX_Vector q0 = Q6_Vqf32_vadd_VsfVsf(v0, vzero);
+            HVX_Vector q1 = Q6_Vqf32_vadd_VsfVsf(v1, vzero);
+            ((HVX_Vector *)(vtcm_act + (size_t)kt * 2048u))[s_pair] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+        }
+    }
+}
+
+/* ============================================================================
  * HVX-128B Weight Packer: Row-Major FP16 B[K, N=32] -> HMX Weight Croutons
  * Fast HVX path when n_valid == 32: loads 64B rows via vmemu and interleaves
  * pairs via Q6_W_vshuff_VVR(row1, row0, -2) in 1 HVX instruction!

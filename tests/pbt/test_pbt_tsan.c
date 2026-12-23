@@ -205,11 +205,69 @@ static int test_ufs_tsan(void) {
     return 0;
 }
 
+static int test_ring_session_tsan(void) {
+    hexrex_dsp_session_t *sess = NULL;
+    if (hexrex_sess_open(&sess, true) != HEXREX_OK) return 1;
+    int w_fd = -1, a_fd = -1;
+    void *w_buf = hexrex_sess_alloc_shared(sess, 4096u, &w_fd);
+    void *a_buf = hexrex_sess_alloc_shared(sess, 4096u, &a_fd);
+    if (!w_buf || !a_buf) {
+        hexrex_sess_close(sess);
+        return 1;
+    }
+    float *wf = (float *)w_buf;
+    float *af = (float *)a_buf;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        wf[i] = 1.0f;
+        af[i] = 0.5f + 0.01f * (float)i;
+    }
+
+    for (int round = 0; round < 8; ++round) {
+        if (hexrex_sess_bind_ring(sess, w_buf, w_fd, 4096u, a_buf, a_fd, 4096u) != HEXREX_OK) return 1;
+        hexrex_cmd_t cmds[4];
+        memset(cmds, 0, sizeof(cmds));
+        cmds[0] = (hexrex_cmd_t){.opcode = HEXREX_OP_RMSNORM_HVX,
+                                 .flags = HEXREX_FLAG_SKIP_CACHE_FLUSH,
+                                 .m = 1u,
+                                 .n = 64u,
+                                 .k = 64u,
+                                 .a_va = 0u,
+                                 .b_va = 0u,
+                                 .c_va = 512u,
+                                 .fparam0 = 1e-5f};
+        cmds[1] = (hexrex_cmd_t){.opcode = HEXREX_OP_SWIGLU_HVX,
+                                 .flags = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH,
+                                 .m = 1u,
+                                 .n = 64u,
+                                 .k = 64u,
+                                 .a_va = 512u,
+                                 .b_va = 512u,
+                                 .c_va = 1024u};
+        cmds[2] = (hexrex_cmd_t){.opcode = HEXREX_OP_RESIDUAL_ADD_HVX,
+                                 .flags = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH,
+                                 .m = 1u,
+                                 .n = 64u,
+                                 .k = 64u,
+                                 .a_va = 1024u,
+                                 .c_va = 0u};
+        cmds[3] = (hexrex_cmd_t){.opcode = HEXREX_OP_NOP, .flags = HEXREX_FLAG_SKIP_CACHE_INVAL};
+        if (hexrex_sess_ring_exec_batch(sess, cmds, NULL, 4u) != HEXREX_OK) return 1;
+        hexrex_sess_unbind_ring(sess);
+    }
+
+    hexrex_sess_free_shared(sess, a_buf, 4096u);
+    hexrex_sess_free_shared(sess, w_buf, 4096u);
+    hexrex_sess_close(sess);
+    printf("[TSAN-4] FastRPC bound-arena ring bind/batch/unbind (8 rounds x 4 ops): PASS\n");
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_pool_tsan();
     rc |= test_ring_wraparound_tsan();
     rc |= test_ufs_tsan();
+    rc |= test_ring_session_tsan();
     if (rc == 0) printf("ALL TSAN CONCURRENCY PBT TESTS PASSED!\n");
     return rc;
 }

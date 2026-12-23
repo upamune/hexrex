@@ -18,17 +18,23 @@ typedef enum {
     HEXREX_OP_GEMV_HX4_HVX = 3,  /* Phase 1: M=1..4 decode GEMV on HVX-128B (zero spills) */
     HEXREX_OP_RMSNORM_HVX = 4,  /* RMSNorm + optional residual add in VTCM */
     HEXREX_OP_SHORTCONV7_HVX = 5,  /* LFM3 width-7 gated short convolution on HVX-128B */
-    HEXREX_OP_MOE_VTCM_FUSED = 6,  /* Phase 3: Qwen4 top-8 MoE fused completely in 8MB VTCM */
-    HEXREX_OP_GDN_HMX_CHUNK = 7,  /* Phase 3: Qwen4 Gated DeltaNet chunkwise HMX kernel */
+    HEXREX_OP_MOE_VTCM_FUSED = 6,   /* Phase 3: Qwen4 top-8 MoE fused completely in 8MB VTCM */
+    HEXREX_OP_GDN_HMX_CHUNK = 7,    /* Phase 3: Qwen4 Gated DeltaNet chunkwise HMX kernel */
+    HEXREX_OP_SWIGLU_HVX = 8,       /* Elementwise HVX SwiGLU: c[i] = silu(a[i]) * b[i] (acts_base) */
+    HEXREX_OP_RESIDUAL_ADD_HVX = 9, /* Elementwise HVX residual add: c[i] += a[i] (acts_base) */
+    HEXREX_OP_LINEAR_F16_HVX = 10,  /* Multi-HVX FP32[M,K] x FP16[N,K]^T -> FP32[M,N] (LFM3 out_proj/k/v) */
     HEXREX_OP_SHUTDOWN = 255
 } hexrex_dsp_op_t;
 
 /* Command flags */
-#define HEXREX_FLAG_FUSE_SWIGLU   (1u << 0)
-#define HEXREX_FLAG_FUSE_RESIDUAL (1u << 1)
-#define HEXREX_FLAG_USE_W8A8_HMX  (1u << 2)
-#define HEXREX_FLAG_PERSIST_VTCM  (1u << 3)
-#define HEXREX_FLAG_TREE_VERIFY   (1u << 4)
+#define HEXREX_FLAG_FUSE_SWIGLU      (1u << 0)
+#define HEXREX_FLAG_FUSE_RESIDUAL    (1u << 1)
+#define HEXREX_FLAG_USE_W8A8_HMX     (1u << 2)
+#define HEXREX_FLAG_PERSIST_VTCM     (1u << 3)
+#define HEXREX_FLAG_TREE_VERIFY      (1u << 4)
+#define HEXREX_FLAG_ACT_F32          (1u << 5) /* Activation a_va is FP32 (direct HVX/HMX pack, 0 DRAM FP16 copy) */
+#define HEXREX_FLAG_SKIP_CACHE_INVAL (1u << 6) /* Input already hot in DSP L2/VTCM from previous ring op */
+#define HEXREX_FLAG_SKIP_CACHE_FLUSH (1u << 7) /* Output stays hot in DSP L2/VTCM for next ring op */
 
 /* ============================================================================
  * 8 MiB VTCM Static Arena Layout for Hexagon v81 (8,388,608 bytes)

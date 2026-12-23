@@ -80,11 +80,33 @@ typedef struct {
     /* Precomputed RoPE inverse frequencies [64] */
     float inv_freq_full[LFM3_HEAD_DIM / 2];
     float inv_freq_sliding[LFM3_HEAD_DIM / 2];
+
+    /* Pre-transposed [7, 2048] FP32 conv weights appended inside hxr.map_base tail
+     * for zero-copy Hexagon v81 HVX SHORTCONV7_HVX execution */
+    uint64_t conv_w_tap_off[LFM3_NUM_LAYERS];
+    bool weights_ring_ready;
 } lfm3_model_t;
 
 typedef struct {
     uint32_t max_seq;
     uint32_t cur_pos; /* Number of committed tokens in cache */
+
+    /* Contiguous 128B-aligned DMA-BUF / shared activation arena for zero-copy CDSP SPSC ring */
+    hexrex_dsp_session_t *acts_sess;
+    uint8_t *acts_arena;
+    size_t acts_bytes;
+    int acts_fd;
+    bool dsp_ring_active;
+    uint64_t off_h;
+    uint64_t off_norm;
+    uint64_t off_op;
+    uint64_t off_bcx;
+    uint64_t off_q;
+    uint64_t off_k;
+    uint64_t off_v;
+    uint64_t off_ffn1;
+    uint64_t off_ffn3;
+    uint64_t off_conv_state[LFM3_NUM_LAYERS];
 
     /* Per-layer KV cache (only allocated for the 11 attention layers):
      * Stored in FP16 for 2x bandwidth efficiency: [max_seq, 4, 128] */
@@ -92,7 +114,8 @@ typedef struct {
     uint16_t *v_cache[LFM3_NUM_LAYERS];
 
     /* Per-layer Conv-7 state (only allocated for the 13 conv layers):
-     * [6][2048] FP32 — index 5 is most recent committed token, 0 is oldest */
+     * [6][2048] FP32 — index 5 is most recent committed token, 0 is oldest.
+     * Carved out of acts_arena for zero-copy CDSP SHORTCONV7_HVX. */
     float *conv_state[LFM3_NUM_LAYERS];
 
     /* Scratch buffers for tree verification (up to max_batch = 64 rows!) */
@@ -104,7 +127,7 @@ typedef struct {
     /* Captured tap hidden states for DFlash2: [max_batch, 5 * 2048] */
     float *tap_hidden;
 
-    /* Reusable forward scratch buffers */
+    /* Reusable forward scratch buffers (buf_h..buf_ffn3 carved from acts_arena!) */
     float *buf_h;      /* [max_batch, 2048] */
     float *buf_norm;   /* [max_batch, 2048] */
     float *buf_op;     /* [max_batch, 2048] */

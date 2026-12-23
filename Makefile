@@ -55,7 +55,7 @@ $(GEN_DIR)/hexrex_dsp.h $(GEN_DIR)/hexrex_dsp_skel.c $(GEN_DIR)/hexrex_dsp_stub.
 # ============================================================================
 hexagon: $(HEX_DIR)/libhexrex_skel.so
 
-$(HEX_DIR)/libhexrex_skel.so: $(GEN_DIR)/hexrex_dsp_skel.c dsp/hexrex_skel.c dsp/hexrex_hmx_kernels.c
+$(HEX_DIR)/libhexrex_skel.so: $(GEN_DIR)/hexrex_dsp_skel.c dsp/hexrex_skel.c dsp/hexrex_hmx_kernels.c dsp/hexrex_hmx_v81.h dsp/hexrex_hvx_v81.h dsp/hexrex_dsp_pool.h include/hexrex_dsp_abi.h
 	@mkdir -p $(HEX_DIR)
 	$(HEX_CC) $(HEX_CFLAGS) -c $(GEN_DIR)/hexrex_dsp_skel.c -o $(HEX_DIR)/hexrex_dsp_skel.o
 	$(HEX_CC) $(HEX_CFLAGS) -c dsp/hexrex_hmx_kernels.c -o $(HEX_DIR)/hexrex_hmx_kernels.o
@@ -116,10 +116,10 @@ endef
 
 sim: $(SIM_DIR)/hexrex_hmx_v79_sim.elf $(SIM_DIR)/hexrex_v81_sim.elf
 
-$(SIM_DIR)/hexrex_hmx_v79_sim.elf: dsp/hexrex_hmx_kernels.c dsp/hexrex_sim_main.c dsp/hexrex_hmx_v81.h dsp/hexrex_hvx_v81.h
+$(SIM_DIR)/hexrex_hmx_v79_sim.elf: dsp/hexrex_hmx_kernels.c dsp/hexrex_sim_main.c dsp/hexrex_hmx_v81.h dsp/hexrex_hvx_v81.h dsp/hexrex_dsp_pool.h include/hexrex_dsp_abi.h
 	$(call BUILD_QURT_SIM_ELF,v79,$@)
 
-$(SIM_DIR)/hexrex_v81_sim.elf: dsp/hexrex_hmx_kernels.c dsp/hexrex_sim_main.c dsp/hexrex_hmx_v81.h dsp/hexrex_hvx_v81.h
+$(SIM_DIR)/hexrex_v81_sim.elf: dsp/hexrex_hmx_kernels.c dsp/hexrex_sim_main.c dsp/hexrex_hmx_v81.h dsp/hexrex_hvx_v81.h dsp/hexrex_dsp_pool.h include/hexrex_dsp_abi.h
 	$(call BUILD_QURT_SIM_ELF,v81,$@)
 
 run-sim: sim
@@ -139,7 +139,7 @@ $(HOST_DIR)/export_lfm3_dsp_vectors: tests/export_lfm3_dsp_vectors.c host/hexrex
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(SIM_DIR)/hexrex_skel_fastrpc_sim.elf: $(GEN_DIR)/hexrex_dsp.h dsp/hexrex_skel.c dsp/hexrex_skel_sim_harness.c dsp/hexrex_hmx_kernels.c
+$(SIM_DIR)/hexrex_skel_fastrpc_sim.elf: $(GEN_DIR)/hexrex_dsp.h dsp/hexrex_skel.c dsp/hexrex_skel_sim_harness.c dsp/hexrex_hmx_kernels.c dsp/hexrex_hmx_v81.h dsp/hexrex_hvx_v81.h dsp/hexrex_dsp_pool.h include/hexrex_dsp_abi.h
 	@mkdir -p $(SIM_DIR)/skel
 	@echo "$(HEX_ISS)/qtimer.so --csr_base=0xFC900000 --irq_p=3 --freq=19200000 --cnttid=1" > $(SIM_DIR)/skel/q6ss.cfg
 	@echo "$(HEX_ISS)/l2vic.so 32 0xFC910000" >> $(SIM_DIR)/skel/q6ss.cfg
@@ -243,7 +243,7 @@ $(HOST_DIR)/test_tokenizer: $(HOST_OBJ_DIR)/test_test_tokenizer.o $(HOST_OBJ_DIR
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(HOST_DIR)/test_ring: $(HOST_OBJ_DIR)/test_test_ring.o
+$(HOST_DIR)/test_ring: $(HOST_OBJ_DIR)/test_test_ring.o $(HOST_CORE_OBJS)
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
@@ -418,7 +418,7 @@ $(ARM64_QEMU_DIR)/test_hx4: $(ARM64_QEMU_OBJ_DIR)/test_test_hx4.o $(ARM64_CORE_O
 	@mkdir -p $(ARM64_QEMU_DIR)
 	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(ARM64_QEMU_DIR)/test_ring: $(ARM64_QEMU_OBJ_DIR)/test_test_ring.o
+$(ARM64_QEMU_DIR)/test_ring: $(ARM64_QEMU_OBJ_DIR)/test_test_ring.o $(ARM64_CORE_OBJS)
 	@mkdir -p $(ARM64_QEMU_DIR)
 	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 

@@ -28,10 +28,26 @@ void hexrex_sess_close(hexrex_dsp_session_t *sess);
 /* Query Hexagon v81 hardware capabilities (or loopback host info). */
 int hexrex_sess_query_hw(hexrex_dsp_session_t *sess, hexrex_hw_info_t *info);
 
+/* Query whether session is bound to real Hexagon v81 CDSP (true) or host loopback (false). */
+bool hexrex_sess_is_cdsp(const hexrex_dsp_session_t *sess);
+
+/* Query whether persistent SPSC ring arenas are currently bound on this session. */
+bool hexrex_sess_is_ring_bound(const hexrex_dsp_session_t *sess);
+
+/* Total number of commands submitted via the SPSC ring on this session (for telemetry/tests). */
+uint64_t hexrex_sess_get_ring_ops(const hexrex_dsp_session_t *sess);
+
 /* Allocate DMA-BUF shared memory (rpcmem_alloc on Android, posix_memalign on Linux).
  * Enforces strict Unsigned PD DMA-BUF ceiling (HEXREX_DMABUF_CEILING = 2.80 GiB). */
 void *hexrex_sess_alloc_shared(hexrex_dsp_session_t *sess, size_t bytes, int *out_fd);
 void hexrex_sess_free_shared(hexrex_dsp_session_t *sess, void *ptr, size_t bytes);
+
+/* Bind contiguous weights + activations arenas and start the persistent CDSP SPSC ring worker.
+ * After binding, command VA fields (a_va, b_va, c_va, d_va, e_va) are byte offsets inside
+ * acts_base / weights_base identically on both real Hexagon v81 CDSP and host loopback. */
+int hexrex_sess_bind_ring(hexrex_dsp_session_t *sess, const void *weights_base, int weights_fd, uint64_t weights_bytes,
+                          void *acts_base, int acts_fd, uint64_t acts_bytes);
+void hexrex_sess_unbind_ring(hexrex_dsp_session_t *sess);
 
 /* Phase 0 verification probes */
 int hexrex_sess_probe_hmx_fp16(hexrex_dsp_session_t *sess, const uint16_t *a_fp16, const uint16_t *b_fp16, uint32_t M,
@@ -40,8 +56,10 @@ int hexrex_sess_probe_hmx_fp16(hexrex_dsp_session_t *sess, const uint16_t *a_fp1
 int hexrex_sess_probe_hx4_matmul(hexrex_dsp_session_t *sess, const uint16_t *a_fp16, const hx4_v81_tile_t *w_hx4,
                                  uint32_t M, uint32_t N, uint32_t K, float *c_fp32, uint64_t *out_pcycles);
 
-/* Submit command via lock-free C11 SPSC ring buffer and await completion */
+/* Submit single command or pipelined multi-op layer batch via lock-free C11 SPSC ring */
 int hexrex_sess_ring_exec(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmd, hexrex_cpl_t *cpl);
+int hexrex_sess_ring_exec_batch(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmds, hexrex_cpl_t *cpls,
+                                uint32_t count);
 
 /* Telemetry helpers (Linux / Android /proc/self/status + thermal zones) */
 uint64_t hexrex_get_peak_rss_bytes(void);

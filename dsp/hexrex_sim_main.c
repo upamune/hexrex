@@ -28,6 +28,9 @@
 #include "hexrex_vtcm.h"
 #include "hexrex_hmx_v81.h"
 #include "hexrex_hvx_v81.h"
+#include "hexrex_dsp_pool.h"
+
+extern void hexrex_v81_set_active_pool(hexrex_dsp_pool_t *pool);
 
 extern int hexrex_v81_matmul_fp16_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *a_fp16, const uint16_t *b_kn_fp16,
                                       uint16_t *c_fp16, uint32_t M, uint32_t N, uint32_t K);
@@ -431,6 +434,106 @@ int main(void) {
             printf("[FAIL] Phase 3 HMX GDN parity failed!\n");
             qurt_hmx_unlock();
             return 7;
+        }
+    }
+
+    /* 8. Multi-HVX Parallel Scaling Gate: 1-HVX vs 4..6 HVX-128B QuRT Worker Pool */
+    {
+        hexrex_dsp_pool_t pool;
+        hexrex_dsp_pool_init(&pool, HEXREX_DSP_MAX_WORKERS);
+        uint32_t workers = hexrex_dsp_pool_acquire_hvx(&pool);
+        uint32_t total_hvx = 1u + workers;
+
+        /* 8A: HX4_V81 M=1 GEMV (N=512, K=256 -> 16 N-tiles across up to 6 HVX units) */
+        const uint32_t Np = 512u, Kp = 256u;
+        static uint16_t ap_hf[256] __attribute__((aligned(128)));
+        static hx4_v81_tile_t wp_q[(512 / 32) * (256 / 32)] __attribute__((aligned(128)));
+        static float cp_1t[512] __attribute__((aligned(128)));
+        static float cp_mt[512] __attribute__((aligned(128)));
+        for (uint32_t i = 0; i < Kp; ++i) ap_hf[i] = hexrex_f32_to_fp16(rand_sym(1.0f));
+        for (uint32_t t = 0; t < (Np >> 5) * (Kp >> 5); ++t) {
+            for (uint32_t j = 0; j < 512u; ++j) wp_q[t].qs[j] = (uint8_t)((t * 31u + j * 13u) & 0xFFu);
+            for (uint32_t j = 0; j < 32u; ++j) wp_q[t].scales[j] = hexrex_f32_to_fp16(0.05f + 0.002f * (float)j);
+        }
+
+        hexrex_v81_set_active_pool(NULL);
+        uint64_t t1_0 = qurt_get_core_pcycles();
+        rc = hexrex_v81_matmul_hx4_hmx(&vtcm, ap_hf, wp_q, cp_1t, 1u, Np, Kp);
+        uint64_t t1_1 = qurt_get_core_pcycles();
+
+        hexrex_v81_set_active_pool(&pool);
+        /* Warm pool once so QuRT caches/threads are resident */
+        (void)hexrex_v81_matmul_hx4_hmx(&vtcm, ap_hf, wp_q, cp_mt, 1u, Np, Kp);
+        uint64_t tm_0 = qurt_get_core_pcycles();
+        rc |= hexrex_v81_matmul_hx4_hmx(&vtcm, ap_hf, wp_q, cp_mt, 1u, Np, Kp);
+        uint64_t tm_1 = qurt_get_core_pcycles();
+
+        float max_diff_g = 0.0f;
+        for (uint32_t i = 0; i < Np; ++i) {
+            float d = fabsf(cp_1t[i] - cp_mt[i]);
+            if (d > max_diff_g) max_diff_g = d;
+        }
+        uint64_t c1_g = t1_1 - t1_0, cm_g = tm_1 - tm_0;
+        printf("[MULTI-HVX GEMV]  (%u HVX) N=512 K=256: 1T=%llu cyc -> %uT=%llu cyc (%.2fx) max_diff=%.7f\n",
+               (unsigned)total_hvx, (unsigned long long)c1_g, (unsigned)total_hvx, (unsigned long long)cm_g,
+               (double)c1_g / (double)(cm_g ? cm_g : 1u), max_diff_g);
+
+        /* 8B: VTCM-Fused MoE (H=256, I=256 -> 8 I-tiles + 8 H-tiles across HVX units) */
+        const uint32_t Hm = 256u, Im = 256u;
+        static float xm[256] __attribute__((aligned(128)));
+        static hx4_v81_tile_t wm_g[(256 / 32) * (256 / 32)] __attribute__((aligned(128)));
+        static hx4_v81_tile_t wm_u[(256 / 32) * (256 / 32)] __attribute__((aligned(128)));
+        static hx4_v81_tile_t wm_d[(256 / 32) * (256 / 32)] __attribute__((aligned(128)));
+        static float ym_1t[256] __attribute__((aligned(128)));
+        static float ym_mt[256] __attribute__((aligned(128)));
+        for (uint32_t i = 0; i < Hm; ++i) xm[i] = rand_sym(0.5f);
+        for (uint32_t t = 0; t < 64u; ++t) {
+            for (uint32_t j = 0; j < 512u; ++j) {
+                wm_g[t].qs[j] = (uint8_t)((t * 17u + j * 7u) & 0xFFu);
+                wm_u[t].qs[j] = (uint8_t)((t * 23u + j * 11u) & 0xFFu);
+                wm_d[t].qs[j] = (uint8_t)((t * 29u + j * 5u) & 0xFFu);
+            }
+            for (uint32_t j = 0; j < 32u; ++j) {
+                wm_g[t].scales[j] = hexrex_f32_to_fp16(0.03f);
+                wm_u[t].scales[j] = hexrex_f32_to_fp16(0.03f);
+                wm_d[t].scales[j] = hexrex_f32_to_fp16(0.03f);
+            }
+        }
+        float *y_vtcm = (float *)hexrex_vtcm_out_ptr(&vtcm);
+
+        hexrex_v81_set_active_pool(NULL);
+        memset(y_vtcm, 0, Hm * sizeof(float));
+        uint64_t m1_0 = qurt_get_core_pcycles();
+        rc |= hexrex_v81_moe_vtcm_fused_expert(&vtcm, xm, wm_g, wm_u, wm_d, 0.25f, y_vtcm, Hm, Im);
+        uint64_t m1_1 = qurt_get_core_pcycles();
+        memcpy(ym_1t, y_vtcm, Hm * sizeof(float));
+
+        hexrex_v81_set_active_pool(&pool);
+        memset(y_vtcm, 0, Hm * sizeof(float));
+        uint64_t mm_0 = qurt_get_core_pcycles();
+        rc |= hexrex_v81_moe_vtcm_fused_expert(&vtcm, xm, wm_g, wm_u, wm_d, 0.25f, y_vtcm, Hm, Im);
+        uint64_t mm_1 = qurt_get_core_pcycles();
+        memcpy(ym_mt, y_vtcm, Hm * sizeof(float));
+
+        float max_diff_m = 0.0f;
+        for (uint32_t i = 0; i < Hm; ++i) {
+            float d = fabsf(ym_1t[i] - ym_mt[i]);
+            if (d > max_diff_m) max_diff_m = d;
+        }
+        uint64_t c1_m = m1_1 - m1_0, cm_m = mm_1 - mm_0;
+        printf("[MULTI-HVX MoE]   (%u HVX) H=256 I=256: 1T=%llu cyc -> %uT=%llu cyc (%.2fx) max_diff=%.7f\n",
+               (unsigned)total_hvx, (unsigned long long)c1_m, (unsigned)total_hvx, (unsigned long long)cm_m,
+               (double)c1_m / (double)(cm_m ? cm_m : 1u), max_diff_m);
+
+        hexrex_v81_set_active_pool(NULL);
+        hexrex_dsp_pool_release_hvx(&pool);
+        hexrex_dsp_pool_destroy(&pool);
+
+        if (rc != 0 || max_diff_g > 1e-6f || max_diff_m > 1e-6f) {
+            printf("[FAIL] Multi-HVX parallel parity failed!\n");
+            if (hmx_ok) qurt_hmx_unlock();
+            if (hvx_rc == QURT_EOK) qurt_hvx_unlock();
+            return 8;
         }
     }
 
