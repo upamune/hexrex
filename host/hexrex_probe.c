@@ -332,7 +332,8 @@ static int check_gqa(hexrex_dsp_session_t *sess) {
     float *w = hexrex_sess_alloc_shared(sess, 4096u, &wfd);
     gqa_test_t *a = hexrex_sess_alloc_shared(sess, sizeof(*a), &afd);
     /* Compare the exact output bytes, including the sign bit of zero. */
-    uint8_t *reference = malloc(4u * sizeof(a->out[0]));
+    const size_t reference_bytes = 4u * sizeof(a->out[0]);
+    void *reference = malloc(reference_bytes);
     if (!w || !a || !reference) goto done;
     for (uint32_t i = 0; i < 256u; ++i) w[i] = 1.0f + frand(.1f);
     for (uint32_t i = 0; i < 64u; ++i) w[256u + i] = powf(10000.0f, -(float)i / 64.f);
@@ -387,10 +388,10 @@ static int check_gqa(hexrex_dsp_session_t *sess) {
                                 .sync_out_bytes = sizeof(*a)};
             rc = hexrex_sess_ring_exec_batch(sess, &cmd, NULL, 1u);
             if (rc != HEXREX_OK) break;
-            if (m == 4u) memcpy(reference, a->out, 4u * sizeof(a->out[0]));
+            if (m == 4u) memcpy(reference, a->out, reference_bytes);
         }
         if (rc != HEXREX_OK || !isfinite(a->out[0][0]) ||
-            memcmp(reference, (const uint8_t *)a->out, 4u * sizeof(a->out[0])) != 0)
+            memcmp(reference, (const uint8_t *)a->out, reference_bytes) != 0)
             break;
         ++passed;
     }
