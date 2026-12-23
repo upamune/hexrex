@@ -104,10 +104,13 @@ typedef struct {
 
 typedef struct {
     uint32_t max_seq;
-    uint32_t ctx_len; /* Committed context positions in drafter KV cache (matches target cur_pos) */
+    uint32_t ctx_len; /* Logical committed length including pending_ctx (matches target cur_pos) */
 
     /* Contiguous 128B-aligned DMA-BUF activation + KV arena bound to Arena Slot 1 */
     hexrex_dsp_session_t *acts_sess;
+    /* Opt in to projecting accepted taps with the next block. Flush before exporting KV. */
+    bool batch_context;
+    uint32_t pending_ctx; /* Trailing rows of ctx_len still in buf_tap_pack. */
     bool adaptive_tree; /* Use the Fold8 cost model to stop expanding the tree. */
     uint32_t last_tree_nodes; /* Excludes the already verified anchor. */
     struct df2_vocab *vocab; /* Optional state-local draft projection. */
@@ -182,6 +185,8 @@ void dflash2_state_reset(dflash2_state_t *ds);
 void dflash2_state_truncate(dflash2_state_t *ds, uint32_t new_ctx_len);
 void dflash2_state_free(dflash2_state_t *ds);
 
+/* Materialize any accepted rows left after the final draft block. */
+int dflash2_flush_context(const dflash2_model_t *dm, dflash2_state_t *ds);
 /* Append `n` committed target tap hidden vectors [n, 5*2048] into drafter KV cache at `ds->ctx_len` */
 int dflash2_append_context(const dflash2_model_t *dm, dflash2_state_t *ds, const float *tap_hidden_n, uint32_t n);
 

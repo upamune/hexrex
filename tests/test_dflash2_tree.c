@@ -285,7 +285,35 @@ static int test_topk64_sampler_parity(void) {
     return 0;
 }
 
+static int test_pending_context(void) {
+    dflash2_state_t ds;
+    dflash2_model_t dm = {0};
+    if (dflash2_state_alloc(&ds, 64u) != HEXREX_OK) return 1;
+
+    /* Block and accepted rows share K/V projection commands with no intervening padding. */
+    const size_t kv = DF2_BLOCK * DF2_KV_HEADS * DF2_HEAD_DIM;
+    int failed = ds.buf_xc + DF2_BLOCK * DF2_HIDDEN != ds.buf_ctx_x || ds.buf_k + kv != ds.buf_ctx_k ||
+                 ds.buf_v + kv != ds.buf_ctx_v;
+    ds.batch_context = true;
+    ds.ctx_len = 32u;
+    ds.pending_ctx = DF2_BLOCK;
+    dflash2_state_truncate(&ds, 21u);
+    failed |= ds.ctx_len != 21u || ds.pending_ctx != 5u;
+    dflash2_state_truncate(&ds, 13u);
+    failed |= ds.ctx_len != 13u || ds.pending_ctx != 0u;
+    failed |= dflash2_flush_context(&dm, &ds) != HEXREX_OK;
+
+    ds.pending_ctx = 14u;
+    failed |= dflash2_flush_context(&dm, &ds) != HEXREX_ERR_INVALID || ds.ctx_len != 13u;
+    dflash2_state_reset(&ds);
+    failed |= !ds.batch_context || ds.pending_ctx != 0u || ds.ctx_len != 0u;
+    dflash2_state_free(&ds);
+    printf("[TEST_DFLASH2] Joined K/V layout, truncate and reset: %s\n", failed ? "FAIL" : "PASS");
+    return failed;
+}
+
 int main(int argc, char **argv) {
+    if (test_pending_context() != 0) return 1;
     if (test_best_first_tree() != 0) return 1;
     if (test_topk64_sampler_parity() != 0) return 1;
     const char *model = (argc > 1) ? argv[1] : "/home/antigravity/models/hxr/lfm3-1.7b-hx4.hxr";

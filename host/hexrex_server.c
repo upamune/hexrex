@@ -541,6 +541,13 @@ static void *inference_worker_main(void *arg) {
             }
         }
 
+        /* Keep the drafter's physical KV up to date even if generation was cancelled. */
+        if (!ctx->is_qwen4 && ctx->use_draft && rc == HEXREX_OK) rc = dflash2_flush_context(&ctx->draft, &ctx->dstate);
+        if (rc != HEXREX_OK) {
+            ctx->kv_len = 0u;
+            ring_push_token(ctx, cmd.seq, 0, -1);
+            continue;
+        }
         if (!cancelled && job->cache_prompt && ctx->kv_tokens) {
             if (ctx->is_qwen4) {
                 if (ctx->kv_len > (uint32_t)job->n_prompt && ctx->kv_len == ctx->qstate.cur_pos) {
@@ -2373,6 +2380,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             ctx.dstate.adaptive_tree = adaptive_tree;
+            ctx.dstate.batch_context = hexrex_sess_has_ffn_hx4(ctx.dsp);
             ctx.use_draft = true;
         }
     }

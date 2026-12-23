@@ -370,10 +370,20 @@ int dflash2_state_alloc_for_pair(dflash2_state_t *ds, const dflash2_model_t *dm,
     cur = df2_align128(cur + 64ull * LFM3_NUM_TAPS * DF2_HIDDEN * sizeof(float));
     ds->off_ctx_y = cur;
     cur = df2_align128(cur + 64ull * DF2_HIDDEN * sizeof(float));
+
+    /* Keep each block immediately before its context rows. The two GQA descriptors
+     * then address disjoint slices of a single K/V projection, without packing. */
+    _Static_assert(DF2_BLOCK * 2u <= 32u, "draft and context must fit in one HMX tile");
+    ds->off_xc = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
     ds->off_ctx_x = cur;
     cur = df2_align128(cur + 64ull * DF2_HIDDEN * sizeof(float));
+    ds->off_k = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * kv_stride * sizeof(float));
     ds->off_ctx_k = cur;
     cur = df2_align128(cur + 64ull * kv_stride * sizeof(float));
+    ds->off_v = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * kv_stride * sizeof(float));
     ds->off_ctx_v = cur;
     cur = df2_align128(cur + 64ull * kv_stride * sizeof(float));
 
@@ -381,16 +391,10 @@ int dflash2_state_alloc_for_pair(dflash2_state_t *ds, const dflash2_model_t *dm,
     cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
     ds->off_x = cur;
     cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
-    ds->off_xc = cur;
-    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
     ds->off_kc = cur;
     cur = df2_align128(cur + (uint64_t)DF2_BLOCK * 512ull * sizeof(float));
     ds->off_q = cur;
     cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
-    ds->off_k = cur;
-    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * kv_stride * sizeof(float));
-    ds->off_v = cur;
-    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * kv_stride * sizeof(float));
     ds->off_o = cur;
     cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
     ds->off_ff1 = cur;
@@ -519,6 +523,7 @@ int dflash2_state_alloc(dflash2_state_t *ds, uint32_t max_seq) {
 void dflash2_state_reset(dflash2_state_t *ds) {
     if (!ds) return;
     ds->ctx_len = 0u;
+    ds->pending_ctx = 0u;
     ds->last_tree_nodes = 0u;
     if (ds->vocab) {
         ds->vocab->rows = DF2_BASE_ROWS;
@@ -529,7 +534,13 @@ void dflash2_state_reset(dflash2_state_t *ds) {
 
 void dflash2_state_truncate(dflash2_state_t *ds, uint32_t new_ctx_len) {
     if (!ds) return;
-    if (new_ctx_len <= ds->max_seq) ds->ctx_len = new_ctx_len;
+    if (new_ctx_len > ds->max_seq) return;
+    if (ds->pending_ctx) {
+        if (new_ctx_len > ds->ctx_len) return;
+        uint32_t drop = ds->ctx_len - new_ctx_len;
+        ds->pending_ctx = drop < ds->pending_ctx ? ds->pending_ctx - drop : 0u;
+    }
+    ds->ctx_len = new_ctx_len;
 }
 
 void dflash2_state_free(dflash2_state_t *ds) {
@@ -617,9 +628,33 @@ static void dconv_output_add(const float *o, const float *kc, const float *base,
     }
 }
 
-int dflash2_append_context(const dflash2_model_t *dm, dflash2_state_t *ds, const float *tap_hidden_n, uint32_t n) {
+static uint32_t df2_project_context(hexrex_cmd_t *cmds, const dflash2_model_t *dm, const dflash2_state_t *ds,
+                                    uint32_t rows, bool full_inv) {
+    const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+    const float eps = dm->hxr.hdr.norm_eps > 0.0f ? dm->hxr.hdr.norm_eps : 1e-5f;
+    cmds[0] =
+        df2_linear_cmd(rows, ds->off_tap_pack, &dm->fc, ds->off_ctx_y, full_inv ? mid : HEXREX_FLAG_SKIP_CACHE_FLUSH);
+    if (!full_inv) cmds[0].sync_in_bytes = rows * LFM3_NUM_TAPS * DF2_HIDDEN * (uint32_t)sizeof(float);
+    cmds[1] = df2_rmsnorm_cmd(rows, DF2_HIDDEN, ds->off_ctx_y, df2_w_off(dm, dm->hidden_norm), ds->off_ctx_x, eps, mid);
+    return 2u;
+}
+
+static hexrex_cmd_t df2_store_context_kv(const dflash2_state_t *ds, uint32_t layer, uint32_t rows, uint32_t pos) {
+    const uint32_t slot_f = HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, DF2_DSP_ARENA_SLOT);
+    const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+    return (hexrex_cmd_t){
+        .opcode = HEXREX_OP_GQA_ATTN_HVX,
+        .flags = slot_f | mid | HEXREX_FLAG_ATTN_KV_ONLY | HEXREX_FLAG_ROPE_INTERLEAVED,
+        .m = rows,
+        .aux0 = pos,
+        .aux1 = pos,
+        .a_va = ds->off_gqa_ctx_desc[layer],
+    };
+}
+
+static int df2_append_now(const dflash2_model_t *dm, dflash2_state_t *ds, const float *tap_hidden_n, uint32_t n) {
     if (!dm || !ds || !tap_hidden_n || n == 0u) return HEXREX_ERR_INVALID;
-    if (ds->ctx_len + n > ds->max_seq) return HEXREX_ERR_INVALID;
+    if (ds->ctx_len > ds->max_seq || n > ds->max_seq - ds->ctx_len) return HEXREX_ERR_INVALID;
 
     const float eps = dm->hxr.hdr.norm_eps > 0.0f ? dm->hxr.hdr.norm_eps : 1e-5f;
     const uint32_t kv_dim = DF2_KV_HEADS * DF2_HEAD_DIM;
@@ -649,24 +684,12 @@ int dflash2_append_context(const dflash2_model_t *dm, dflash2_state_t *ds, const
                 nc++;
                 ds->needs_full_inval = false;
             }
-            cmds[nc] = df2_linear_cmd(chunk, ds->off_tap_pack, &dm->fc, ds->off_ctx_y,
-                                      full_inv ? mid : HEXREX_FLAG_SKIP_CACHE_FLUSH);
-            if (!full_inv) cmds[nc].sync_in_bytes = (uint32_t)tap_bytes;
-            nc++;
-            cmds[nc++] = df2_rmsnorm_cmd(chunk, DF2_HIDDEN, ds->off_ctx_y, df2_w_off(dm, dm->hidden_norm),
-                                         ds->off_ctx_x, eps, mid);
+            nc += df2_project_context(cmds + nc, dm, ds, chunk, full_inv);
             for (uint32_t l = 0u; l < DF2_NUM_LAYERS; ++l) {
                 const dflash2_layer_w_t *lw = &dm->layers[l];
                 cmds[nc++] = df2_linear_cmd(chunk, ds->off_ctx_x, &lw->k_proj, ds->off_ctx_k, mid);
                 cmds[nc++] = df2_linear_cmd(chunk, ds->off_ctx_x, &lw->v_proj, ds->off_ctx_v, mid);
-                memset(&cmds[nc], 0, sizeof(cmds[nc]));
-                cmds[nc].opcode = HEXREX_OP_GQA_ATTN_HVX;
-                cmds[nc].flags = slot_f | mid | HEXREX_FLAG_ATTN_KV_ONLY | HEXREX_FLAG_ROPE_INTERLEAVED;
-                cmds[nc].m = chunk;
-                cmds[nc].aux0 = ds->ctx_len;
-                cmds[nc].aux1 = ds->ctx_len;
-                cmds[nc].a_va = ds->off_gqa_ctx_desc[l];
-                nc++;
+                cmds[nc++] = df2_store_context_kv(ds, l, chunk, ds->ctx_len);
             }
             int rc = hexrex_sess_ring_exec_batch(dm->dsp, cmds, NULL, nc);
             if (rc != HEXREX_OK) return rc;
@@ -710,6 +733,30 @@ int dflash2_append_context(const dflash2_model_t *dm, dflash2_state_t *ds, const
         done += chunk;
     }
     return HEXREX_OK;
+}
+
+int dflash2_flush_context(const dflash2_model_t *dm, dflash2_state_t *ds) {
+    if (!ds || !dm) return HEXREX_ERR_INVALID;
+    uint32_t rows = ds->pending_ctx;
+    if (!rows) return HEXREX_OK;
+    if (rows > DF2_BLOCK || rows > ds->ctx_len) return HEXREX_ERR_INVALID;
+
+    /* One chunk, so append_now advances ctx_len only on success. */
+    ds->ctx_len -= rows;
+    int rc = df2_append_now(dm, ds, ds->buf_tap_pack, rows);
+    if (rc == HEXREX_OK)
+        ds->pending_ctx = 0u;
+    else
+        ds->ctx_len += rows;
+    return rc;
+}
+
+int dflash2_append_context(const dflash2_model_t *dm, dflash2_state_t *ds, const float *tap_hidden_n, uint32_t n) {
+    if (!dm || !ds || !tap_hidden_n || !n || ds->ctx_len > ds->max_seq || n > ds->max_seq - ds->ctx_len)
+        return HEXREX_ERR_INVALID;
+    int rc = dflash2_flush_context(dm, ds);
+    if (rc != HEXREX_OK) return rc;
+    return df2_append_now(dm, ds, tap_hidden_n, n);
 }
 
 int dflash2_prefill_and_prime(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
@@ -1027,7 +1074,9 @@ static void df2_lattice_worker(uint32_t idx_start, uint32_t idx_end, void *arg) 
 static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm, dflash2_state_t *ds,
                               int32_t anchor_tok, uint32_t tree_nodes, dflash2_tree_t *out_tree) {
     const uint32_t c = ds->ctx_len;
-    if (c + DF2_BLOCK > ds->max_seq + DF2_BLOCK) return HEXREX_ERR_INVALID;
+    const uint32_t pending = ds->pending_ctx;
+    if (c > ds->max_seq || pending > DF2_BLOCK || pending > c) return HEXREX_ERR_INVALID;
+    if (pending && !(ds->dsp_ring_active && dm->all_layers_ring_ready)) return HEXREX_ERR_INVALID;
 
     const float eps = dm->hxr.hdr.norm_eps > 0.0f ? dm->hxr.hdr.norm_eps : 1e-5f;
     const uint32_t kv_dim = DF2_KV_HEADS * DF2_HEAD_DIM;
@@ -1048,7 +1097,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
     if (ds->dsp_ring_active && dm->all_layers_ring_ready) {
         const uint32_t slot_f = HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, DF2_DSP_ARENA_SLOT);
         const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
-        hexrex_cmd_t cmds[96];
+        hexrex_cmd_t cmds[112];
         uint32_t nc = 0u;
         bool full_inv = ds->needs_full_inval;
         if (full_inv) {
@@ -1060,6 +1109,8 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
             nc++;
             ds->needs_full_inval = false;
         }
+
+        if (pending) nc += df2_project_context(cmds + nc, dm, ds, pending, full_inv);
 
         for (uint32_t l = 0u; l < DF2_NUM_LAYERS; ++l) {
             const dflash2_layer_w_t *lw = &dm->layers[l];
@@ -1084,8 +1135,10 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
             nc++;
 
             cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->q_proj, ds->off_q, mid);
-            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->k_proj, ds->off_k, mid);
-            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->v_proj, ds->off_v, mid);
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK + pending, ds->off_xc, &lw->k_proj, ds->off_k, mid);
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK + pending, ds->off_xc, &lw->v_proj, ds->off_v, mid);
+            /* Append only the accepted suffix, before the block reads the extended prefix. */
+            if (pending) cmds[nc++] = df2_store_context_kv(ds, l, pending, c - pending);
 
             memset(&cmds[nc], 0, sizeof(cmds[nc]));
             cmds[nc].opcode = HEXREX_OP_GQA_ATTN_HVX;
@@ -1212,6 +1265,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
         int rc = hexrex_sess_ring_exec_batch(dm->dsp, cmds, NULL, nc);
         if (rc != HEXREX_OK) return rc;
 
+        ds->pending_ctx = 0u;
         if (!used_npu_topk) {
             /* Fallback only when target Slot 0 isn't bound on the same DSP session */
             hexrex_linear_f32(tm->dsp, ds->buf_x, &tm->embed_tokens, ds->buf_dlogits, DF2_BLOCK - 1u);
@@ -1356,6 +1410,10 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
 
 static int dflash2_commit_dual(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
                                const uint32_t *accepted_nodes, uint32_t num_accept) {
+    if (ds->pending_ctx || !num_accept || num_accept > DF2_BLOCK || ds->ctx_len > ds->max_seq ||
+        num_accept > ds->max_seq - ds->ctx_len)
+        return HEXREX_ERR_INVALID;
+
     int rc = lfm3_commit_tree_path(tm, ts, accepted_nodes, num_accept);
     if (rc != HEXREX_OK) return rc;
 
@@ -1364,7 +1422,12 @@ static int dflash2_commit_dual(const lfm3_model_t *tm, lfm3_state_t *ts, const d
         memcpy(ds->buf_tap_pack + (size_t)a * tap_row_floats,
                ts->tap_hidden + (size_t)accepted_nodes[a] * tap_row_floats, tap_row_floats * sizeof(float));
     }
-    return dflash2_append_context(dm, ds, ds->buf_tap_pack, num_accept);
+    if (ds->batch_context && ds->dsp_ring_active && dm->all_layers_ring_ready) {
+        ds->pending_ctx = num_accept;
+        ds->ctx_len += num_accept;
+        return HEXREX_OK;
+    }
+    return df2_append_now(dm, ds, ds->buf_tap_pack, num_accept);
 }
 
 /* A node at depth d already yields the (d+1)th output as a bonus.

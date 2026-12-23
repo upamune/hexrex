@@ -173,6 +173,7 @@ int main(int argc, char **argv) {
         }
         if (adaptive_tree && tree_nodes > (int)DF2_FOLD8_MAX_NODES) tree_nodes = DF2_FOLD8_MAX_NODES;
         dstate.adaptive_tree = adaptive_tree;
+        dstate.batch_context = hexrex_sess_has_ffn_hx4(dsp);
         use_draft = true;
     }
 #else
@@ -292,6 +293,10 @@ int main(int argc, char **argv) {
                     hist_ids[hist_len++] = next_tok;
                     if (next_tok == eos_id) break;
                 }
+            }
+            if (dflash2_flush_context(&draft, &dstate) != HEXREX_OK) {
+                fprintf(stderr, "Failed to flush DFlash2 context\n");
+                goto cleanup;
             }
             dec_sec = hexrex_now_sec() - t_dec0;
             mean_accept = total_cycles ? ((double)total_accepted / (double)total_cycles) : 1.0;
