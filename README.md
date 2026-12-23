@@ -91,28 +91,18 @@ All Fold8 Ultra binaries are cross-compiled with Android NDK r28c (`aarch64-linu
 - `build/hexagon/libhexrex_skel.so`
 - `build/android/hexrex-probe`, `hexrex-quant`, `hexrex-cli`, `hexrex-qwen4`, `hexrex-server`
 
-Connect your Fold8 Ultra via USB or Wireless ADB (`adb connect <IP>:<PORT>`) and run:
+Connect your Fold8 Ultra via USB or Wireless ADB and run **one single command**:
 
 ```bash
-# Phase 0: Verify Unsigned PD CDSP access, 8 MiB VTCM, HMX/HVX parity & thermal soak
-./scripts/fold8_loop.sh probe
+# One-command full pipeline: Build -> Smart Push (skips unchanged models) -> Phase 0 Probe
+#   -> Phase 1/2/3 Benchmarks & Thermal Soak -> Phase 4 Local OpenAI API + Web UI (:8080)
+./fold8.sh
 
-# Push quantized .hxr models + tokenizer once
-adb push /path/to/lfm3-1.7b-hx4.hxr /path/to/lfm3-dflash2-hx4.hxr /path/to/tokenizer.json /data/local/tmp/hexrex/
-
-# Phase 1 & 2: Run LFM3-1.7B + DFlash2 (tree=33) on Hexagon v81 NPU (Slot 0 + Slot 1 concurrent ring + sampling)
-./scripts/fold8_loop.sh cli \
-  --model /data/local/tmp/hexrex/lfm3-1.7b-hx4.hxr \
-  --draft /data/local/tmp/hexrex/lfm3-dflash2-hx4.hxr \
-  --tokenizer /data/local/tmp/hexrex/tokenizer.json \
-  --tree-nodes 33 --temperature 0.7 --top-k 40 --top-p 0.9 --chat --prompt "Write a fast C dot product." --max-tokens 128 --soak 5
-
-# Phase 4: Start on-device 127.0.0.1:8080 OpenAI API server + Web UI (supports both LFM3+DFlash2 and Qwen4+Engram!)
-./scripts/fold8_loop.sh server \
-  --model /data/local/tmp/hexrex/lfm3-1.7b-hx4.hxr \
-  --draft /data/local/tmp/hexrex/lfm3-dflash2-hx4.hxr \
-  --tokenizer /data/local/tmp/hexrex/tokenizer.json \
-  --tree-nodes 33
+# Useful flags:
+./fold8.sh --download               # Also auto-download & HX4-quantize LFM3-1.7B + DFlash2 if missing
+./fold8.sh --bench-only             # Run Probe + Benchmarks + Soak, save build/fold8_latest.log, and exit
+./fold8.sh --connect <IP>:<PORT>    # Auto-connect Wireless ADB first
+./fold8.sh probe                    # Phase 0 CDSP/HMX/VTCM probe only (captures logcat on error)
 ```
 
 ---

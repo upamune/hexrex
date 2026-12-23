@@ -39,7 +39,7 @@ AND_CFLAGS       := -std=c11 -O3 -march=armv8.7-a+dotprod+fp16 -Wall -Wextra -Wn
 AND_LDFLAGS      := -L$(HEXAGON_SDK_ROOT)/ipc/fastrpc/remote/ship/android_aarch64 \
                     -lcdsprpc -lm -ldl -llog
 
-.PHONY: all host hexagon sim run-sim run-skel-sim audit-spills android-all test test-parallel formal pbt-build pbt format format-check lint-fast lint arm64-qemu-build verify-arm64-qemu verify-no-device clean
+.PHONY: all host hexagon sim run-sim run-skel-sim audit-spills android-all test test-parallel formal pbt-build pbt format format-check lint-fast lint arm64-qemu-build verify-arm64-qemu verify-no-device fold8 clean
 
 all: host hexagon sim android-all
 
@@ -470,6 +470,9 @@ lint:
 
 verify-no-device: format-check lint all test run-sim run-skel-sim verify-arm64-qemu formal pbt
 	python3 scripts/verify_no_device_audit.py
+
+fold8:
+	./fold8.sh
 
 clean:
 	rm -rf $(BUILD)

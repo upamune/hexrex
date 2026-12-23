@@ -1,64 +1,487 @@
 #!/usr/bin/env bash
-# scripts/fold8_loop.sh — Phase 0..4 Galaxy Z Fold8 Ultra (Hexagon v81)
-# Automated Build -> Transfer -> Execute -> Measure (tok/s, Peak RSS, Thermal) Loop
+# scripts/fold8_loop.sh — One-Command Galaxy Z Fold8 Ultra (Hexagon v81) Runner
+#
+# Usage:
+#   ./fold8.sh                     # Full auto pipeline: Build -> Push -> Probe -> Bench -> API Server
+#   ./fold8.sh --bench-only        # Build -> Push -> Probe -> Bench + Soak (exit after report)
+#   ./fold8.sh --download          # Also auto-download & HX4-quantize LFM3-1.7B + DFlash2 if missing
+#   ./fold8.sh --connect IP:PORT   # Auto Wireless ADB connect before running
+#   ./fold8.sh probe               # Phase 0 hardware probe only
+#   ./fold8.sh cli [args...]       # Run hexrex-cli directly on Fold8 Ultra
+#   ./fold8.sh qwen4 [args...]     # Run hexrex-qwen4 directly on Fold8 Ultra
+#   ./fold8.sh server [args...]    # Start hexrex-server directly on Fold8 Ultra
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REMOTE_DIR="/data/local/tmp/hexrex"
-MODE="${1:-probe}"
+PORT="${HEXREX_PORT:-8080}"
+TREE_NODES="${HEXREX_TREE_NODES:-33}"
+SOAK_RUNS="${HEXREX_SOAK:-3}"
+AUTO_DOWNLOAD="${HEXREX_AUTO_DOWNLOAD:-0}"
+BENCH_ONLY=0
+SKIP_BUILD=0
+ADB_TARGET="${ADB_CONNECT:-}"
+MODE="auto"
+EXTRA_ARGS=()
 
-echo "[FOLD8 LOOP] Mode: $MODE"
-echo "[FOLD8 LOOP] Step 1: Cross-compiling Hexagon v81 skel + Android ARM64 binaries..."
-make -C "$ROOT" android-all
+usage() {
+    cat <<'EOF'
+HEXREX — Galaxy Z Fold8 Ultra (Hexagon v81 NPU) One-Command Runner
 
-echo "[FOLD8 LOOP] Step 2: Checking ADB device connection..."
-ADB_DEVS="$(adb devices | awk 'NR>1 && $2=="device" {print $1}')"
+Usage:
+  ./fold8.sh [options]                 Run EVERYTHING (Build -> Push -> Probe -> Bench -> API Server)
+  ./fold8.sh --bench-only              Build -> Push -> Probe -> Benchmarks/Soak, then exit
+  ./fold8.sh --download                Auto-download & HX4-quantize LFM3-1.7B + DFlash2 if missing
+  ./fold8.sh --connect <IP>:<PORT>     Connect over Wireless ADB first
+  ./fold8.sh --no-build                Reuse existing build/hexagon + build/android binaries
+  ./fold8.sh --port <PORT>             Local/device HTTP server port (default: 8080)
+  ./fold8.sh --tree-nodes <N>          DFlash2 speculative tree size (default: 33)
+  ./fold8.sh --soak <N>                Thermal soak iterations for benchmark (default: 3)
+
+Direct subcommands (still auto-builds & pushes binaries):
+  ./fold8.sh probe                     Phase 0 CDSP/HMX/VTCM hardware probe (--soak 50)
+  ./fold8.sh cli [args...]             Run hexrex-cli on Fold8 Ultra
+  ./fold8.sh qwen4 [args...]           Run hexrex-qwen4 on Fold8 Ultra
+  ./fold8.sh server [args...]          Start hexrex-server on Fold8 Ultra (forwards :8080)
+
+Environment overrides:
+  HEXREX_MODEL_DIR   Directory containing *.hxr / tokenizer.json (auto-searched if unset)
+  ADB_CONNECT        Wireless ADB endpoint (<IP>:<PORT>)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --bench-only|--no-server|bench)
+            BENCH_ONLY=1
+            MODE="auto"
+            shift
+            ;;
+        --download)
+            AUTO_DOWNLOAD=1
+            shift
+            ;;
+        --no-build)
+            SKIP_BUILD=1
+            shift
+            ;;
+        --connect)
+            ADB_TARGET="${2:-}"
+            shift 2
+            ;;
+        --port)
+            PORT="${2:-8080}"
+            shift 2
+            ;;
+        --tree-nodes)
+            TREE_NODES="${2:-33}"
+            shift 2
+            ;;
+        --soak)
+            SOAK_RUNS="${2:-3}"
+            shift 2
+            ;;
+        auto|all)
+            MODE="auto"
+            shift
+            ;;
+        probe|cli|qwen4|server)
+            MODE="$1"
+            shift
+            EXTRA_ARGS=("$@")
+            break
+            ;;
+        *)
+            echo "[ERROR] Unknown option: $1 (run with --help)" >&2
+            exit 1
+            ;;
+    esac
+done
+
+# Portable helpers (Linux & macOS Bash 3.2+ safe)
+file_size() {
+    if stat -c%s "$1" >/dev/null 2>&1; then
+        stat -c%s "$1"
+    else
+        stat -f%z "$1"
+    fi
+}
+
+host_cpus() {
+    nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4
+}
+
+find_local_file() {
+    local name="$1"
+    shift
+    local dir
+    for dir in "$@"; do
+        if [[ -n "$dir" && -f "$dir/$name" ]]; then
+            echo "$dir/$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_local_glob() {
+    local pattern="$1"
+    shift
+    local dir match
+    for dir in "$@"; do
+        if [[ -n "$dir" && -d "$dir" ]]; then
+            match="$(find "$dir" -maxdepth 1 -type f -name "$pattern" 2>/dev/null | head -n 1 || true)"
+            if [[ -n "$match" ]]; then
+                echo "$match"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+remote_file_size() {
+    local dev="$1"
+    local rpath="$2"
+    adb -s "$dev" shell "if [ -f '$rpath' ]; then stat -c %s '$rpath' 2>/dev/null || wc -c < '$rpath' 2>/dev/null || echo 0; else echo 0; fi" 2>/dev/null | tr -d '\r\n '
+}
+
+smart_push() {
+    local dev="$1"
+    local src="$2"
+    local dst="$3"
+    local lsz rsz
+    lsz="$(file_size "$src")"
+    rsz="$(remote_file_size "$dev" "$dst")"
+    if [[ "$rsz" == "$lsz" && "$lsz" != "0" ]]; then
+        echo "  [SKIP] $(basename "$src") already on Fold8 Ultra ($((lsz / 1048576)) MiB, exact size match)"
+    else
+        echo "  [PUSH] $(basename "$src") ($((lsz / 1048576)) MiB) -> $dst"
+        adb -s "$dev" push "$src" "$dst"
+    fi
+}
+
+dump_cdsp_diagnostics() {
+    local dev="$1"
+    echo ""
+    echo "================ CDSP / FastRPC Diagnostics (logcat) ================"
+    adb -s "$dev" logcat -d -t 400 2>/dev/null | grep -iE "fastrpc|adsprpc|cdsp|hexrex|rpcmem|avc:.*dsp|qurt|skel" | tail -n 80 || true
+    echo "====================================================================="
+}
+
+# Prepare report log (every line tee'd so one file captures the whole device session)
+mkdir -p "$ROOT/build"
+REPORT_TS="$(date +%Y%m%d_%H%M%S)"
+REPORT_LOG="$ROOT/build/fold8_report_${REPORT_TS}.log"
+ln -sf "$(basename "$REPORT_LOG")" "$ROOT/build/fold8_latest.log"
+exec > >(tee -a "$REPORT_LOG") 2>&1
+
+echo "========================================================================="
+echo "HEXREX — Samsung Galaxy Z Fold8 Ultra (Hexagon v81 NPU) One-Shot Runner"
+echo "Mode: $MODE | Report log: $REPORT_LOG"
+echo "========================================================================="
+
+# ----------------------------------------------------------------------------
+# Step 1: Cross-compile Hexagon v81 skel + Android ARM64 binaries (or reuse)
+# ----------------------------------------------------------------------------
+HEX_SKEL="$ROOT/build/hexagon/libhexrex_skel.so"
+AND_PROBE="$ROOT/build/android/hexrex-probe"
+SDK_ROOT="${HEXAGON_SDK_ROOT:-/home/antigravity/toolchains/6.7.0.0}"
+NDK_ROOT="${ANDROID_NDK_HOME:-/opt/android-sdk/ndk/28.2.13676358}"
+
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    if [[ -d "$SDK_ROOT" && -d "$NDK_ROOT" ]]; then
+        echo "[1/6] Building Hexagon v81 skel + Android ARM64 binaries (-j$(host_cpus))..."
+        make -C "$ROOT" -j"$(host_cpus)" android-all
+    elif [[ -f "$HEX_SKEL" && -f "$AND_PROBE" ]]; then
+        echo "[1/6] Hexagon SDK/NDK not found locally; reusing prebuilt binaries in build/."
+    else
+        echo "[ERROR] Hexagon SDK ($SDK_ROOT) / Android NDK ($NDK_ROOT) not found and no prebuilt binaries in build/."
+        echo "        Set HEXAGON_SDK_ROOT & ANDROID_NDK_HOME or copy build/hexagon + build/android first."
+        exit 1
+    fi
+else
+    echo "[1/6] Skipping build (--no-build); checking prebuilt binaries..."
+    if [[ ! -f "$HEX_SKEL" || ! -f "$AND_PROBE" ]]; then
+        echo "[ERROR] Missing prebuilt $HEX_SKEL or $AND_PROBE."
+        exit 1
+    fi
+fi
+
+# ----------------------------------------------------------------------------
+# Step 2: Check ADB & Device Connection
+# ----------------------------------------------------------------------------
+echo "[2/6] Checking ADB connection to Galaxy Z Fold8 Ultra..."
+if ! command -v adb >/dev/null 2>&1; then
+    echo "[ERROR] 'adb' is not installed or not on PATH."
+    echo "        Install Android platform-tools (e.g. 'sudo apt-get install adb' or 'brew install android-platform-tools')."
+    exit 2
+fi
+
+if [[ -n "$ADB_TARGET" ]]; then
+    echo "  Connecting Wireless ADB -> $ADB_TARGET"
+    adb connect "$ADB_TARGET" || true
+fi
+
+ADB_RAW="$(adb devices | awk 'NR>1 && NF>=2 {print $1, $2}')"
+ADB_DEVS="$(echo "$ADB_RAW" | awk '$2=="device" {print $1}')"
+ADB_UNAUTH="$(echo "$ADB_RAW" | awk '$2=="unauthorized" {print $1}')"
+
 if [[ -z "$ADB_DEVS" ]]; then
     echo "--------------------------------------------------------------------"
-    echo "[BLOCKER] No physical Samsung Galaxy Z Fold8 Ultra attached via ADB."
-    echo "Binaries are compiled and ready to deploy:"
-    ls -lh "$ROOT/build/hexagon/libhexrex_skel.so" "$ROOT/build/android/hexrex-"* 2>/dev/null || true
-    echo ""
-    echo "To execute on your Fold8 Ultra:"
-    echo "  1. Enable USB Debugging (or Wireless ADB: adb connect <IP>:<PORT>)"
-    echo "  2. Re-run: ./scripts/fold8_loop.sh $MODE"
+    if [[ -n "$ADB_UNAUTH" ]]; then
+        echo "[ACTION REQUIRED] Device detected ($ADB_UNAUTH) but UNAUTHORIZED!"
+        echo "  Unlock your Galaxy Z Fold8 Ultra and tap 'Allow USB debugging'."
+    else
+        echo "[BLOCKER] No physical Samsung Galaxy Z Fold8 Ultra attached via ADB."
+        echo "Binaries are compiled and ready to deploy:"
+        ls -lh "$ROOT/build/hexagon/libhexrex_skel.so" "$ROOT/build/android/hexrex-"* 2>/dev/null || true
+        echo ""
+        echo "Connect your Fold8 Ultra via USB (or Wireless ADB) and run ONE command:"
+        echo "  ./fold8.sh"
+        echo "  # or Wireless ADB: ./fold8.sh --connect <IP>:<PORT>"
+    fi
     echo "--------------------------------------------------------------------"
     exit 2
 fi
 
 DEV="$(echo "$ADB_DEVS" | head -n 1)"
-echo "[FOLD8 LOOP] Connected device: $DEV"
-adb -s "$DEV" shell "getprop ro.product.model; getprop ro.soc.model; getprop ro.build.version.release; uname -m"
+echo "  Connected device: $DEV"
+adb -s "$DEV" shell '
+    echo "  Model:   $(getprop ro.product.model) ($(getprop ro.product.device))"
+    echo "  SoC:     $(getprop ro.soc.model) / $(getprop ro.board.platform) / $(uname -m)"
+    echo "  Android: $(getprop ro.build.version.release) (API $(getprop ro.build.version.sdk))"
+    echo "  RAM:     $(awk "/MemTotal|MemAvailable/ {printf \"%s %s %s  \", \$1, \$2, \$3}" /proc/meminfo)"
+    echo "  Storage: $(df -h /data/local/tmp | awk "NR==2 {print \$4 \" free of \" \$2}")"
+'
 
-echo "[FOLD8 LOOP] Step 3: Pushing binaries to $REMOTE_DIR..."
+# ----------------------------------------------------------------------------
+# Step 3: Push Hexagon v81 skel + ARM64 binaries
+# ----------------------------------------------------------------------------
+echo "[3/6] Deploying Hexagon v81 skel + ARM64 binaries -> $REMOTE_DIR..."
 adb -s "$DEV" shell "mkdir -p $REMOTE_DIR/lib"
-adb -s "$DEV" push "$ROOT/build/hexagon/libhexrex_skel.so" "$REMOTE_DIR/lib/"
-adb -s "$DEV" push "$ROOT/build/android/hexrex-probe" "$REMOTE_DIR/"
-for bin in hexrex-cli hexrex-server hexrex-quant hexrex-qwen4; do
+adb -s "$DEV" push "$HEX_SKEL" "$REMOTE_DIR/lib/" >/dev/null
+for bin in hexrex-probe hexrex-cli hexrex-server hexrex-quant hexrex-qwen4; do
     if [[ -f "$ROOT/build/android/$bin" ]]; then
-        adb -s "$DEV" push "$ROOT/build/android/$bin" "$REMOTE_DIR/"
+        adb -s "$DEV" push "$ROOT/build/android/$bin" "$REMOTE_DIR/" >/dev/null
     fi
 done
 adb -s "$DEV" shell "chmod +x $REMOTE_DIR/hexrex-*"
+echo "  Deployed libhexrex_skel.so + ARM64 binaries OK."
 
-echo "[FOLD8 LOOP] Step 4: Executing on Hexagon v81 CDSP (Unsigned PD, unrooted)..."
 DSP_ENV="ADSP_LIBRARY_PATH=\"$REMOTE_DIR/lib;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp\" LD_LIBRARY_PATH=\"$REMOTE_DIR/lib:/vendor/lib64\""
 
+# Handle direct subcommands cleanly (backwards compatible)
 case "$MODE" in
     probe)
+        echo "[4/6] Running Phase 0 Hardware Probe on Hexagon v81 CDSP..."
+        set +e
         adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-probe --soak 50"
+        rc=$?
+        set -e
+        if [[ $rc -ne 0 ]]; then
+            dump_cdsp_diagnostics "$DEV"
+            exit $rc
+        fi
+        exit 0
         ;;
-    server)
-        shift || true
-        adb -s "$DEV" forward tcp:8080 tcp:8080
-        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-server --host 127.0.0.1 --port 8080 $*"
+    cli)
+        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-cli ${EXTRA_ARGS[*]:-}"
+        exit $?
         ;;
     qwen4)
-        shift || true
-        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-qwen4 $*"
+        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-qwen4 ${EXTRA_ARGS[*]:-}"
+        exit $?
         ;;
-    *)
-        shift || true
-        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-cli $*"
+    server)
+        adb -s "$DEV" forward "tcp:$PORT" "tcp:$PORT"
+        trap 'adb -s "$DEV" shell "pkill -f hexrex-server" >/dev/null 2>&1 || true' INT TERM EXIT
+        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-server --host 127.0.0.1 --port $PORT ${EXTRA_ARGS[*]:-}"
+        exit $?
         ;;
 esac
+
+# ----------------------------------------------------------------------------
+# Step 4: Phase 0 Hardware Probe (Unsigned PD, 8 MiB VTCM, HMX, Thermal Soak)
+# ----------------------------------------------------------------------------
+echo ""
+echo "[4/6] Phase 0: Verifying Hexagon v81 CDSP (Unsigned PD, 8 MiB VTCM, HMX, Soak)..."
+adb -s "$DEV" logcat -c 2>/dev/null || true
+set +e
+PROBE_OUT="$(adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-probe --soak 50" 2>&1)"
+PROBE_RC=$?
+set -e
+echo "$PROBE_OUT"
+
+if [[ $PROBE_RC -ne 0 ]]; then
+    echo "[FAIL] Phase 0 hexrex-probe failed (rc=$PROBE_RC)."
+    dump_cdsp_diagnostics "$DEV"
+    echo "[LOG] Full report saved to: $REPORT_LOG"
+    exit $PROBE_RC
+fi
+
+if echo "$PROBE_OUT" | grep -q "Host Loopback"; then
+    echo "[WARN] hexrex-probe fell back to Host Loopback instead of Hexagon v81 CDSP!"
+    dump_cdsp_diagnostics "$DEV"
+fi
+
+# ----------------------------------------------------------------------------
+# Step 5: Auto-Discover / Auto-Quantize / Smart-Push Models (Skip if already on device)
+# ----------------------------------------------------------------------------
+echo ""
+echo "[5/6] Preparing models on Fold8 Ultra (auto-discover + skip if unchanged)..."
+SEARCH_DIRS=(
+    "${HEXREX_MODEL_DIR:-}"
+    "$ROOT/models/hxr"
+    "$ROOT/models"
+    "$HOME/models/hxr"
+    "$HOME/models"
+    "/home/antigravity/models/hxr"
+    "/home/antigravity/models"
+)
+TOK_SEARCH_DIRS=(
+    "${HEXREX_MODEL_DIR:-}"
+    "$ROOT/models/hxr"
+    "$ROOT/models/LFM3-1.7B"
+    "$ROOT/models"
+    "$HOME/models/LFM3-1.7B"
+    "$HOME/models/hxr"
+    "$HOME/models"
+    "/home/antigravity/models/LFM3-1.7B"
+    "/home/antigravity/models/hxr"
+)
+
+LFM3_LOCAL="$(find_local_file "lfm3-1.7b-hx4.hxr" "${SEARCH_DIRS[@]}" || true)"
+DRAFT_LOCAL="$(find_local_file "lfm3-dflash2-hx4.hxr" "${SEARCH_DIRS[@]}" || true)"
+TOK_LOCAL="$(find_local_file "tokenizer.json" "${TOK_SEARCH_DIRS[@]}" || true)"
+
+# Optional auto-download & HX4 quantization when requested (--download) and not already on device
+REMOTE_LFM3_SZ="$(remote_file_size "$DEV" "$REMOTE_DIR/lfm3-1.7b-hx4.hxr")"
+if [[ "$AUTO_DOWNLOAD" -eq 1 && -z "$LFM3_LOCAL" && "$REMOTE_LFM3_SZ" == "0" ]]; then
+    echo "  [--download] Fetching LiquidAI/LFM3-1.7B & LFM3-1.7B-DFlash2 and quantizing to HX4_V81..."
+    DL_ROOT="${HEXREX_MODEL_DIR:-$ROOT/models}"
+    mkdir -p "$DL_ROOT/hxr"
+    python3 - "$DL_ROOT" <<'PYEOF'
+import os, sys
+from huggingface_hub import snapshot_download
+root = sys.argv[1]
+snapshot_download("LiquidAI/LFM3-1.7B", local_dir=os.path.join(root, "LFM3-1.7B"))
+snapshot_download("LiquidAI/LFM3-1.7B-DFlash2", local_dir=os.path.join(root, "LFM3-1.7B-DFlash2"))
+PYEOF
+    make -C "$ROOT" -j"$(host_cpus)" build/host/hexrex-quant
+    "$ROOT/build/host/hexrex-quant" --input "$DL_ROOT/LFM3-1.7B" --output "$DL_ROOT/hxr/lfm3-1.7b-hx4.hxr" --arch auto --mode hx4 --threads "$(host_cpus)"
+    "$ROOT/build/host/hexrex-quant" --input "$DL_ROOT/LFM3-1.7B-DFlash2" --output "$DL_ROOT/hxr/lfm3-dflash2-hx4.hxr" --arch auto --mode hx4 --threads "$(host_cpus)"
+    LFM3_LOCAL="$DL_ROOT/hxr/lfm3-1.7b-hx4.hxr"
+    DRAFT_LOCAL="$DL_ROOT/hxr/lfm3-dflash2-hx4.hxr"
+    TOK_LOCAL="$DL_ROOT/LFM3-1.7B/tokenizer.json"
+fi
+
+if [[ -n "$LFM3_LOCAL" ]]; then
+    smart_push "$DEV" "$LFM3_LOCAL" "$REMOTE_DIR/lfm3-1.7b-hx4.hxr"
+fi
+if [[ -n "$DRAFT_LOCAL" ]]; then
+    smart_push "$DEV" "$DRAFT_LOCAL" "$REMOTE_DIR/lfm3-dflash2-hx4.hxr"
+fi
+if [[ -n "$TOK_LOCAL" ]]; then
+    smart_push "$DEV" "$TOK_LOCAL" "$REMOTE_DIR/tokenizer.json"
+fi
+
+# Optional Qwen4 + Engram auto-detect
+QWEN4_LOCAL="$(find_local_glob "qwen4*.hxr" "${SEARCH_DIRS[@]}" || true)"
+ENGRAM_LOCAL="$(find_local_glob "*.hxen" "${SEARCH_DIRS[@]}" || true)"
+if [[ -n "$QWEN4_LOCAL" ]]; then
+    smart_push "$DEV" "$QWEN4_LOCAL" "$REMOTE_DIR/$(basename "$QWEN4_LOCAL")"
+fi
+if [[ -n "$ENGRAM_LOCAL" ]]; then
+    smart_push "$DEV" "$ENGRAM_LOCAL" "$REMOTE_DIR/$(basename "$ENGRAM_LOCAL")"
+fi
+
+HAS_REMOTE_LFM3="$(remote_file_size "$DEV" "$REMOTE_DIR/lfm3-1.7b-hx4.hxr")"
+HAS_REMOTE_DRAFT="$(remote_file_size "$DEV" "$REMOTE_DIR/lfm3-dflash2-hx4.hxr")"
+HAS_REMOTE_TOK="$(remote_file_size "$DEV" "$REMOTE_DIR/tokenizer.json")"
+REMOTE_QWEN4="$(adb -s "$DEV" shell "ls $REMOTE_DIR/qwen4*.hxr 2>/dev/null | head -n 1" | tr -d '\r\n')"
+REMOTE_ENGRAM="$(adb -s "$DEV" shell "ls $REMOTE_DIR/*.hxen 2>/dev/null | head -n 1" | tr -d '\r\n')"
+
+# ----------------------------------------------------------------------------
+# Step 6: Run Real-Weight Benchmarks (Phase 1, 2, 3) & Start Phase 4 Server
+# ----------------------------------------------------------------------------
+echo ""
+echo "[6/6] Running on-device inference benchmarks & thermal soak..."
+
+if [[ "$HAS_REMOTE_LFM3" != "0" && "$HAS_REMOTE_TOK" != "0" ]]; then
+    echo ""
+    echo "--- [Phase 1] LFM3-1.7B Baseline (HX4_V81, no drafter, 64 tok) ---"
+    adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-cli \
+        --model $REMOTE_DIR/lfm3-1.7b-hx4.hxr \
+        --tokenizer $REMOTE_DIR/tokenizer.json \
+        --chat --prompt 'Write a fast C dot product function.' \
+        --max-tokens 64"
+
+    if [[ "$HAS_REMOTE_DRAFT" != "0" ]]; then
+        echo ""
+        echo "--- [Phase 2] LFM3-1.7B + DFlash2 (tree=$TREE_NODES, greedy, 128 tok x $SOAK_RUNS soak runs) ---"
+        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-cli \
+            --model $REMOTE_DIR/lfm3-1.7b-hx4.hxr \
+            --draft $REMOTE_DIR/lfm3-dflash2-hx4.hxr \
+            --tokenizer $REMOTE_DIR/tokenizer.json \
+            --tree-nodes $TREE_NODES --chat \
+            --prompt 'Write a fast C dot product function.' \
+            --max-tokens 128 --soak $SOAK_RUNS"
+
+        echo ""
+        echo "--- [Phase 2 Sampled] LFM3-1.7B + DFlash2 Zero-DRAM Top-64 (temp=0.7, top_k=40, top_p=0.9) ---"
+        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-cli \
+            --model $REMOTE_DIR/lfm3-1.7b-hx4.hxr \
+            --draft $REMOTE_DIR/lfm3-dflash2-hx4.hxr \
+            --tokenizer $REMOTE_DIR/tokenizer.json \
+            --tree-nodes $TREE_NODES --temperature 0.7 --top-k 40 --top-p 0.9 --seed 42 --chat \
+            --prompt 'Explain how Hexagon HMX systolic arrays work in two sentences.' \
+            --max-tokens 64"
+    else
+        echo "  [INFO] lfm3-dflash2-hx4.hxr not found; skipping Phase 2 DFlash2 benchmark."
+    fi
+else
+    echo "  [INFO] LFM3-1.7B .hxr / tokenizer.json not found locally or on device."
+    echo "         Re-run with: ./fold8.sh --download   (or set HEXREX_MODEL_DIR=/path/to/hxr)"
+fi
+
+if [[ -n "$REMOTE_QWEN4" ]]; then
+    echo ""
+    echo "--- [Phase 3] Qwen4-35B-A3B MoE (+ UFS Streaming, <= 6 GiB RAM ceiling) ---"
+    ENGRAM_ARG=""
+    if [[ -n "$REMOTE_ENGRAM" ]]; then
+        ENGRAM_ARG="--engram $REMOTE_ENGRAM"
+    fi
+    adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-qwen4 \
+        --model $REMOTE_QWEN4 $ENGRAM_ARG --max-tokens 32 --ram-budget-mb 2048"
+fi
+
+echo ""
+echo "========================================================================="
+echo "Benchmark Report Saved: $REPORT_LOG"
+echo "Latest Symlink:         $ROOT/build/fold8_latest.log"
+echo "========================================================================="
+
+if [[ "$BENCH_ONLY" -eq 0 && "$HAS_REMOTE_LFM3" != "0" && "$HAS_REMOTE_TOK" != "0" ]]; then
+    DRAFT_ARG=""
+    if [[ "$HAS_REMOTE_DRAFT" != "0" ]]; then
+        DRAFT_ARG="--draft $REMOTE_DIR/lfm3-dflash2-hx4.hxr --tree-nodes $TREE_NODES"
+    fi
+    adb -s "$DEV" forward "tcp:$PORT" "tcp:$PORT"
+    echo ""
+    echo "[Phase 4] Starting on-device OpenAI API Server + Web UI on Fold8 Ultra..."
+    echo "  Web UI:     http://127.0.0.1:$PORT"
+    echo "  OpenAI API: http://127.0.0.1:$PORT/v1/chat/completions"
+    echo "  Health:     http://127.0.0.1:$PORT/health"
+    echo "  Press Ctrl+C to stop the server cleanly."
+    echo ""
+    trap 'echo ""; echo "[STOP] Stopping remote hexrex-server..."; adb -s "$DEV" shell "pkill -f hexrex-server" >/dev/null 2>&1 || true' INT TERM EXIT
+    adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-server \
+        --host 127.0.0.1 --port $PORT \
+        --model $REMOTE_DIR/lfm3-1.7b-hx4.hxr $DRAFT_ARG \
+        --tokenizer $REMOTE_DIR/tokenizer.json"
+fi
