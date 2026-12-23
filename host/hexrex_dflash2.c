@@ -457,7 +457,10 @@ int dflash2_state_alloc_for_pair(dflash2_state_t *ds, const dflash2_model_t *dm,
         ds->off_v_cache[l] = cur;
         cur = df2_align128(cur + kv_slots * kv_stride * sizeof(uint16_t));
     }
-    ds->acts_bytes = (size_t)cur;
+    /* The packed draft head starts immediately after the activation arena.
+     * Preserve 256-byte alignment for its DMA reads even when a scratch
+     * buffer above grows by an odd number of HVX vectors. */
+    ds->acts_bytes = (size_t)((cur + 255ull) & ~255ull);
 
     if (dm && dm->dsp && dm->weights_ring_ready) {
         df2_try_vocab(ds, dm, tm);

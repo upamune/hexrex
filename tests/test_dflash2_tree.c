@@ -368,6 +368,10 @@ static int test_pending_context(void) {
                  ds.buf_v + kv != ds.buf_ctx_v;
     /* A Top-24 request uses the wide DSP row stride even with just 24 live IDs. */
     failed |= ds.off_topk + (DF2_BLOCK - 1u) * sizeof(hexrex_topk64_row_t) > ds.off_lse;
+    /* The packed draft vocabulary follows the last layer's V cache. */
+    const uint64_t cache_end = ds.off_v_cache[DF2_NUM_LAYERS - 1u] +
+                               (ds.max_seq + DF2_BLOCK + 8u) * DF2_KV_HEADS * DF2_HEAD_DIM * sizeof(uint16_t);
+    failed |= ds.acts_bytes < cache_end || ds.acts_bytes - cache_end >= 256u || ds.acts_bytes % 256u != 0;
     ds.batch_context = true;
     ds.ctx_len = 32u;
     ds.pending_ctx = DF2_BLOCK;
