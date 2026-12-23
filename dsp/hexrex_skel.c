@@ -48,6 +48,9 @@ extern int hexrex_v81_matmul_hx4_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *
 extern int hexrex_v81_matmul_hx4_f32_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
                                          float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
 
+extern int hexrex_v81_matmul_hx4_w8a8_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
+                                          float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
+
 extern int hexrex_v81_matmul_hx2_f32_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx2_v81_tile_t *w_hx2,
                                          float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
 
@@ -81,11 +84,20 @@ extern int hexrex_v81_gdn_hmx_chunk32(const hexrex_vtcm_t *vtcm, const uint16_t 
 extern int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M,
                                    uint32_t cur_pos, uint32_t pos0, uint32_t flags);
 
-extern int hexrex_v81_gdn_step_hvx(const hexrex_gdn_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M);
+extern int hexrex_v81_gdn_step_hvx_vtcm(const hexrex_vtcm_t *vtcm, const hexrex_gdn_desc_t *desc, const uint8_t *w_base,
+                                        uint8_t *a_base, uint32_t M);
+
+extern int hexrex_v81_mhc_hvx(uint32_t mode, uint32_t M, uint32_t S, uint32_t H, float *streams, const float *coeffs,
+                              float *out_or_y, float *tmp);
+
+extern int hexrex_v81_engram_gate_hvx(const float *norm_all, const float *k_all, const float *v_all, float *u_all,
+                                      uint32_t M, uint32_t H, float inv_sqH);
+
+extern int hexrex_v81_moe_batch_hmx(const hexrex_vtcm_t *vtcm, const hexrex_moe_batch_desc_t *desc,
+                                    const uint8_t *w_base, uint8_t *a_base, uint32_t flags);
 
 extern int hexrex_v81_lm_head_topk_hvx(const hexrex_vtcm_t *vtcm, const float *x_f32, const void *w_ptr, void *c_out,
-                                       hexrex_topk_row_t *d_topk_out, uint32_t M, uint32_t V, uint32_t K,
-                                       uint32_t k_top, uint32_t flags);
+                                       void *d_out, uint32_t M, uint32_t V, uint32_t K, uint32_t k_top, uint32_t flags);
 
 typedef struct {
     void *power_ctx;
@@ -387,7 +399,11 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         break;
     case HEXREX_OP_MATMUL_HX4_HMX:
     case HEXREX_OP_GEMV_HX4_HVX:
-        if (cmd->flags & HEXREX_FLAG_ACT_F32) {
+        if ((cmd->flags & HEXREX_FLAG_USE_W8A8_HMX) && (cmd->flags & HEXREX_FLAG_ACT_F32)) {
+            rc = hexrex_v81_matmul_hx4_w8a8_hmx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
+                                                (const hx4_v81_tile_t *)(w_eff + cmd->b_va),
+                                                (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+        } else if (cmd->flags & HEXREX_FLAG_ACT_F32) {
             rc = hexrex_v81_matmul_hx4_f32_hmx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
                                                (const hx4_v81_tile_t *)(w_eff + cmd->b_va),
                                                (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
@@ -396,6 +412,11 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
                                            (const hx4_v81_tile_t *)(w_eff + cmd->b_va),
                                            (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
         }
+        break;
+    case HEXREX_OP_MATMUL_W8A8_HMX:
+        rc = hexrex_v81_matmul_hx4_w8a8_hmx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
+                                            (const hx4_v81_tile_t *)(w_eff + cmd->b_va),
+                                            (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
         break;
     case HEXREX_OP_RMSNORM_HVX: {
         const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
@@ -473,8 +494,8 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
                                 cmd->aux0 ? cmd->aux0 : 16u, (cmd->flags & HEXREX_FLAG_FUSE_RESIDUAL) != 0u);
         break;
     case HEXREX_OP_GDN_STEP_HVX:
-        rc = hexrex_v81_gdn_step_hvx((const hexrex_gdn_desc_t *)(acts_base + cmd->a_va), w_eff, acts_base,
-                                     (cmd->m > 0u) ? cmd->m : 1u);
+        rc = hexrex_v81_gdn_step_hvx_vtcm(&ctx->vtcm, (const hexrex_gdn_desc_t *)(acts_base + cmd->a_va), w_eff,
+                                          acts_base, (cmd->m > 0u) ? cmd->m : 1u);
         break;
     case HEXREX_OP_COPY_HVX: {
         const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
@@ -522,10 +543,10 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
             (float *)(acts_base + cmd->c_va + 128u * 128u * sizeof(float)));
         break;
     case HEXREX_OP_LM_HEAD_TOPK_HVX: {
-        hexrex_topk_row_t *d_topk =
-            (cmd->flags & HEXREX_FLAG_LM_DUAL_OUT) ? (hexrex_topk_row_t *)(acts_base + cmd->d_va) : NULL;
+        void *d_out =
+            (cmd->flags & (HEXREX_FLAG_LM_DUAL_OUT | HEXREX_FLAG_LM_OUT_LSE)) ? (void *)(acts_base + cmd->d_va) : NULL;
         rc = hexrex_v81_lm_head_topk_hvx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
-                                         (const void *)(w_eff + cmd->b_va), (void *)(acts_base + cmd->c_va), d_topk,
+                                         (const void *)(w_eff + cmd->b_va), (void *)(acts_base + cmd->c_va), d_out,
                                          cmd->m, cmd->n, cmd->k, cmd->aux0, cmd->flags);
         break;
     }
@@ -533,6 +554,20 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         rc = hexrex_v81_matmul_hx2_f32_hmx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
                                            (const hx2_v81_tile_t *)(w_eff + cmd->b_va),
                                            (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+        break;
+    case HEXREX_OP_MHC_HVX:
+        rc = hexrex_v81_mhc_hvx(cmd->aux0, cmd->m, cmd->aux1, cmd->k, (float *)(acts_base + cmd->a_va),
+                                (const float *)(acts_base + cmd->b_va), (float *)(acts_base + cmd->c_va),
+                                (float *)(acts_base + cmd->d_va));
+        break;
+    case HEXREX_OP_ENGRAM_GATE_HVX:
+        rc = hexrex_v81_engram_gate_hvx((const float *)(acts_base + cmd->a_va), (const float *)(acts_base + cmd->b_va),
+                                        (const float *)(acts_base + cmd->d_va), (float *)(acts_base + cmd->c_va),
+                                        cmd->m, cmd->k, cmd->fparam0);
+        break;
+    case HEXREX_OP_MOE_BATCH_HMX:
+        rc = hexrex_v81_moe_batch_hmx(&ctx->vtcm, (const hexrex_moe_batch_desc_t *)(acts_base + cmd->a_va), w_eff,
+                                      acts_base, cmd->flags);
         break;
     default:
         rc = HEXREX_ERR_UNSUPP;
@@ -672,6 +707,8 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
                              QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
         hexrex_cmd_t cmd;
         if (!hexrex_ring_sq_pop(shm, &cmd)) continue;
+        /* Publish sq_head immediately (128B) so host can enqueue batches > RING_CAPACITY without stalling */
+        qurt_mem_cache_clean((qurt_addr_t)&shm->sq_head, HEXREX_CACHELINE, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
         if (cmd.opcode == HEXREX_OP_SHUTDOWN) break;
 
         hexrex_cpl_t cpl;
@@ -701,16 +738,26 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
             if (a_va && a_bytes > 0u && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_INVAL)) {
                 skel_cache_clean_range(a_va, a_bytes, cmd.a_va, cmd.sync_in_bytes, QURT_MEM_CACHE_INVALIDATE);
             }
+            if (cmd.opcode == HEXREX_OP_NOP && w_va && arenas[w_slot].w_bytes > 0u && cmd.aux0 > 0u) {
+                skel_cache_clean_range(w_va, arenas[w_slot].w_bytes, cmd.b_va, cmd.aux0, QURT_MEM_CACHE_INVALIDATE);
+            }
             dispatch_cmd(ctx, &cmd, w_va, a_va, &cpl);
             if (a_va && a_bytes > 0u && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_FLUSH)) {
                 skel_cache_clean_range(a_va, a_bytes, cmd.c_va, cmd.sync_out_bytes, QURT_MEM_CACHE_FLUSH);
-                if (cmd.opcode == HEXREX_OP_LM_HEAD_TOPK_HVX && (cmd.flags & HEXREX_FLAG_LM_DUAL_OUT)) {
-                    skel_cache_clean_range(a_va, a_bytes, cmd.d_va, cmd.m * (uint32_t)sizeof(hexrex_topk_row_t),
-                                           QURT_MEM_CACHE_FLUSH);
+                if (cmd.opcode == HEXREX_OP_LM_HEAD_TOPK_HVX) {
+                    if (cmd.flags & HEXREX_FLAG_LM_DUAL_OUT) {
+                        uint32_t rsz = (cmd.flags & HEXREX_FLAG_LM_TOPK64) ? (uint32_t)sizeof(hexrex_topk64_row_t)
+                                                                           : (uint32_t)sizeof(hexrex_topk_row_t);
+                        skel_cache_clean_range(a_va, a_bytes, cmd.d_va, cmd.m * rsz, QURT_MEM_CACHE_FLUSH);
+                    } else if (cmd.flags & HEXREX_FLAG_LM_OUT_LSE) {
+                        skel_cache_clean_range(a_va, a_bytes, cmd.d_va, cmd.m * (uint32_t)sizeof(float),
+                                               QURT_MEM_CACHE_FLUSH);
+                    }
                 }
             }
         }
 
+        const uint32_t cq_slot = atomic_load_explicit(&shm->cq_tail, memory_order_relaxed) & HEXREX_RING_MASK;
         while (!hexrex_ring_cq_push(shm, &cpl)) {
             qurt_mem_cache_clean((qurt_addr_t)&shm->cq_head, HEXREX_CACHELINE, QURT_MEM_CACHE_INVALIDATE,
                                  QURT_MEM_DCACHE);
@@ -718,7 +765,10 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
                                  QURT_MEM_DCACHE);
             if (atomic_load_explicit(&shm->shutdown, memory_order_acquire) != 0u) break;
         }
-        qurt_mem_cache_clean((qurt_addr_t)shm, sizeof(*shm), QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+        /* Surgical 192B flush: exact CQ slot (64B) + cq_tail cacheline (128B) instead of entire 13 KiB shm! */
+        qurt_mem_cache_clean((qurt_addr_t)&shm->cq[cq_slot], sizeof(hexrex_cpl_t), QURT_MEM_CACHE_FLUSH,
+                             QURT_MEM_DCACHE);
+        qurt_mem_cache_clean((qurt_addr_t)&shm->cq_tail, HEXREX_CACHELINE, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
     }
 
     skel_pool_deactivate(ctx, pool_owned);

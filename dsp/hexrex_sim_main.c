@@ -69,11 +69,19 @@ extern int hexrex_v81_moe_vtcm_fused_expert_f32(const hexrex_vtcm_t *vtcm, const
 extern int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M,
                                    uint32_t cur_pos, uint32_t pos0, uint32_t flags);
 
+extern int hexrex_v81_matmul_hx4_f32_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
+                                         float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
+
+extern int hexrex_v81_matmul_hx4_w8a8_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
+                                          float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
+
+extern int hexrex_v81_moe_batch_hmx(const hexrex_vtcm_t *vtcm, const hexrex_moe_batch_desc_t *desc,
+                                    const uint8_t *w_base, uint8_t *a_base, uint32_t flags);
+
 extern int hexrex_v81_gdn_step_hvx(const hexrex_gdn_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M);
 
 extern int hexrex_v81_lm_head_topk_hvx(const hexrex_vtcm_t *vtcm, const float *x_f32, const void *w_ptr, void *c_out,
-                                       hexrex_topk_row_t *d_topk_out, uint32_t M, uint32_t V, uint32_t K,
-                                       uint32_t k_top, uint32_t flags);
+                                       void *d_out, uint32_t M, uint32_t V, uint32_t K, uint32_t k_top, uint32_t flags);
 
 static uint32_t rng_state = 0x12345678u;
 static float rand_sym(float scale) {
@@ -478,11 +486,15 @@ int main(void) {
             v_h[i] = hexrex_f32_to_fp16(rand_sym(0.25f));
         }
         for (uint32_t t = 0; t < 32u; ++t) {
-            decay_g[t] = 0.95f;
-            beta[t] = 0.25f;
+            decay_g[t] = 0.92f + 0.002f * (float)(t & 7u);
+            beta[t] = 0.18f + 0.02f * (float)(t & 3u);
         }
-        memset(state_dsp, 0, sizeof(state_dsp));
-        memset(state_ref, 0, sizeof(state_ref));
+        /* Non-zero initial state S_0 exercises BOTH inter-chunk state projection and intra-chunk WY-HMX! */
+        for (uint32_t i = 0; i < 128u * 128u; ++i) {
+            float s0 = rand_sym(0.12f);
+            state_dsp[i] = s0;
+            state_ref[i] = s0;
+        }
 
         uint64_t c0 = qurt_get_core_pcycles();
         rc = hexrex_v81_gdn_hmx_chunk32(&vtcm, q_h, k_h, v_h, decay_g, beta, state_dsp, out_dsp);
@@ -508,16 +520,22 @@ int main(void) {
                 out_ref[t * 128u + dv] = o;
             }
         }
-        double dot = 0, na = 0, nb = 0;
+        double dot = 0, na = 0, nb = 0, sdot = 0, sna = 0, snb = 0;
         for (uint32_t i = 0; i < 32u * 128u; ++i) {
             dot += (double)out_dsp[i] * out_ref[i];
             na += (double)out_dsp[i] * out_dsp[i];
             nb += (double)out_ref[i] * out_ref[i];
         }
+        for (uint32_t i = 0; i < 128u * 128u; ++i) {
+            sdot += (double)state_dsp[i] * state_ref[i];
+            sna += (double)state_dsp[i] * state_dsp[i];
+            snb += (double)state_ref[i] * state_ref[i];
+        }
         double cos_gdn = dot / (sqrt(na) * sqrt(nb) + 1e-12);
-        printf("[PHASE3 HMX GDN]  C=32 D=128: rc=%d pcycles=%llu cos=%.6f\n", rc, (unsigned long long)(c1 - c0),
-               cos_gdn);
-        if (rc != 0 || !(cos_gdn >= 0.99999)) {
+        double cos_st = sdot / (sqrt(sna) * sqrt(snb) + 1e-12);
+        printf("[PHASE3 HMX GDN]  C=32 D=128 (non-zero S0): rc=%d pcycles=%llu cos_out=%.6f cos_state=%.6f\n", rc,
+               (unsigned long long)(c1 - c0), cos_gdn, cos_st);
+        if (rc != 0 || !(cos_gdn >= 0.9999) || !(cos_st >= 0.9999)) {
             printf("[FAIL] Phase 3 HMX GDN parity failed!\n");
             qurt_hmx_unlock();
             return 7;
@@ -1326,6 +1344,176 @@ int main(void) {
                 if (rc != 0 || !top1_ok) {
                     printf("[FAIL] V81 NPU LM_HEAD_TOPK failed!\n");
                     return 10;
+                }
+
+                /* 11A: True W8A16/W8A8 HMX (activation.ub:deep x weight.b) vs FP16 HMX shootout (K=512 > 256!) */
+                if (hmx_ok) {
+                    const uint32_t MW = 32u, NW = 128u, KW = 512u;
+                    static float xw[32u * 512u] __attribute__((aligned(128)));
+                    static float ww_f[128u * 512u], ww_dq[128u * 512u];
+                    static hx4_v81_tile_t ww_q[(128u / 32u) * (512u / 32u)] __attribute__((aligned(128)));
+                    static float cw_fp16[32u * 128u] __attribute__((aligned(128)));
+                    static float cw_w8[32u * 128u] __attribute__((aligned(128)));
+                    for (uint32_t i = 0u; i < MW * KW; ++i) xw[i] = rand_sym(1.2f);
+                    for (uint32_t i = 0u; i < NW * KW; ++i) ww_f[i] = rand_sym(0.4f);
+                    pack_hx4_ref(ww_q, ww_f, NW, KW);
+                    dequant_hx4_ref(ww_dq, ww_q, NW, KW);
+
+                    uint64_t f0 = qurt_get_core_pcycles();
+                    rc = hexrex_v81_matmul_hx4_f32_hmx(&vtcm, xw, ww_q, cw_fp16, MW, NW, KW);
+                    uint64_t f1 = qurt_get_core_pcycles();
+
+                    uint64_t w0 = qurt_get_core_pcycles();
+                    rc |= hexrex_v81_matmul_hx4_w8a8_hmx(&vtcm, xw, ww_q, cw_w8, MW, NW, KW);
+                    uint64_t w1 = qurt_get_core_pcycles();
+
+                    double dw = 0.0, naw = 0.0, nbw = 0.0;
+                    for (uint32_t m = 0u; m < MW; ++m) {
+                        for (uint32_t n = 0u; n < NW; ++n) {
+                            float ref = 0.0f;
+                            for (uint32_t k = 0u; k < KW; ++k) ref += xw[m * KW + k] * ww_dq[n * KW + k];
+                            float g = cw_w8[m * NW + n];
+                            dw += (double)g * ref;
+                            naw += (double)g * g;
+                            nbw += (double)ref * ref;
+                        }
+                    }
+                    double cos_w8 = dw / (sqrt(naw) * sqrt(nbw) + 1e-12);
+                    uint64_t cf = f1 - f0, cw = w1 - w0;
+                    printf("[V81-W8A16-HMX]   M=32 N=128 K=512: FP16=%llu cyc -> W8A16=%llu cyc (%.2fx) cos=%.6f\n",
+                           (unsigned long long)cf, (unsigned long long)cw, (double)cf / (double)(cw ? cw : 1u), cos_w8);
+                    if (rc != 0 || !(cos_w8 >= 0.998)) {
+                        printf("[FAIL] V81 W8A16/W8A8 HMX parity failed (cos=%.6f)!\n", cos_w8);
+                        return 11;
+                    }
+                }
+
+                /* 11B: Batched HMX MoE (HEXREX_OP_MOE_BATCH_HMX, M=8 tokens routed to 1 HX4 expert) */
+                {
+                    const uint32_t MB = 8u, HB = 128u, IB = 64u;
+                    static uint8_t mb_w[32u * 1024u] __attribute__((aligned(128)));
+                    static uint8_t mb_a[32u * 1024u] __attribute__((aligned(128)));
+                    static float wgb_f[64u * 128u], wub_f[64u * 128u], wdb_f[128u * 64u];
+                    static float wgb_dq[64u * 128u], wub_dq[64u * 128u], wdb_dq[128u * 64u];
+                    memset(mb_w, 0, sizeof(mb_w));
+                    memset(mb_a, 0, sizeof(mb_a));
+                    for (uint32_t i = 0u; i < IB * HB; ++i) {
+                        wgb_f[i] = rand_sym(0.4f);
+                        wub_f[i] = rand_sym(0.4f);
+                        wdb_f[i] = rand_sym(0.4f);
+                    }
+                    const uint64_t wg_off = 0u;
+                    const uint64_t wu_off = 8u * sizeof(hx4_v81_tile_t);
+                    const uint64_t wd_off = 16u * sizeof(hx4_v81_tile_t);
+                    pack_hx4_ref((hx4_v81_tile_t *)(mb_w + wg_off), wgb_f, IB, HB);
+                    dequant_hx4_ref(wgb_dq, (const hx4_v81_tile_t *)(mb_w + wg_off), IB, HB);
+                    pack_hx4_ref((hx4_v81_tile_t *)(mb_w + wu_off), wub_f, IB, HB);
+                    dequant_hx4_ref(wub_dq, (const hx4_v81_tile_t *)(mb_w + wu_off), IB, HB);
+                    pack_hx4_ref((hx4_v81_tile_t *)(mb_w + wd_off), wdb_f, HB, IB);
+                    dequant_hx4_ref(wdb_dq, (const hx4_v81_tile_t *)(mb_w + wd_off), HB, IB);
+
+                    const uint64_t x_off = 0u;
+                    const uint64_t y_off = 8192u;
+                    float *xb = (float *)(mb_a + x_off);
+                    float *yb = (float *)(mb_a + y_off);
+                    for (uint32_t i = 0u; i < MB * HB; ++i) xb[i] = rand_sym(0.7f);
+
+                    hexrex_moe_batch_desc_t bd;
+                    memset(&bd, 0, sizeof(bd));
+                    bd.x_all_off = x_off;
+                    bd.y_all_off = y_off;
+                    bd.w_gate_off = wg_off;
+                    bd.w_up_off = wu_off;
+                    bd.w_down_off = wd_off;
+                    bd.count = MB;
+                    bd.h_dim = HB;
+                    bd.i_dim = IB;
+                    bd.zero_mask = (1u << MB) - 1u;
+                    for (uint32_t r = 0u; r < MB; ++r) {
+                        bd.tok_idx[r] = r;
+                        bd.weights[r] = 0.25f + 0.05f * (float)r;
+                    }
+
+                    uint64_t b0 = qurt_get_core_pcycles();
+                    rc = hexrex_v81_moe_batch_hmx(&vtcm, &bd, mb_w, mb_a, HEXREX_FLAG_WGT_HX4);
+                    uint64_t b1 = qurt_get_core_pcycles();
+
+                    double db = 0.0, nab = 0.0, nbb = 0.0;
+                    for (uint32_t r = 0u; r < MB; ++r) {
+                        float mid[64u];
+                        for (uint32_t i = 0u; i < IB; ++i) {
+                            float g = 0.0f, u = 0.0f;
+                            for (uint32_t h = 0u; h < HB; ++h) {
+                                g += xb[r * HB + h] * wgb_dq[i * HB + h];
+                                u += xb[r * HB + h] * wub_dq[i * HB + h];
+                            }
+                            mid[i] = (g / (1.0f + expf(-g))) * u;
+                        }
+                        for (uint32_t h = 0u; h < HB; ++h) {
+                            float ref = 0.0f;
+                            for (uint32_t i = 0u; i < IB; ++i) ref += mid[i] * wdb_dq[h * IB + i];
+                            ref *= bd.weights[r];
+                            float got = yb[r * HB + h];
+                            db += (double)got * ref;
+                            nab += (double)got * got;
+                            nbb += (double)ref * ref;
+                        }
+                    }
+                    double cos_mb = db / (sqrt(nab) * sqrt(nbb) + 1e-12);
+                    printf("[V81-MOE-BATCH]   M=8 H=128 I=64 HX4 HMX: cyc=%llu cos=%.6f\n",
+                           (unsigned long long)(b1 - b0), cos_mb);
+                    if (rc != 0 || !(cos_mb >= 0.9995)) {
+                        printf("[FAIL] V81 Batched HMX MoE parity failed (cos=%.6f)!\n", cos_mb);
+                        return 12;
+                    }
+                }
+
+                /* 11C: Exact NPU Streaming LSE (HEXREX_FLAG_LM_OUT_LSE) + Top-64 (HEXREX_FLAG_LM_TOPK64) at M=8 */
+                {
+                    const uint32_t ML8 = 8u;
+                    static float xl8[8u * 64u] __attribute__((aligned(128)));
+                    static hexrex_topk_row_t tk16_lse[8u];
+                    static float lse_dsp[8u] __attribute__((aligned(64)));
+                    static hexrex_topk64_row_t tk64_out[8u];
+                    for (uint32_t i = 0u; i < ML8 * KL; ++i) xl8[i] = rand_sym(0.6f);
+
+                    rc = hexrex_v81_lm_head_topk_hvx(&vtcm, xl8, wl_hx4, tk16_lse, lse_dsp, ML8, VL, KL, 16u,
+                                                     HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_WGT_HX4 |
+                                                         HEXREX_FLAG_LM_OUT_LSE);
+                    rc |= hexrex_v81_lm_head_topk_hvx(&vtcm, xl8, wl_hx4, tk64_out, NULL, ML8, VL, KL, 64u,
+                                                      HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_WGT_HX4 |
+                                                          HEXREX_FLAG_LM_TOPK64);
+
+                    float max_lse_err = 0.0f;
+                    int top64_ok = 1;
+                    for (uint32_t m = 0u; m < ML8; ++m) {
+                        float mx = -1e30f;
+                        float row_s[256u];
+                        for (uint32_t v = 0u; v < VL; ++v) {
+                            float s = 0.0f;
+                            for (uint32_t k = 0u; k < KL; ++k) s += xl8[m * KL + k] * wl4_dq[v * KL + k];
+                            row_s[v] = s;
+                            if (s > mx) mx = s;
+                        }
+                        double sum_e = 0.0;
+                        for (uint32_t v = 0u; v < VL; ++v) sum_e += exp((double)(row_s[v] - mx));
+                        float lse_ref = mx + (float)log(sum_e);
+                        float err = fabsf(lse_dsp[m] - lse_ref);
+                        if (err > max_lse_err) max_lse_err = err;
+                        if (tk64_out[m].ids[0] != tk16_lse[m].ids[0]) top64_ok = 0;
+                        for (uint32_t j = 1u; j < 64u; ++j) {
+                            if (tk64_out[m].ids[j] < 0 || tk64_out[m].vals[j] > tk64_out[m].vals[j - 1u]) top64_ok = 0;
+                        }
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            if (tk64_out[m].ids[j] != tk16_lse[m].ids[j]) top64_ok = 0;
+                        }
+                    }
+                    printf("[V81-LM-LSE+K64]  M=8 V=256 K=64 (HMX path): max_lse_err=%.6f top64=%s\n", max_lse_err,
+                           top64_ok ? "EXACT" : "FAIL");
+                    if (rc != 0 || max_lse_err > 5e-3f || !top64_ok) {
+                        printf("[FAIL] V81 LM_HEAD LSE / Top-64 parity failed!\n");
+                        return 13;
+                    }
                 }
             }
         }

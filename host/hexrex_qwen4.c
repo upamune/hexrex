@@ -221,18 +221,23 @@ int qwen4_model_load(qwen4_model_t *m, const char *hxr_path, const char *engram_
         qwen4_layer_w_t *lw = &m->layers[l];
         lw->type = hdr->layer_types[l]; /* 0=GDN, 1=Full Attn */
 
+        /* Optional Manifold Hyper-Connections (mHC): absent on vanilla Qwen3-MoE -> identity S=1 residual! */
         snprintf(name, sizeof(name), "model.layers.%u.mhc_op.pre", l);
-        if (load_dense_f32(m, name, &lw->mhc_op_pre, false) != HEXREX_OK) goto fail;
-        snprintf(name, sizeof(name), "model.layers.%u.mhc_op.post", l);
-        if (load_dense_f32(m, name, &lw->mhc_op_post, false) != HEXREX_OK) goto fail;
-        snprintf(name, sizeof(name), "model.layers.%u.mhc_op.res", l);
-        if (load_dense_f32(m, name, &lw->mhc_op_res, false) != HEXREX_OK) goto fail;
-        snprintf(name, sizeof(name), "model.layers.%u.mhc_moe.pre", l);
-        if (load_dense_f32(m, name, &lw->mhc_moe_pre, false) != HEXREX_OK) goto fail;
-        snprintf(name, sizeof(name), "model.layers.%u.mhc_moe.post", l);
-        if (load_dense_f32(m, name, &lw->mhc_moe_post, false) != HEXREX_OK) goto fail;
-        snprintf(name, sizeof(name), "model.layers.%u.mhc_moe.res", l);
-        if (load_dense_f32(m, name, &lw->mhc_moe_res, false) != HEXREX_OK) goto fail;
+        if (load_dense_f32(m, name, &lw->mhc_op_pre, true) != HEXREX_OK) goto fail;
+        if (lw->mhc_op_pre != NULL) {
+            snprintf(name, sizeof(name), "model.layers.%u.mhc_op.post", l);
+            if (load_dense_f32(m, name, &lw->mhc_op_post, false) != HEXREX_OK) goto fail;
+            snprintf(name, sizeof(name), "model.layers.%u.mhc_op.res", l);
+            if (load_dense_f32(m, name, &lw->mhc_op_res, false) != HEXREX_OK) goto fail;
+            snprintf(name, sizeof(name), "model.layers.%u.mhc_moe.pre", l);
+            if (load_dense_f32(m, name, &lw->mhc_moe_pre, false) != HEXREX_OK) goto fail;
+            snprintf(name, sizeof(name), "model.layers.%u.mhc_moe.post", l);
+            if (load_dense_f32(m, name, &lw->mhc_moe_post, false) != HEXREX_OK) goto fail;
+            snprintf(name, sizeof(name), "model.layers.%u.mhc_moe.res", l);
+            if (load_dense_f32(m, name, &lw->mhc_moe_res, false) != HEXREX_OK) goto fail;
+        } else if (l == 0u) {
+            m->hc_count = 1u;
+        }
 
         snprintf(name, sizeof(name), "model.layers.%u.input_layernorm.weight", l);
         if (load_dense_f32(m, name, &lw->input_norm, false) != HEXREX_OK) goto fail;
@@ -287,17 +292,33 @@ int qwen4_model_load(qwen4_model_t *m, const char *hxr_path, const char *engram_
             if (load_dense_f32(m, name, &lw->attn_k_norm, false) != HEXREX_OK) goto fail;
         }
 
-        /* MoE router + shared expert (small, always resident) */
+        /* MoE router + optional shared expert (supports both w1/w3/w2 and HF gate_proj/up_proj/down_proj!) */
         snprintf(name, sizeof(name), "model.layers.%u.mlp.gate.weight", l);
         if (load_dense_tensor(m, name, &lw->router_w, false) != HEXREX_OK) goto fail;
+
         snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert.w1.weight", l);
-        if (load_dense_tensor(m, name, &lw->shared_w1, false) != HEXREX_OK) goto fail;
-        snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert.w3.weight", l);
-        if (load_dense_tensor(m, name, &lw->shared_w3, false) != HEXREX_OK) goto fail;
-        snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert.w2.weight", l);
-        if (load_dense_tensor(m, name, &lw->shared_w2, false) != HEXREX_OK) goto fail;
-        snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert_gate.weight", l);
-        if (load_dense_f32(m, name, &lw->shared_gate_w, false) != HEXREX_OK) goto fail;
+        if (load_dense_tensor(m, name, &lw->shared_w1, true) != HEXREX_OK) goto fail;
+        if (!lw->shared_w1.desc) {
+            snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert.gate_proj.weight", l);
+            if (load_dense_tensor(m, name, &lw->shared_w1, true) != HEXREX_OK) goto fail;
+        }
+        if (lw->shared_w1.desc) {
+            snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert.w3.weight", l);
+            if (load_dense_tensor(m, name, &lw->shared_w3, true) != HEXREX_OK) goto fail;
+            if (!lw->shared_w3.desc) {
+                snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert.up_proj.weight", l);
+                if (load_dense_tensor(m, name, &lw->shared_w3, false) != HEXREX_OK) goto fail;
+            }
+            snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert.w2.weight", l);
+            if (load_dense_tensor(m, name, &lw->shared_w2, true) != HEXREX_OK) goto fail;
+            if (!lw->shared_w2.desc) {
+                snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert.down_proj.weight", l);
+                if (load_dense_tensor(m, name, &lw->shared_w2, false) != HEXREX_OK) goto fail;
+            }
+            snprintf(name, sizeof(name), "model.layers.%u.mlp.shared_expert_gate.weight", l);
+            if (load_dense_f32(m, name, &lw->shared_gate_w, true) != HEXREX_OK) goto fail;
+            lw->has_shared_expert = true;
+        }
 
         /* Routed MoE expert slabs: ONLY store descriptor! NEVER copy into RAM here! */
         hxr_tensor_t exp_t;
@@ -328,12 +349,14 @@ int qwen4_model_load(qwen4_model_t *m, const char *hxr_path, const char *engram_
         }
     }
 
-    /* Initialize bounded-RAM UFS LRU cache for routed MoE experts */
+    /* Initialize bounded-RAM O(1) Zero-Copy DMA-BUF UFS LRU cache for routed MoE experts */
     if (ufs_streaming && m->expert_slab_bytes > 0u) {
+        size_t stride = (m->expert_slab_bytes + 127u) & ~((size_t)127u);
         size_t budget = expert_ram_budget;
-        if (budget < m->expert_slab_bytes * 8u) budget = m->expert_slab_bytes * 8u;
+        if (budget < stride * QWEN4_MAX_TOP_K) budget = stride * QWEN4_MAX_TOP_K;
         if (budget > HEXREX_DMABUF_CEILING) budget = HEXREX_DMABUF_CEILING;
-        if (hexrex_ufs_cache_init(&m->expert_cache, m->hxr.fd, m->expert_slab_bytes, budget, true) != HEXREX_OK) {
+        if (hexrex_ufs_cache_init_shared(&m->expert_cache, m->dsp, m->hxr.fd, m->expert_slab_bytes, budget, true) !=
+            HEXREX_OK) {
             goto fail;
         }
         m->has_expert_cache = true;
@@ -404,6 +427,9 @@ void qwen4_model_free(qwen4_model_t *m) {
     memset(m, 0, sizeof(*m));
 }
 
+static void mhc_compute_weights(uint32_t S, const float *pre_logits, const float *post_logits, const float *res_logits,
+                                float *h_pre, float *h_post, float *h_res);
+
 int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_seq) {
     if (!st || !m || max_seq == 0u) return HEXREX_ERR_INVALID;
     memset(st, 0, sizeof(*st));
@@ -414,6 +440,7 @@ int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_se
 
     const uint32_t CMAX = QWEN4_PREFILL_CHUNK;
     const uint32_t H = m->hidden_size;
+    const uint32_t S = m->hc_count;
     const uint32_t key_dim = m->gdn_key_heads * m->gdn_head_dim;
     const uint32_t val_dim = m->gdn_val_heads * m->gdn_head_dim;
     const uint32_t gdn_qkv = 2u * key_dim + val_dim;
@@ -421,13 +448,13 @@ int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_se
     const uint32_t attn_kv = m->attn_kv_heads * m->attn_head_dim;
     const uint32_t max_qkv = (gdn_qkv > (attn_q + 2u * attn_kv)) ? gdn_qkv : (attn_q + 2u * attn_kv);
 
-    st->buf_streams = (float *)malloc((size_t)CMAX * m->hc_count * H * sizeof(float));
-    st->buf_streams_tmp = (float *)malloc((size_t)CMAX * m->hc_count * H * sizeof(float));
-    if (!st->buf_streams || !st->buf_streams_tmp) goto oom;
-
-    /* Layout ONE contiguous 128B-aligned shared arena for C=32 batched scratch + GDN HMX chunk +
-     * Top-K/logits NPU lm_head + Top-K UFS expert staging + persistent GDN/KV states */
+    /* Layout ONE contiguous 128B-aligned shared arena for C=32 batched scratch + DSP-resident mHC
+     * streams/coeffs + Batched HMX MoE descriptors + Top-K/logits + persistent GDN/KV states */
     uint64_t cur = 0u;
+    st->off_streams = cur;
+    cur = q4_align128(cur + (uint64_t)CMAX * S * H * sizeof(float));
+    st->off_streams_tmp = cur;
+    cur = q4_align128(cur + (uint64_t)CMAX * S * H * sizeof(float));
     st->off_u = cur;
     cur = q4_align128(cur + (uint64_t)CMAX * H * sizeof(float));
     st->off_norm = cur;
@@ -461,7 +488,6 @@ int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_se
     st->off_engram_v = cur;
     cur = q4_align128(cur + (uint64_t)CMAX * H * sizeof(float));
 
-    /* Contiguous GDN HMX Chunk-32 staging block (single range cache invalidate on non-coherent SMMU!) */
     st->off_gdn_c32_q = cur;
     cur = q4_align128(cur + 32ull * 128ull * sizeof(uint16_t));
     st->off_gdn_c32_k = cur;
@@ -473,7 +499,6 @@ int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_se
     st->off_gdn_c32_so = cur;
     cur = q4_align128(cur + (128ull * 128ull + 32ull * 128ull) * sizeof(float));
 
-    /* NPU-resident lm_head Top-K (128 B) and full-logits DMA-BUF outputs */
     st->off_topk = cur;
     cur = q4_align128(cur + sizeof(hexrex_topk_row_t));
     st->off_logits = cur;
@@ -483,7 +508,19 @@ int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_se
     st->off_expert_slabs = cur;
     cur = q4_align128(cur + (uint64_t)QWEN4_MAX_TOP_K * st->expert_slab_stride);
 
+    st->off_moe_batch_descs = cur;
+    cur = q4_align128(cur + (uint64_t)CMAX * QWEN4_MAX_TOP_K * sizeof(hexrex_moe_batch_desc_t));
+
     for (uint32_t l = 0u; l < m->num_layers; ++l) {
+        st->off_mhc_op_pre[l] = cur;
+        cur = q4_align128(cur + (uint64_t)S * sizeof(float));
+        st->off_mhc_op_scat[l] = cur;
+        cur = q4_align128(cur + (uint64_t)(S + S * S) * sizeof(float));
+        st->off_mhc_moe_pre[l] = cur;
+        cur = q4_align128(cur + (uint64_t)S * sizeof(float));
+        st->off_mhc_moe_scat[l] = cur;
+        cur = q4_align128(cur + (uint64_t)(S + S * S) * sizeof(float));
+
         if (m->layers[l].type == 0u) {
             st->off_gdn_desc[l] = cur;
             cur = q4_align128(cur + sizeof(hexrex_gdn_desc_t));
@@ -514,6 +551,8 @@ int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_se
         memset(st->acts_arena, 0, st->acts_bytes);
     }
 
+    st->buf_streams = (float *)q4_arena_ptr(st->acts_arena, st->off_streams);
+    st->buf_streams_tmp = (float *)q4_arena_ptr(st->acts_arena, st->off_streams_tmp);
     st->buf_u = (float *)q4_arena_ptr(st->acts_arena, st->off_u);
     st->buf_norm = (float *)q4_arena_ptr(st->acts_arena, st->off_norm);
     st->buf_y = (float *)q4_arena_ptr(st->acts_arena, st->off_y);
@@ -538,11 +577,21 @@ int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_se
     st->buf_topk = (hexrex_topk_row_t *)q4_arena_ptr(st->acts_arena, st->off_topk);
     st->buf_logits = (float *)q4_arena_ptr(st->acts_arena, st->off_logits);
     st->buf_expert_slab = (uint8_t *)q4_arena_ptr(st->acts_arena, st->off_expert_slabs);
+    st->buf_moe_batch_descs = (hexrex_moe_batch_desc_t *)q4_arena_ptr(st->acts_arena, st->off_moe_batch_descs);
 
     const float gdn_qsc = 1.0f / sqrtf((float)m->gdn_head_dim);
     const float attn_sc = 1.0f / sqrtf((float)m->attn_head_dim);
     for (uint32_t l = 0u; l < m->num_layers; ++l) {
         const qwen4_layer_w_t *lw = &m->layers[l];
+
+        /* Precompute static Sinkhorn-Knopp mHC coeffs ONCE into acts_arena for zero-overhead DSP mHC! */
+        float *op_pre = (float *)q4_arena_ptr(st->acts_arena, st->off_mhc_op_pre[l]);
+        float *op_scat = (float *)q4_arena_ptr(st->acts_arena, st->off_mhc_op_scat[l]);
+        mhc_compute_weights(S, lw->mhc_op_pre, lw->mhc_op_post, lw->mhc_op_res, op_pre, op_scat, op_scat + S);
+        float *moe_pre = (float *)q4_arena_ptr(st->acts_arena, st->off_mhc_moe_pre[l]);
+        float *moe_scat = (float *)q4_arena_ptr(st->acts_arena, st->off_mhc_moe_scat[l]);
+        mhc_compute_weights(S, lw->mhc_moe_pre, lw->mhc_moe_post, lw->mhc_moe_res, moe_pre, moe_scat, moe_scat + S);
+
         if (lw->type == 0u) {
             st->gdn_S[l] = (float *)q4_arena_ptr(st->acts_arena, st->off_gdn_S[l]);
             st->gdn_conv[l] = (float *)q4_arena_ptr(st->acts_arena, st->off_gdn_conv[l]);
@@ -596,6 +645,12 @@ int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_se
                                    st->acts_arena, st->acts_fd, (uint64_t)st->acts_bytes) == HEXREX_OK) {
             st->dsp_ring_active = true;
             st->needs_full_inval = true;
+            /* Bind UFS LRU expert slab cache DMA-BUF directly into Arena Slot 2 (weights-only, ZERO expert memcpy!) */
+            if (m->ufs_streaming && m->has_expert_cache && m->expert_cache.arena &&
+                hexrex_sess_bind_arena(m->dsp, QWEN4_UFS_ARENA_SLOT, m->expert_cache.arena, m->expert_cache.arena_fd,
+                                       (uint64_t)m->expert_cache.arena_bytes, NULL, -1, 0u) == HEXREX_OK) {
+                st->ufs_slot_bound = true;
+            }
         }
     }
     return HEXREX_OK;
@@ -622,11 +677,12 @@ void qwen4_state_reset(qwen4_state_t *st, const qwen4_model_t *m) {
 
 void qwen4_state_free(qwen4_state_t *st) {
     if (!st) return;
+    if (st->ufs_slot_bound && st->acts_sess) {
+        hexrex_sess_unbind_arena(st->acts_sess, QWEN4_UFS_ARENA_SLOT);
+    }
     if (st->dsp_ring_active && st->acts_sess) {
         hexrex_sess_unbind_arena(st->acts_sess, 0u);
     }
-    free(st->buf_streams);
-    free(st->buf_streams_tmp);
     if (st->acts_arena) {
         if (st->acts_sess) {
             hexrex_sess_free_shared(st->acts_sess, st->acts_arena, st->acts_bytes);
@@ -637,40 +693,131 @@ void qwen4_state_free(qwen4_state_t *st) {
     memset(st, 0, sizeof(*st));
 }
 
+int qwen4_prefix_snap_init(qwen4_prefix_snap_t *snap, const qwen4_model_t *m, uint32_t max_tokens, bool save_logits) {
+    if (!snap || !m || max_tokens == 0u) return HEXREX_ERR_INVALID;
+    memset(snap, 0, sizeof(*snap));
+    uint32_t n_gdn = 0u;
+    for (uint32_t l = 0u; l < m->num_layers; ++l) {
+        if (m->layers[l].type == 0u) n_gdn++;
+    }
+    const uint32_t gdn_qkv = 2u * m->gdn_key_heads * m->gdn_head_dim + m->gdn_val_heads * m->gdn_head_dim;
+    snap->max_tokens = max_tokens;
+    snap->num_gdn_layers = n_gdn;
+    snap->gdn_s_bytes = (size_t)m->gdn_val_heads * m->gdn_head_dim * m->gdn_head_dim * sizeof(float);
+    snap->gdn_conv_bytes = (size_t)(m->gdn_conv_k - 1u) * gdn_qkv * sizeof(float);
+    snap->vocab_size = m->vocab_size;
+    snap->tokens = (int32_t *)calloc(max_tokens, sizeof(int32_t));
+    if (!snap->tokens) goto fail;
+    if (n_gdn > 0u) {
+        snap->gdn_s_blob = (float *)malloc((size_t)n_gdn * snap->gdn_s_bytes);
+        snap->gdn_conv_blob = (float *)malloc((size_t)n_gdn * snap->gdn_conv_bytes);
+        if (!snap->gdn_s_blob || !snap->gdn_conv_blob) goto fail;
+    }
+    if (save_logits) {
+        snap->last_logits = (float *)malloc((size_t)m->vocab_size * sizeof(float));
+        if (!snap->last_logits) goto fail;
+    }
+    return HEXREX_OK;
+fail:
+    qwen4_prefix_snap_free(snap);
+    return HEXREX_ERR_NOMEM;
+}
+
+void qwen4_prefix_snap_free(qwen4_prefix_snap_t *snap) {
+    if (!snap) return;
+    free(snap->tokens);
+    free(snap->gdn_s_blob);
+    free(snap->gdn_conv_blob);
+    free(snap->last_logits);
+    memset(snap, 0, sizeof(*snap));
+}
+
+int qwen4_state_save_snap(const qwen4_model_t *m, const qwen4_state_t *st, const int32_t *tokens, uint32_t n_tokens,
+                          const float *last_logits, qwen4_prefix_snap_t *snap) {
+    if (!m || !st || !tokens || !snap || !snap->tokens || n_tokens > snap->max_tokens || n_tokens != st->cur_pos) {
+        return HEXREX_ERR_INVALID;
+    }
+    memcpy(snap->tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
+    snap->cur_pos = st->cur_pos;
+    snap->prev_tok[0] = st->prev_tok[0];
+    snap->prev_tok[1] = st->prev_tok[1];
+    uint32_t gi = 0u;
+    for (uint32_t l = 0u; l < m->num_layers; ++l) {
+        if (m->layers[l].type != 0u) continue;
+        memcpy((uint8_t *)snap->gdn_s_blob + (size_t)gi * snap->gdn_s_bytes, st->gdn_S[l], snap->gdn_s_bytes);
+        memcpy((uint8_t *)snap->gdn_conv_blob + (size_t)gi * snap->gdn_conv_bytes, st->gdn_conv[l],
+               snap->gdn_conv_bytes);
+        gi++;
+    }
+    if (last_logits && snap->last_logits) {
+        memcpy(snap->last_logits, last_logits, (size_t)snap->vocab_size * sizeof(float));
+        snap->has_last_logits = true;
+    } else {
+        snap->has_last_logits = false;
+    }
+    snap->valid = true;
+    return HEXREX_OK;
+}
+
+int qwen4_state_restore_snap(const qwen4_model_t *m, qwen4_state_t *st, const qwen4_prefix_snap_t *snap) {
+    if (!m || !st || !snap || !snap->valid || snap->cur_pos > st->max_seq) return HEXREX_ERR_INVALID;
+    st->cur_pos = snap->cur_pos;
+    st->prev_tok[0] = snap->prev_tok[0];
+    st->prev_tok[1] = snap->prev_tok[1];
+    uint32_t gi = 0u;
+    for (uint32_t l = 0u; l < m->num_layers; ++l) {
+        if (m->layers[l].type != 0u) continue;
+        memcpy(st->gdn_S[l], (const uint8_t *)snap->gdn_s_blob + (size_t)gi * snap->gdn_s_bytes, snap->gdn_s_bytes);
+        memcpy(st->gdn_conv[l], (const uint8_t *)snap->gdn_conv_blob + (size_t)gi * snap->gdn_conv_bytes,
+               snap->gdn_conv_bytes);
+        gi++;
+    }
+    st->needs_full_inval = true;
+    return HEXREX_OK;
+}
+
 /* ============================================================================
  * Manifold Hyper-Connections (mHC) Helpers: Sinkhorn-Knopp Doubly-Stochastic Mixing
  * ============================================================================ */
 static void mhc_compute_weights(uint32_t S, const float *pre_logits, const float *post_logits, const float *res_logits,
                                 float *h_pre, float *h_post, float *h_res) {
+    if (!pre_logits || !post_logits || !res_logits) {
+        for (uint32_t i = 0u; i < S; ++i) {
+            h_pre[i] = (i == 0u) ? 1.0f : 0.0f;
+            h_post[i] = 1.0f;
+            for (uint32_t j = 0u; j < S; ++j) h_res[i * S + j] = (i == j) ? 1.0f : 0.0f;
+        }
+        return;
+    }
     float mx = pre_logits[0];
     for (uint32_t i = 1u; i < S; ++i)
         if (pre_logits[i] > mx) mx = pre_logits[i];
     float sum = 0.0f;
-    for (uint32_t i = 0; i < S; ++i) {
+    for (uint32_t i = 0u; i < S; ++i) {
         h_pre[i] = expf(pre_logits[i] - mx);
         sum += h_pre[i];
     }
-    for (uint32_t i = 0; i < S; ++i) h_pre[i] /= sum;
+    for (uint32_t i = 0u; i < S; ++i) h_pre[i] /= sum;
 
-    for (uint32_t i = 0; i < S; ++i) h_post[i] = 2.0f / (1.0f + expf(-post_logits[i]));
+    for (uint32_t i = 0u; i < S; ++i) h_post[i] = 2.0f / (1.0f + expf(-post_logits[i]));
 
     float rmax = res_logits[0];
     for (uint32_t i = 1u; i < S * S; ++i)
         if (res_logits[i] > rmax) rmax = res_logits[i];
-    for (uint32_t i = 0; i < S * S; ++i) h_res[i] = expf(res_logits[i] - rmax);
+    for (uint32_t i = 0u; i < S * S; ++i) h_res[i] = expf(res_logits[i] - rmax);
 
     for (int it = 0; it < 8; ++it) {
-        for (uint32_t r = 0; r < S; ++r) {
+        for (uint32_t r = 0u; r < S; ++r) {
             float rs = 0.0f;
-            for (uint32_t c = 0; c < S; ++c) rs += h_res[r * S + c];
+            for (uint32_t c = 0u; c < S; ++c) rs += h_res[r * S + c];
             float inv = 1.0f / (rs + 1e-12f);
-            for (uint32_t c = 0; c < S; ++c) h_res[r * S + c] *= inv;
+            for (uint32_t c = 0u; c < S; ++c) h_res[r * S + c] *= inv;
         }
-        for (uint32_t c = 0; c < S; ++c) {
+        for (uint32_t c = 0u; c < S; ++c) {
             float cs = 0.0f;
-            for (uint32_t r = 0; r < S; ++r) cs += h_res[r * S + c];
+            for (uint32_t r = 0u; r < S; ++r) cs += h_res[r * S + c];
             float inv = 1.0f / (cs + 1e-12f);
-            for (uint32_t r = 0; r < S; ++r) h_res[r * S + c] *= inv;
+            for (uint32_t r = 0u; r < S; ++r) h_res[r * S + c] *= inv;
         }
     }
 }
@@ -842,6 +989,59 @@ static int qwen4_lm_head_exec(qwen4_model_t *m, qwen4_state_t *st, const float *
     return HEXREX_OK;
 }
 
+static inline hexrex_cmd_t q4_mhc_cmd(uint32_t mode, uint32_t M, uint32_t S, uint32_t H, uint64_t off_streams,
+                                      uint64_t off_coeffs, uint64_t off_uy, uint64_t off_tmp, uint32_t flags) {
+    hexrex_cmd_t c;
+    memset(&c, 0, sizeof(c));
+    c.opcode = HEXREX_OP_MHC_HVX;
+    c.flags = flags;
+    c.m = M;
+    c.k = H;
+    c.aux0 = mode;
+    c.aux1 = S;
+    c.a_va = off_streams;
+    c.b_va = off_coeffs;
+    c.c_va = off_uy;
+    c.d_va = off_tmp;
+    return c;
+}
+
+static inline hexrex_cmd_t q4_engram_gate_cmd(uint32_t M, uint32_t H, uint64_t off_norm, uint64_t off_k, uint64_t off_v,
+                                              uint64_t off_u, uint32_t flags) {
+    hexrex_cmd_t c;
+    memset(&c, 0, sizeof(c));
+    c.opcode = HEXREX_OP_ENGRAM_GATE_HVX;
+    c.flags = flags;
+    c.m = M;
+    c.k = H;
+    c.a_va = off_norm;
+    c.b_va = off_k;
+    c.d_va = off_v;
+    c.c_va = off_u;
+    c.fparam0 = 1.0f / sqrtf((float)H);
+    return c;
+}
+
+static inline bool q4_sublayer_a_ring_ok(const qwen4_layer_w_t *lw, bool ring_ok, bool have_engram_vec) {
+    if (!ring_ok || !q4_tensor_ring_ok(&lw->router_w)) return false;
+    if (have_engram_vec && lw->has_engram) {
+        if (!q4_tensor_ring_ok(&lw->engram_k_proj) || !q4_tensor_ring_ok(&lw->engram_v_proj)) return false;
+    }
+    if (lw->type == 0u) {
+        return q4_tensor_ring_ok(&lw->gdn_in_qkv) && q4_tensor_ring_ok(&lw->gdn_in_z) &&
+               q4_tensor_ring_ok(&lw->gdn_in_ba) && q4_tensor_ring_ok(&lw->gdn_out_proj);
+    }
+    return q4_tensor_ring_ok(&lw->attn_q_proj) && q4_tensor_ring_ok(&lw->attn_k_proj) &&
+           q4_tensor_ring_ok(&lw->attn_v_proj) && q4_tensor_ring_ok(&lw->attn_o_proj);
+}
+
+static inline bool q4_sublayer_b_ring_ok(const qwen4_layer_w_t *lw, bool ring_ok) {
+    if (!ring_ok) return false;
+    if (!lw->has_shared_expert) return true;
+    return q4_tensor_ring_ok(&lw->shared_w1) && q4_tensor_ring_ok(&lw->shared_w3) &&
+           q4_tensor_ring_ok(&lw->shared_w2) && qwen4_moe_dtype_ring_ok(lw->shared_w1.desc->dtype);
+}
+
 static int qwen4_step_one(qwen4_model_t *m, qwen4_state_t *st, int32_t tok, float *out_logits,
                           hexrex_topk_row_t *out_topk, uint32_t k_top) {
     if (!m || !st || st->cur_pos >= st->max_seq) return HEXREX_ERR_INVALID;
@@ -862,7 +1062,7 @@ static int qwen4_step_one(qwen4_model_t *m, qwen4_state_t *st, int32_t tok, floa
         memcpy(st->buf_streams + (size_t)s * H, st->buf_u, (size_t)H * sizeof(float));
     }
 
-    /* Optional direct UFS Engram 3-gram lookup ONCE per token (0 RAM pinned!) */
+    /* Optional direct UFS Engram 3-gram lookup ONCE per token (parallel QD=num_heads, 0 RAM pinned!) */
     bool have_engram_vec = false;
     if (m->has_engram_ufs) {
         rc = hexrex_engram_lookup(&m->engram_ufs, st->prev_tok[0], st->prev_tok[1], tok, st->buf_engram_raw);
@@ -902,94 +1102,123 @@ static int qwen4_step_one(qwen4_model_t *m, qwen4_state_t *st, int32_t tok, floa
         st->needs_full_inval = false;
     }
 
+    bool streams_on_dsp = false;
+    bool engram_synced = false;
+
     for (uint32_t l = 0; l < m->num_layers; ++l) {
         const qwen4_layer_w_t *lw = &m->layers[l];
-        float h_pre[QWEN4_MAX_HC_STREAMS], h_post[QWEN4_MAX_HC_STREAMS];
-        float h_res[QWEN4_MAX_HC_STREAMS * QWEN4_MAX_HC_STREAMS];
+        const bool sub_a_dsp = q4_sublayer_a_ring_ok(lw, ring_ok, have_engram_vec);
+        const bool sub_b_dsp = q4_sublayer_b_ring_ok(lw, ring_ok);
+        const bool need_norm_host = !sub_b_dsp || (lw->has_shared_expert && lw->shared_gate_w != NULL);
 
-        /* ---- Sublayer A: mHC aggregate -> Gated DeltaNet or Full GQA Attention ---- */
-        mhc_compute_weights(S, lw->mhc_op_pre, lw->mhc_op_post, lw->mhc_op_res, h_pre, h_post, h_res);
-        mhc_aggregate(S, H, st->buf_streams, h_pre, st->buf_u);
+        if (sub_a_dsp) {
+            /* Fused Sublayer A + mHC + optional Engram + GDN/GQA + mHC + PostNorm + Router in ONE DSP ring batch! */
+            hexrex_cmd_t cmds[20];
+            uint32_t nc = 0u;
 
-        /* Optional Engram conditional memory injection gated by context similarity */
-        if (have_engram_vec && lw->has_engram) {
-            if (ring_ok && q4_tensor_ring_ok(&lw->engram_k_proj) && q4_tensor_ring_ok(&lw->engram_v_proj)) {
-                hexrex_cmd_t ecmds[4];
-                ecmds[0] = q4_linear_cmd(m, 1u, st->off_engram_raw, &lw->engram_k_proj, st->off_engram_k,
-                                         HEXREX_FLAG_SKIP_CACHE_FLUSH);
-                ecmds[0].sync_in_bytes = H * (uint32_t)sizeof(float);
-                ecmds[1] = q4_linear_cmd(m, 1u, st->off_engram_raw, &lw->engram_v_proj, st->off_engram_v,
-                                         HEXREX_FLAG_SKIP_CACHE_INVAL);
-                ecmds[1].sync_out_bytes = H * (uint32_t)sizeof(float);
-                ecmds[2] = q4_rmsnorm_cmd(m, 1u, H, st->off_engram_k, lw->engram_k_norm, st->off_engram_k, m->norm_eps,
-                                          HEXREX_FLAG_SKIP_CACHE_INVAL);
-                ecmds[2].sync_out_bytes = H * (uint32_t)sizeof(float);
-                ecmds[3] = q4_rmsnorm_cmd(m, 1u, H, st->off_u, lw->engram_h_norm, st->off_norm, m->norm_eps, 0u);
-                ecmds[3].sync_in_bytes = H * (uint32_t)sizeof(float);
-                ecmds[3].sync_out_bytes = H * (uint32_t)sizeof(float);
-                rc = hexrex_sess_ring_exec_batch(m->dsp, ecmds, NULL, 4u);
-                if (rc != HEXREX_OK) return rc;
+            uint32_t f_in = streams_on_dsp ? mid : HEXREX_FLAG_SKIP_CACHE_FLUSH;
+            cmds[nc] = q4_mhc_cmd(0u, 1u, S, H, st->off_streams, st->off_mhc_op_pre[l], st->off_u, 0u, f_in);
+            if (!streams_on_dsp) cmds[nc].sync_in_bytes = S * H * (uint32_t)sizeof(float);
+            nc++;
+
+            if (have_engram_vec && lw->has_engram) {
+                uint32_t ef = engram_synced ? mid : HEXREX_FLAG_SKIP_CACHE_FLUSH;
+                cmds[nc] = q4_linear_cmd(m, 1u, st->off_engram_raw, &lw->engram_k_proj, st->off_engram_k, ef);
+                if (!engram_synced) cmds[nc].sync_in_bytes = H * (uint32_t)sizeof(float);
+                nc++;
+                engram_synced = true;
+                cmds[nc++] = q4_linear_cmd(m, 1u, st->off_engram_raw, &lw->engram_v_proj, st->off_engram_v, mid);
+                cmds[nc++] =
+                    q4_rmsnorm_cmd(m, 1u, H, st->off_engram_k, lw->engram_k_norm, st->off_engram_k, m->norm_eps, mid);
+                cmds[nc++] = q4_rmsnorm_cmd(m, 1u, H, st->off_u, lw->engram_h_norm, st->off_norm, m->norm_eps, mid);
+                cmds[nc++] =
+                    q4_engram_gate_cmd(1u, H, st->off_norm, st->off_engram_k, st->off_engram_v, st->off_u, mid);
+            }
+
+            cmds[nc++] = q4_rmsnorm_cmd(m, 1u, H, st->off_u, lw->input_norm, st->off_norm, m->norm_eps, mid);
+
+            if (lw->type == 0u) {
+                cmds[nc++] = q4_linear_cmd(m, 1u, st->off_norm, &lw->gdn_in_qkv, st->off_qkv, mid);
+                cmds[nc++] = q4_linear_cmd(m, 1u, st->off_norm, &lw->gdn_in_z, st->off_z, mid);
+                cmds[nc++] = q4_linear_cmd(m, 1u, st->off_norm, &lw->gdn_in_ba, st->off_ba, mid);
+
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+                cmds[nc].opcode = HEXREX_OP_GDN_STEP_HVX;
+                cmds[nc].flags = mid;
+                cmds[nc].m = 1u;
+                cmds[nc].a_va = st->off_gdn_desc[l];
+                nc++;
+
+                cmds[nc++] = q4_linear_cmd(m, 1u, st->off_gdn_out, &lw->gdn_out_proj, st->off_y, mid);
             } else {
+                cmds[nc++] = q4_linear_cmd(m, 1u, st->off_norm, &lw->attn_q_proj, st->off_qkv, mid);
+                cmds[nc++] = q4_linear_cmd(m, 1u, st->off_norm, &lw->attn_k_proj, attn_k_off, mid);
+                cmds[nc++] = q4_linear_cmd(m, 1u, st->off_norm, &lw->attn_v_proj, attn_v_off, mid);
+
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+                cmds[nc].opcode = HEXREX_OP_GQA_ATTN_HVX;
+                cmds[nc].flags = mid | HEXREX_FLAG_KV_F32;
+                cmds[nc].m = 1u;
+                cmds[nc].aux0 = pos;
+                cmds[nc].aux1 = pos;
+                cmds[nc].a_va = st->off_gqa_desc[l];
+                nc++;
+
+                cmds[nc++] = q4_linear_cmd(m, 1u, st->off_attn_out, &lw->attn_o_proj, st->off_y, mid);
+            }
+
+            cmds[nc++] =
+                q4_mhc_cmd(1u, 1u, S, H, st->off_streams, st->off_mhc_op_scat[l], st->off_y, st->off_streams_tmp, mid);
+            cmds[nc++] = q4_mhc_cmd(0u, 1u, S, H, st->off_streams, st->off_mhc_moe_pre[l], st->off_u, 0u, mid);
+            cmds[nc] = q4_rmsnorm_cmd(m, 1u, H, st->off_u, lw->post_attn_norm, st->off_norm, m->norm_eps,
+                                      need_norm_host ? HEXREX_FLAG_SKIP_CACHE_INVAL : mid);
+            if (need_norm_host) cmds[nc].sync_out_bytes = H * (uint32_t)sizeof(float);
+            nc++;
+            cmds[nc] = q4_linear_cmd(m, 1u, st->off_norm, &lw->router_w, st->off_router, HEXREX_FLAG_SKIP_CACHE_INVAL);
+            cmds[nc].sync_out_bytes = m->num_experts * (uint32_t)sizeof(float);
+            nc++;
+
+            if (!sub_b_dsp) {
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+                cmds[nc].opcode = HEXREX_OP_NOP;
+                cmds[nc].flags = HEXREX_FLAG_SKIP_CACHE_INVAL;
+                cmds[nc].c_va = st->off_streams;
+                cmds[nc].sync_out_bytes = S * H * (uint32_t)sizeof(float);
+                nc++;
+            }
+
+            rc = hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, nc);
+            if (rc != HEXREX_OK) return rc;
+            streams_on_dsp = sub_b_dsp;
+        } else {
+            /* Standard Host CPU Sublayer A + Router path */
+            if (streams_on_dsp) {
+                hexrex_cmd_t fcmd;
+                memset(&fcmd, 0, sizeof(fcmd));
+                fcmd.opcode = HEXREX_OP_NOP;
+                fcmd.flags = HEXREX_FLAG_SKIP_CACHE_INVAL;
+                fcmd.c_va = st->off_streams;
+                fcmd.sync_out_bytes = S * H * (uint32_t)sizeof(float);
+                rc = hexrex_sess_ring_exec_batch(m->dsp, &fcmd, NULL, 1u);
+                if (rc != HEXREX_OK) return rc;
+                streams_on_dsp = false;
+            }
+            float h_pre[QWEN4_MAX_HC_STREAMS], h_post[QWEN4_MAX_HC_STREAMS];
+            float h_res[QWEN4_MAX_HC_STREAMS * QWEN4_MAX_HC_STREAMS];
+            mhc_compute_weights(S, lw->mhc_op_pre, lw->mhc_op_post, lw->mhc_op_res, h_pre, h_post, h_res);
+            mhc_aggregate(S, H, st->buf_streams, h_pre, st->buf_u);
+
+            if (have_engram_vec && lw->has_engram) {
                 hexrex_linear_f32(m->dsp, st->buf_engram_raw, &lw->engram_k_proj, st->buf_engram_k, 1u);
                 hexrex_linear_f32(m->dsp, st->buf_engram_raw, &lw->engram_v_proj, st->buf_engram_v, 1u);
                 hexrex_rmsnorm_f32(st->buf_engram_k, st->buf_engram_k, lw->engram_k_norm, H, m->norm_eps);
                 hexrex_rmsnorm_f32(st->buf_norm, st->buf_u, lw->engram_h_norm, H, m->norm_eps);
+                double dot = 0.0;
+                for (uint32_t d = 0; d < H; ++d) dot += (double)st->buf_norm[d] * (double)st->buf_engram_k[d];
+                float alpha = 1.0f / (1.0f + expf(-(float)(dot / sqrt((double)H))));
+                for (uint32_t d = 0; d < H; ++d) st->buf_u[d] += alpha * st->buf_engram_v[d];
             }
-            double dot = 0.0;
-            for (uint32_t d = 0; d < H; ++d) dot += (double)st->buf_norm[d] * (double)st->buf_engram_k[d];
-            float alpha = 1.0f / (1.0f + expf(-(float)(dot / sqrt((double)H))));
-            for (uint32_t d = 0; d < H; ++d) st->buf_u[d] += alpha * st->buf_engram_v[d];
-        }
 
-        if (ring_ok && lw->type == 0u && q4_tensor_ring_ok(&lw->gdn_in_qkv) && q4_tensor_ring_ok(&lw->gdn_in_z) &&
-            q4_tensor_ring_ok(&lw->gdn_in_ba) && q4_tensor_ring_ok(&lw->gdn_out_proj)) {
-            /* Fused 6-op Gated DeltaNet batch on Hexagon v81 6x HVX-128B (0 host round-trips!) */
-            hexrex_cmd_t cmds[6];
-            cmds[0] = q4_rmsnorm_cmd(m, 1u, H, st->off_u, lw->input_norm, st->off_norm, m->norm_eps,
-                                     HEXREX_FLAG_SKIP_CACHE_FLUSH);
-            cmds[0].sync_in_bytes = H * (uint32_t)sizeof(float);
-            cmds[1] = q4_linear_cmd(m, 1u, st->off_norm, &lw->gdn_in_qkv, st->off_qkv, mid);
-            cmds[2] = q4_linear_cmd(m, 1u, st->off_norm, &lw->gdn_in_z, st->off_z, mid);
-            cmds[3] = q4_linear_cmd(m, 1u, st->off_norm, &lw->gdn_in_ba, st->off_ba, mid);
-
-            memset(&cmds[4], 0, sizeof(cmds[4]));
-            cmds[4].opcode = HEXREX_OP_GDN_STEP_HVX;
-            cmds[4].flags = mid;
-            cmds[4].m = 1u;
-            cmds[4].a_va = st->off_gdn_desc[l];
-
-            cmds[5] = q4_linear_cmd(m, 1u, st->off_gdn_out, &lw->gdn_out_proj, st->off_y, HEXREX_FLAG_SKIP_CACHE_INVAL);
-            cmds[5].sync_out_bytes = H * (uint32_t)sizeof(float);
-
-            rc = hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, 6u);
-            if (rc != HEXREX_OK) return rc;
-        } else if (ring_ok && lw->type != 0u && q4_tensor_ring_ok(&lw->attn_q_proj) &&
-                   q4_tensor_ring_ok(&lw->attn_k_proj) && q4_tensor_ring_ok(&lw->attn_v_proj) &&
-                   q4_tensor_ring_ok(&lw->attn_o_proj)) {
-            /* Fused 6-op Full GQA Attention batch on Hexagon v81 6x HVX-128B (0 host round-trips!) */
-            hexrex_cmd_t cmds[6];
-            cmds[0] = q4_rmsnorm_cmd(m, 1u, H, st->off_u, lw->input_norm, st->off_norm, m->norm_eps,
-                                     HEXREX_FLAG_SKIP_CACHE_FLUSH);
-            cmds[0].sync_in_bytes = H * (uint32_t)sizeof(float);
-            cmds[1] = q4_linear_cmd(m, 1u, st->off_norm, &lw->attn_q_proj, st->off_qkv, mid);
-            cmds[2] = q4_linear_cmd(m, 1u, st->off_norm, &lw->attn_k_proj, attn_k_off, mid);
-            cmds[3] = q4_linear_cmd(m, 1u, st->off_norm, &lw->attn_v_proj, attn_v_off, mid);
-
-            memset(&cmds[4], 0, sizeof(cmds[4]));
-            cmds[4].opcode = HEXREX_OP_GQA_ATTN_HVX;
-            cmds[4].flags = mid | HEXREX_FLAG_KV_F32;
-            cmds[4].m = 1u;
-            cmds[4].aux0 = pos;
-            cmds[4].aux1 = pos;
-            cmds[4].a_va = st->off_gqa_desc[l];
-
-            cmds[5] = q4_linear_cmd(m, 1u, st->off_attn_out, &lw->attn_o_proj, st->off_y, HEXREX_FLAG_SKIP_CACHE_INVAL);
-            cmds[5].sync_out_bytes = H * (uint32_t)sizeof(float);
-
-            rc = hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, 6u);
-            if (rc != HEXREX_OK) return rc;
-        } else {
-            /* Standard Host CPU path */
             hexrex_rmsnorm_f32(st->buf_norm, st->buf_u, lw->input_norm, H, m->norm_eps);
 
             if (lw->type == 0u) {
@@ -1124,28 +1353,15 @@ static int qwen4_step_one(qwen4_model_t *m, qwen4_state_t *st, int32_t tok, floa
                 hexrex_linear_f32(m->dsp, st->buf_attn_out, &lw->attn_o_proj, st->buf_y, 1u);
                 if (scores != stack_scores) free(scores);
             }
-        }
 
-        mhc_scatter(S, H, st->buf_streams, st->buf_streams_tmp, h_res, h_post, st->buf_y);
-
-        /* ---- Sublayer B: mHC aggregate -> Top-K Sparse MoE (UFS + VTCM-fused) + Shared Expert ---- */
-        mhc_compute_weights(S, lw->mhc_moe_pre, lw->mhc_moe_post, lw->mhc_moe_res, h_pre, h_post, h_res);
-        mhc_aggregate(S, H, st->buf_streams, h_pre, st->buf_u);
-
-        if (ring_ok && q4_tensor_ring_ok(&lw->router_w)) {
-            hexrex_cmd_t rcmds[2];
-            rcmds[0] = q4_rmsnorm_cmd(m, 1u, H, st->off_u, lw->post_attn_norm, st->off_norm, m->norm_eps, 0u);
-            rcmds[0].sync_in_bytes = H * (uint32_t)sizeof(float);
-            rcmds[0].sync_out_bytes = H * (uint32_t)sizeof(float);
-            rcmds[1] = q4_linear_cmd(m, 1u, st->off_norm, &lw->router_w, st->off_router, HEXREX_FLAG_SKIP_CACHE_INVAL);
-            rcmds[1].sync_out_bytes = m->num_experts * (uint32_t)sizeof(float);
-            rc = hexrex_sess_ring_exec_batch(m->dsp, rcmds, NULL, 2u);
-            if (rc != HEXREX_OK) return rc;
-        } else {
+            mhc_scatter(S, H, st->buf_streams, st->buf_streams_tmp, h_res, h_post, st->buf_y);
+            mhc_compute_weights(S, lw->mhc_moe_pre, lw->mhc_moe_post, lw->mhc_moe_res, h_pre, h_post, h_res);
+            mhc_aggregate(S, H, st->buf_streams, h_pre, st->buf_u);
             hexrex_rmsnorm_f32(st->buf_norm, st->buf_u, lw->post_attn_norm, H, m->norm_eps);
             hexrex_linear_f32(m->dsp, st->buf_norm, &lw->router_w, st->buf_router, 1u);
         }
 
+        /* Host Top-K softmax routing (tiny: num_experts floats) */
         float rmax = st->buf_router[0];
         for (uint32_t e = 1u; e < m->num_experts; ++e)
             if (st->buf_router[e] > rmax) rmax = st->buf_router[e];
@@ -1180,30 +1396,66 @@ static int qwen4_step_one(qwen4_model_t *m, qwen4_state_t *st, int32_t tok, floa
         for (uint32_t k = 0; k < K; ++k) wsum += top_val[k];
         float inv_wsum = 1.0f / (wsum + 1e-12f);
 
-        double sg_dot = 0.0;
-        for (uint32_t d = 0; d < H; ++d) sg_dot += (double)st->buf_norm[d] * (double)lw->shared_gate_w[d];
-        float sh_gate = 1.0f / (1.0f + expf(-(float)sg_dot));
+        float sh_gate = 1.0f;
+        if (lw->has_shared_expert && lw->shared_gate_w != NULL) {
+            double sg_dot = 0.0;
+            for (uint32_t d = 0; d < H; ++d) sg_dot += (double)st->buf_norm[d] * (double)lw->shared_gate_w[d];
+            sh_gate = 1.0f / (1.0f + expf(-(float)sg_dot));
+        }
 
-        const bool shared_fused_ok = q4_tensor_ring_ok(&lw->shared_w1) && q4_tensor_ring_ok(&lw->shared_w3) &&
-                                     q4_tensor_ring_ok(&lw->shared_w2) &&
-                                     qwen4_moe_dtype_ring_ok(lw->shared_w1.desc->dtype);
-
-        if (ring_ok && shared_fused_ok) {
-            /* Stage Top-K active UFS experts into acts_arena and run ALL K+1 experts inside 8 MiB VTCM in ONE batch! */
+        if (sub_b_dsp) {
             const bool from_ufs = m->ufs_streaming && m->has_expert_cache;
-            if (from_ufs) {
+            const bool ufs_zero_copy = from_ufs && st->ufs_slot_bound && (m->expert_cache.num_slots >= K);
+            uint32_t pinned_slots[QWEN4_MAX_TOP_K];
+            uint64_t exp_offs[QWEN4_MAX_TOP_K];
+            uint64_t misses_before = from_ufs ? m->expert_cache.misses : 0u;
+
+            if (ufs_zero_copy) {
                 for (uint32_t k = 0u; k < K; ++k) {
-                    uint32_t e = top_idx[k];
-                    uint64_t off = lw->experts_desc->offset + (uint64_t)e * m->expert_slab_bytes;
+                    exp_offs[k] = lw->experts_desc->offset + (uint64_t)top_idx[k] * m->expert_slab_bytes;
+                }
+                rc = hexrex_ufs_cache_pin_batch(&m->expert_cache, l, top_idx, exp_offs, K, pinned_slots, NULL);
+                if (rc != HEXREX_OK) return rc;
+            } else if (from_ufs) {
+                for (uint32_t k = 0u; k < K; ++k) {
+                    uint64_t off = lw->experts_desc->offset + (uint64_t)top_idx[k] * m->expert_slab_bytes;
                     uint8_t *dst_slab = st->buf_expert_slab + (size_t)k * (size_t)st->expert_slab_stride;
-                    rc = hexrex_ufs_cache_read_copy(&m->expert_cache, l, e, off, dst_slab);
+                    rc = hexrex_ufs_cache_read_copy(&m->expert_cache, l, top_idx[k], off, dst_slab);
                     if (rc != HEXREX_OK) return rc;
                 }
             }
 
-            hexrex_cmd_t mcmds[QWEN4_MAX_TOP_K + 2u];
+            hexrex_cmd_t mcmds[2u * QWEN4_MAX_TOP_K + 6u];
             uint32_t mc = 0u;
-            if (from_ufs) {
+
+            if (!sub_a_dsp) {
+                /* Sublayer A ran on CPU: invalidate buf_norm & buf_streams on DSP */
+                memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
+                mcmds[mc].opcode = HEXREX_OP_NOP;
+                mcmds[mc].flags = HEXREX_FLAG_SKIP_CACHE_FLUSH;
+                mcmds[mc].a_va = st->off_norm;
+                mcmds[mc].sync_in_bytes = H * (uint32_t)sizeof(float);
+                mc++;
+                memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
+                mcmds[mc].opcode = HEXREX_OP_NOP;
+                mcmds[mc].flags = HEXREX_FLAG_SKIP_CACHE_FLUSH;
+                mcmds[mc].a_va = st->off_streams;
+                mcmds[mc].sync_in_bytes = S * H * (uint32_t)sizeof(float);
+                mc++;
+            }
+
+            if (ufs_zero_copy) {
+                if (m->expert_cache.misses > misses_before) {
+                    for (uint32_t k = 0u; k < K; ++k) {
+                        memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
+                        mcmds[mc].opcode = HEXREX_OP_NOP;
+                        mcmds[mc].flags = HEXREX_FLAG_ARENA_SLOTS(0u, QWEN4_UFS_ARENA_SLOT) | mid;
+                        mcmds[mc].b_va = (uint64_t)pinned_slots[k] * (uint64_t)m->expert_cache.slot_stride;
+                        mcmds[mc].aux0 = (uint32_t)m->expert_slab_bytes;
+                        mc++;
+                    }
+                }
+            } else if (from_ufs) {
                 memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
                 mcmds[mc].opcode = HEXREX_OP_NOP;
                 mcmds[mc].flags = HEXREX_FLAG_SKIP_CACHE_FLUSH;
@@ -1213,13 +1465,16 @@ static int qwen4_step_one(qwen4_model_t *m, qwen4_state_t *st, int32_t tok, floa
             }
 
             const uint32_t exp_dtype_f = qwen4_moe_dtype_flag(m->expert_dtype);
-            const uint32_t exp_loc_f = from_ufs ? HEXREX_FLAG_WEIGHTS_IN_ACTS : 0u;
+            const uint32_t exp_loc_f = ufs_zero_copy ? HEXREX_FLAG_ARENA_SLOTS(0u, QWEN4_UFS_ARENA_SLOT)
+                                                     : (from_ufs ? HEXREX_FLAG_WEIGHTS_IN_ACTS : 0u);
             const uint64_t mmap_base_off = from_ufs ? 0u : q4_w_off(m, lw->experts_mmap);
 
             for (uint32_t k = 0u; k < K; ++k) {
                 uint32_t e = top_idx[k];
-                uint64_t base_off = from_ufs ? (st->off_expert_slabs + (uint64_t)k * st->expert_slab_stride)
-                                             : (mmap_base_off + (uint64_t)e * m->expert_slab_bytes);
+                uint64_t base_off = ufs_zero_copy
+                                        ? ((uint64_t)pinned_slots[k] * (uint64_t)m->expert_cache.slot_stride)
+                                        : (from_ufs ? (st->off_expert_slabs + (uint64_t)k * st->expert_slab_stride)
+                                                    : (mmap_base_off + (uint64_t)e * m->expert_slab_bytes));
                 memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
                 mcmds[mc].opcode = HEXREX_OP_MOE_VTCM_FUSED;
                 mcmds[mc].flags = mid | exp_dtype_f | exp_loc_f | ((k == 0u) ? HEXREX_FLAG_ZERO_ACCUM : 0u);
@@ -1236,57 +1491,82 @@ static int qwen4_step_one(qwen4_model_t *m, qwen4_state_t *st, int32_t tok, floa
                 st->experts_executed++;
             }
 
-            /* Gated shared expert accumulated directly into buf_y inside the exact same VTCM batch! */
-            const uint32_t sh_dtype_f = qwen4_moe_dtype_flag(lw->shared_w1.desc->dtype);
-            memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
-            mcmds[mc].opcode = HEXREX_OP_MOE_VTCM_FUSED;
-            mcmds[mc].flags = HEXREX_FLAG_SKIP_CACHE_INVAL | sh_dtype_f;
-            mcmds[mc].m = 1u;
-            mcmds[mc].k = H;
-            mcmds[mc].n = m->moe_inter;
-            mcmds[mc].a_va = st->off_norm;
-            mcmds[mc].b_va = q4_w_off(m, lw->shared_w1.data);
-            mcmds[mc].d_va = q4_w_off(m, lw->shared_w3.data);
-            mcmds[mc].e_va = q4_w_off(m, lw->shared_w2.data);
-            mcmds[mc].c_va = st->off_y;
-            mcmds[mc].fparam0 = sh_gate;
-            mcmds[mc].sync_out_bytes = H * (uint32_t)sizeof(float);
-            mc++;
+            if (lw->has_shared_expert) {
+                const uint32_t sh_dtype_f = qwen4_moe_dtype_flag(lw->shared_w1.desc->dtype);
+                memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
+                mcmds[mc].opcode = HEXREX_OP_MOE_VTCM_FUSED;
+                mcmds[mc].flags = mid | sh_dtype_f;
+                mcmds[mc].m = 1u;
+                mcmds[mc].k = H;
+                mcmds[mc].n = m->moe_inter;
+                mcmds[mc].a_va = st->off_norm;
+                mcmds[mc].b_va = q4_w_off(m, lw->shared_w1.data);
+                mcmds[mc].d_va = q4_w_off(m, lw->shared_w3.data);
+                mcmds[mc].e_va = q4_w_off(m, lw->shared_w2.data);
+                mcmds[mc].c_va = st->off_y;
+                mcmds[mc].fparam0 = sh_gate;
+                mc++;
+            }
+
+            /* Fused mHC scatter on DSP: keeps buf_streams resident across layers! */
+            mcmds[mc++] =
+                q4_mhc_cmd(1u, 1u, S, H, st->off_streams, st->off_mhc_moe_scat[l], st->off_y, st->off_streams_tmp, mid);
+
+            if (l + 1u == m->num_layers && (out_logits || out_topk)) {
+                memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
+                mcmds[mc].opcode = HEXREX_OP_NOP;
+                mcmds[mc].flags = HEXREX_FLAG_SKIP_CACHE_INVAL;
+                mcmds[mc].c_va = st->off_streams;
+                mcmds[mc].sync_out_bytes = S * H * (uint32_t)sizeof(float);
+                mc++;
+            }
 
             rc = hexrex_sess_ring_exec_batch(m->dsp, mcmds, NULL, mc);
+            if (ufs_zero_copy) hexrex_ufs_cache_unpin_batch(&m->expert_cache, pinned_slots, K);
             if (rc != HEXREX_OK) return rc;
+            streams_on_dsp = !(l + 1u == m->num_layers && (out_logits || out_topk));
         } else {
             memset(st->buf_moe_acc, 0, (size_t)H * sizeof(float));
             for (uint32_t k = 0; k < K; ++k) {
                 uint32_t e = top_idx[k];
                 float w = top_val[k] * inv_wsum;
                 const uint8_t *slab_ptr = NULL;
+                uint32_t pslot = 0u;
+                bool pinned = false;
                 if (m->ufs_streaming && m->has_expert_cache) {
                     uint64_t off = lw->experts_desc->offset + (uint64_t)e * m->expert_slab_bytes;
-                    rc = hexrex_ufs_cache_read_copy(&m->expert_cache, l, e, off, st->buf_expert_slab);
+                    rc = hexrex_ufs_cache_pin_slot(&m->expert_cache, l, e, off, &pslot, &slab_ptr);
                     if (rc != HEXREX_OK) return rc;
-                    slab_ptr = st->buf_expert_slab;
+                    pinned = true;
                 } else {
                     slab_ptr = lw->experts_mmap + (size_t)e * m->expert_slab_bytes;
                 }
                 run_expert_slab(m, slab_ptr, st->buf_norm, st->buf_moe_h1, st->buf_moe_h3, st->buf_moe_out);
+                if (pinned) hexrex_ufs_cache_unpin_slot(&m->expert_cache, pslot);
                 for (uint32_t d = 0; d < H; ++d) st->buf_moe_acc[d] += w * st->buf_moe_out[d];
                 st->experts_executed++;
             }
 
-            /* Gated shared expert */
-            hexrex_linear_f32(m->dsp, st->buf_norm, &lw->shared_w1, st->buf_moe_h1, 1u);
-            hexrex_linear_f32(m->dsp, st->buf_norm, &lw->shared_w3, st->buf_moe_h3, 1u);
-            for (uint32_t i = 0; i < m->moe_inter; ++i) {
-                st->buf_moe_h1[i] = hexrex_silu_f32(st->buf_moe_h1[i]) * st->buf_moe_h3[i];
+            if (lw->has_shared_expert) {
+                hexrex_linear_f32(m->dsp, st->buf_norm, &lw->shared_w1, st->buf_moe_h1, 1u);
+                hexrex_linear_f32(m->dsp, st->buf_norm, &lw->shared_w3, st->buf_moe_h3, 1u);
+                for (uint32_t i = 0; i < m->moe_inter; ++i) {
+                    st->buf_moe_h1[i] = hexrex_silu_f32(st->buf_moe_h1[i]) * st->buf_moe_h3[i];
+                }
+                hexrex_linear_f32(m->dsp, st->buf_moe_h1, &lw->shared_w2, st->buf_moe_out, 1u);
+                for (uint32_t d = 0; d < H; ++d) {
+                    st->buf_y[d] = st->buf_moe_acc[d] + sh_gate * st->buf_moe_out[d];
+                }
+            } else {
+                memcpy(st->buf_y, st->buf_moe_acc, (size_t)H * sizeof(float));
             }
-            hexrex_linear_f32(m->dsp, st->buf_moe_h1, &lw->shared_w2, st->buf_moe_out, 1u);
-            for (uint32_t d = 0; d < H; ++d) {
-                st->buf_y[d] = st->buf_moe_acc[d] + sh_gate * st->buf_moe_out[d];
-            }
-        }
 
-        mhc_scatter(S, H, st->buf_streams, st->buf_streams_tmp, h_res, h_post, st->buf_y);
+            float h_pre[QWEN4_MAX_HC_STREAMS], h_post[QWEN4_MAX_HC_STREAMS];
+            float h_res[QWEN4_MAX_HC_STREAMS * QWEN4_MAX_HC_STREAMS];
+            mhc_compute_weights(S, lw->mhc_moe_pre, lw->mhc_moe_post, lw->mhc_moe_res, h_pre, h_post, h_res);
+            mhc_scatter(S, H, st->buf_streams, st->buf_streams_tmp, h_res, h_post, st->buf_y);
+            streams_on_dsp = false;
+        }
     }
 
     st->prev_tok[0] = st->prev_tok[1];
@@ -1302,10 +1582,12 @@ static int qwen4_step_one(qwen4_model_t *m, qwen4_state_t *st, int32_t tok, floa
 
 /* ============================================================================
  * Batched Prefill Chunk Engine (2 <= C <= 32):
- *   - Batched HMX M=C linear projections (QKV, Z, BA, Out, Router, Shared Expert)
- *   - Live HEXREX_OP_GDN_HMX_CHUNK when C==32 & gdn_head_dim==128 on DSP ring
- *   - Unique-Expert Token Grouping for MoE (stages each shared active expert ONCE per chunk!)
- *   - NPU-resident final LM head (Top-K or full logits)
+ *   - Fused DSP Sublayer A: mHC + Engram + RMSNorm + Batched HMX M=C linear projections
+ *     + Internal WY-HMX Chunk-32 Gated DeltaNet (6.40x faster, 0 host round-trips!)
+ *     + mHC scatter/agg + PostNorm + Router in ONE DSP ring batch!
+ *   - Parallel QD=N Zero-Copy UFS Arena Slot 2 pinning + HEXREX_OP_MOE_BATCH_HMX
+ *     (reads each shared expert's weights ONCE across all cnt routed tokens on HMX 32x32!)
+ *   - Batched M=C Optional Shared Expert + Fused DSP mHC scatter
  * ============================================================================ */
 static int qwen4_prefill_chunk(qwen4_model_t *m, qwen4_state_t *st, const int32_t *tokens, uint32_t C,
                                float *out_logits, hexrex_topk_row_t *out_topk, uint32_t k_top) {
@@ -1383,35 +1665,117 @@ static int qwen4_prefill_chunk(qwen4_model_t *m, qwen4_state_t *st, const int32_
         st->needs_full_inval = false;
     }
 
+    bool streams_on_dsp = false;
+    bool engram_synced = false;
+
     for (uint32_t l = 0u; l < m->num_layers; ++l) {
         const qwen4_layer_w_t *lw = &m->layers[l];
-        float h_pre[QWEN4_MAX_HC_STREAMS], h_post[QWEN4_MAX_HC_STREAMS];
-        float h_res[QWEN4_MAX_HC_STREAMS * QWEN4_MAX_HC_STREAMS];
+        const bool sub_a_dsp = q4_sublayer_a_ring_ok(lw, ring_ok, have_engram_vec);
+        const bool sub_b_dsp = q4_sublayer_b_ring_ok(lw, ring_ok);
+        const bool need_norm_host = !sub_b_dsp || (lw->has_shared_expert && lw->shared_gate_w != NULL);
 
-        /* ---- Sublayer A: mHC aggregate -> Batched GDN (HMX Chunk-32 / HVX) or Full GQA ---- */
-        mhc_compute_weights(S, lw->mhc_op_pre, lw->mhc_op_post, lw->mhc_op_res, h_pre, h_post, h_res);
-        for (uint32_t r = 0u; r < C; ++r) {
-            mhc_aggregate(S, H, st->buf_streams + (size_t)r * S * H, h_pre, st->buf_u + (size_t)r * H);
-        }
+        if (sub_a_dsp) {
+            /* Fused Sublayer A + mHC + Engram + GDN(WY-HMX chunk-32)/GQA + mHC + Router in ONE batch! */
+            hexrex_cmd_t cmds[20];
+            uint32_t nc = 0u;
 
-        if (have_engram_vec && lw->has_engram) {
-            if (ring_ok && q4_tensor_ring_ok(&lw->engram_k_proj) && q4_tensor_ring_ok(&lw->engram_v_proj)) {
-                hexrex_cmd_t ecmds[4];
-                ecmds[0] = q4_linear_cmd(m, C, st->off_engram_raw, &lw->engram_k_proj, st->off_engram_k,
-                                         HEXREX_FLAG_SKIP_CACHE_FLUSH);
-                ecmds[0].sync_in_bytes = C * H * (uint32_t)sizeof(float);
-                ecmds[1] = q4_linear_cmd(m, C, st->off_engram_raw, &lw->engram_v_proj, st->off_engram_v,
-                                         HEXREX_FLAG_SKIP_CACHE_INVAL);
-                ecmds[1].sync_out_bytes = C * H * (uint32_t)sizeof(float);
-                ecmds[2] = q4_rmsnorm_cmd(m, C, H, st->off_engram_k, lw->engram_k_norm, st->off_engram_k, m->norm_eps,
-                                          HEXREX_FLAG_SKIP_CACHE_INVAL);
-                ecmds[2].sync_out_bytes = C * H * (uint32_t)sizeof(float);
-                ecmds[3] = q4_rmsnorm_cmd(m, C, H, st->off_u, lw->engram_h_norm, st->off_norm, m->norm_eps, 0u);
-                ecmds[3].sync_in_bytes = C * H * (uint32_t)sizeof(float);
-                ecmds[3].sync_out_bytes = C * H * (uint32_t)sizeof(float);
-                rc = hexrex_sess_ring_exec_batch(m->dsp, ecmds, NULL, 4u);
-                if (rc != HEXREX_OK) return rc;
+            uint32_t f_in = streams_on_dsp ? mid : HEXREX_FLAG_SKIP_CACHE_FLUSH;
+            cmds[nc] = q4_mhc_cmd(0u, C, S, H, st->off_streams, st->off_mhc_op_pre[l], st->off_u, 0u, f_in);
+            if (!streams_on_dsp) cmds[nc].sync_in_bytes = C * S * H * (uint32_t)sizeof(float);
+            nc++;
+
+            if (have_engram_vec && lw->has_engram) {
+                uint32_t ef = engram_synced ? mid : HEXREX_FLAG_SKIP_CACHE_FLUSH;
+                cmds[nc] = q4_linear_cmd(m, C, st->off_engram_raw, &lw->engram_k_proj, st->off_engram_k, ef);
+                if (!engram_synced) cmds[nc].sync_in_bytes = C * H * (uint32_t)sizeof(float);
+                nc++;
+                engram_synced = true;
+                cmds[nc++] = q4_linear_cmd(m, C, st->off_engram_raw, &lw->engram_v_proj, st->off_engram_v, mid);
+                cmds[nc++] =
+                    q4_rmsnorm_cmd(m, C, H, st->off_engram_k, lw->engram_k_norm, st->off_engram_k, m->norm_eps, mid);
+                cmds[nc++] = q4_rmsnorm_cmd(m, C, H, st->off_u, lw->engram_h_norm, st->off_norm, m->norm_eps, mid);
+                cmds[nc++] = q4_engram_gate_cmd(C, H, st->off_norm, st->off_engram_k, st->off_engram_v, st->off_u, mid);
+            }
+
+            cmds[nc++] = q4_rmsnorm_cmd(m, C, H, st->off_u, lw->input_norm, st->off_norm, m->norm_eps, mid);
+
+            if (lw->type == 0u) {
+                cmds[nc++] = q4_linear_cmd(m, C, st->off_norm, &lw->gdn_in_qkv, st->off_qkv, mid);
+                cmds[nc++] = q4_linear_cmd(m, C, st->off_norm, &lw->gdn_in_z, st->off_z, mid);
+                cmds[nc++] = q4_linear_cmd(m, C, st->off_norm, &lw->gdn_in_ba, st->off_ba, mid);
+
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+                cmds[nc].opcode = HEXREX_OP_GDN_STEP_HVX;
+                cmds[nc].flags = mid;
+                cmds[nc].m = C;
+                cmds[nc].a_va = st->off_gdn_desc[l];
+                nc++;
+                if (C == QWEN4_PREFILL_CHUNK && m->gdn_head_dim == 128u) {
+                    st->gdn_hmx_chunks += m->gdn_val_heads;
+                }
+
+                cmds[nc++] = q4_linear_cmd(m, C, st->off_gdn_out, &lw->gdn_out_proj, st->off_y, mid);
             } else {
+                cmds[nc++] = q4_linear_cmd(m, C, st->off_norm, &lw->attn_q_proj, st->off_qkv, mid);
+                cmds[nc++] = q4_linear_cmd(m, C, st->off_norm, &lw->attn_k_proj, attn_k_off, mid);
+                cmds[nc++] = q4_linear_cmd(m, C, st->off_norm, &lw->attn_v_proj, attn_v_off, mid);
+
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+                cmds[nc].opcode = HEXREX_OP_GQA_ATTN_HVX;
+                cmds[nc].flags = mid | HEXREX_FLAG_KV_F32;
+                cmds[nc].m = C;
+                cmds[nc].aux0 = pos0 + C - 1u;
+                cmds[nc].aux1 = pos0;
+                cmds[nc].a_va = st->off_gqa_desc[l];
+                nc++;
+
+                cmds[nc++] = q4_linear_cmd(m, C, st->off_attn_out, &lw->attn_o_proj, st->off_y, mid);
+            }
+
+            cmds[nc++] =
+                q4_mhc_cmd(1u, C, S, H, st->off_streams, st->off_mhc_op_scat[l], st->off_y, st->off_streams_tmp, mid);
+            cmds[nc++] = q4_mhc_cmd(0u, C, S, H, st->off_streams, st->off_mhc_moe_pre[l], st->off_u, 0u, mid);
+            cmds[nc] = q4_rmsnorm_cmd(m, C, H, st->off_u, lw->post_attn_norm, st->off_norm, m->norm_eps,
+                                      need_norm_host ? HEXREX_FLAG_SKIP_CACHE_INVAL : mid);
+            if (need_norm_host) cmds[nc].sync_out_bytes = C * H * (uint32_t)sizeof(float);
+            nc++;
+            cmds[nc] = q4_linear_cmd(m, C, st->off_norm, &lw->router_w, st->off_router, HEXREX_FLAG_SKIP_CACHE_INVAL);
+            cmds[nc].sync_out_bytes = C * m->num_experts * (uint32_t)sizeof(float);
+            nc++;
+
+            if (!sub_b_dsp) {
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+                cmds[nc].opcode = HEXREX_OP_NOP;
+                cmds[nc].flags = HEXREX_FLAG_SKIP_CACHE_INVAL;
+                cmds[nc].c_va = st->off_streams;
+                cmds[nc].sync_out_bytes = C * S * H * (uint32_t)sizeof(float);
+                nc++;
+            }
+
+            rc = hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, nc);
+            if (rc != HEXREX_OK) return rc;
+            streams_on_dsp = sub_b_dsp;
+        } else {
+            /* Host CPU Batched M=C Sublayer A + Router path */
+            if (streams_on_dsp) {
+                hexrex_cmd_t fcmd;
+                memset(&fcmd, 0, sizeof(fcmd));
+                fcmd.opcode = HEXREX_OP_NOP;
+                fcmd.flags = HEXREX_FLAG_SKIP_CACHE_INVAL;
+                fcmd.c_va = st->off_streams;
+                fcmd.sync_out_bytes = C * S * H * (uint32_t)sizeof(float);
+                rc = hexrex_sess_ring_exec_batch(m->dsp, &fcmd, NULL, 1u);
+                if (rc != HEXREX_OK) return rc;
+                streams_on_dsp = false;
+            }
+            float h_pre[QWEN4_MAX_HC_STREAMS], h_post[QWEN4_MAX_HC_STREAMS];
+            float h_res[QWEN4_MAX_HC_STREAMS * QWEN4_MAX_HC_STREAMS];
+            mhc_compute_weights(S, lw->mhc_op_pre, lw->mhc_op_post, lw->mhc_op_res, h_pre, h_post, h_res);
+            for (uint32_t r = 0u; r < C; ++r) {
+                mhc_aggregate(S, H, st->buf_streams + (size_t)r * S * H, h_pre, st->buf_u + (size_t)r * H);
+            }
+
+            if (have_engram_vec && lw->has_engram) {
                 hexrex_linear_f32(m->dsp, st->buf_engram_raw, &lw->engram_k_proj, st->buf_engram_k, C);
                 hexrex_linear_f32(m->dsp, st->buf_engram_raw, &lw->engram_v_proj, st->buf_engram_v, C);
                 for (uint32_t r = 0u; r < C; ++r) {
@@ -1420,179 +1784,19 @@ static int qwen4_prefill_chunk(qwen4_model_t *m, qwen4_state_t *st, const int32_
                     hexrex_rmsnorm_f32(st->buf_norm + (size_t)r * H, st->buf_u + (size_t)r * H, lw->engram_h_norm, H,
                                        m->norm_eps);
                 }
-            }
-            const double inv_sqH = 1.0 / sqrt((double)H);
-            for (uint32_t r = 0u; r < C; ++r) {
-                const float *nr = st->buf_norm + (size_t)r * H;
-                const float *kr = st->buf_engram_k + (size_t)r * H;
-                const float *vr = st->buf_engram_v + (size_t)r * H;
-                float *ur = st->buf_u + (size_t)r * H;
-                double dot = 0.0;
-                for (uint32_t d = 0u; d < H; ++d) dot += (double)nr[d] * (double)kr[d];
-                float alpha = 1.0f / (1.0f + expf(-(float)(dot * inv_sqH)));
-                for (uint32_t d = 0u; d < H; ++d) ur[d] += alpha * vr[d];
-            }
-        }
-
-        const bool gdn_ring_ok = ring_ok && lw->type == 0u && q4_tensor_ring_ok(&lw->gdn_in_qkv) &&
-                                 q4_tensor_ring_ok(&lw->gdn_in_z) && q4_tensor_ring_ok(&lw->gdn_in_ba) &&
-                                 q4_tensor_ring_ok(&lw->gdn_out_proj);
-
-        if (gdn_ring_ok && C == QWEN4_PREFILL_CHUNK && m->gdn_head_dim == 128u) {
-            /* LIVE HMX CHUNK-32 GATED DELTANET PATH:
-             *   1. Batched M=32 HMX projections (in_qkv, in_z, in_ba)
-             *   2. Causal Conv-K + SiLU + L2 Q/K norm
-             *   3. Per-head HEXREX_OP_GDN_HMX_CHUNK (32x128 FP16 Q/K/V -> VTCM S[128x128] + out[32x128])
-             *   4. Gated RMSNorm + batched M=32 HMX out_proj */
-            hexrex_cmd_t pcmds[4];
-            pcmds[0] = q4_rmsnorm_cmd(m, C, H, st->off_u, lw->input_norm, st->off_norm, m->norm_eps,
-                                      HEXREX_FLAG_SKIP_CACHE_FLUSH);
-            pcmds[0].sync_in_bytes = C * H * (uint32_t)sizeof(float);
-            pcmds[1] = q4_linear_cmd(m, C, st->off_norm, &lw->gdn_in_qkv, st->off_qkv, HEXREX_FLAG_SKIP_CACHE_INVAL);
-            pcmds[1].sync_out_bytes = C * gdn_qkv * (uint32_t)sizeof(float);
-            pcmds[2] = q4_linear_cmd(m, C, st->off_norm, &lw->gdn_in_z, st->off_z, HEXREX_FLAG_SKIP_CACHE_INVAL);
-            pcmds[2].sync_out_bytes = C * val_dim * (uint32_t)sizeof(float);
-            pcmds[3] = q4_linear_cmd(m, C, st->off_norm, &lw->gdn_in_ba, st->off_ba, HEXREX_FLAG_SKIP_CACHE_INVAL);
-            pcmds[3].sync_out_bytes = C * m->gdn_val_heads * 2u * (uint32_t)sizeof(float);
-            rc = hexrex_sess_ring_exec_batch(m->dsp, pcmds, NULL, 4u);
-            if (rc != HEXREX_OK) return rc;
-
-            const uint32_t ck = m->gdn_conv_k;
-            const uint32_t cs = ck - 1u;
-            float *cstate = st->gdn_conv[l];
-            for (uint32_t r = 0u; r < C; ++r) {
-                float *qkv = st->buf_qkv + (size_t)r * gdn_qkv;
-                for (uint32_t c = 0u; c < gdn_qkv; ++c) {
-                    const float *wc = lw->gdn_conv_w + (size_t)c * ck;
-                    float raw = qkv[c];
-                    float acc = raw * wc[cs];
-                    for (uint32_t t = 0u; t < cs; ++t) acc += cstate[(size_t)t * gdn_qkv + c] * wc[t];
-                    for (uint32_t t = 0u; t + 1u < cs; ++t) {
-                        cstate[(size_t)t * gdn_qkv + c] = cstate[(size_t)(t + 1u) * gdn_qkv + c];
-                    }
-                    if (cs > 0u) cstate[(size_t)(cs - 1u) * gdn_qkv + c] = raw;
-                    qkv[c] = hexrex_silu_f32(acc);
-                }
-                float *q_all = qkv;
-                float *k_all = qkv + key_dim;
-                for (uint32_t kh = 0u; kh < m->gdn_key_heads; ++kh) {
-                    float *qh = q_all + (size_t)kh * 128u;
-                    float *k_vec = k_all + (size_t)kh * 128u;
-                    l2_normalize(qh, 128u);
-                    l2_normalize(k_vec, 128u);
-                    for (uint32_t d = 0u; d < 128u; ++d) qh[d] *= gdn_qsc;
+                const double inv_sqH = 1.0 / sqrt((double)H);
+                for (uint32_t r = 0u; r < C; ++r) {
+                    const float *nr = st->buf_norm + (size_t)r * H;
+                    const float *kr = st->buf_engram_k + (size_t)r * H;
+                    const float *vr = st->buf_engram_v + (size_t)r * H;
+                    float *ur = st->buf_u + (size_t)r * H;
+                    double dot = 0.0;
+                    for (uint32_t d = 0u; d < H; ++d) dot += (double)nr[d] * (double)kr[d];
+                    float alpha = 1.0f / (1.0f + expf(-(float)(dot * inv_sqH)));
+                    for (uint32_t d = 0u; d < H; ++d) ur[d] += alpha * vr[d];
                 }
             }
 
-            const uint32_t c32_in_bytes =
-                (uint32_t)((st->off_gdn_c32_so + 128ull * 128ull * sizeof(float)) - st->off_gdn_c32_q);
-            const uint32_t c32_out_bytes = (uint32_t)((128ull * 128ull + 32ull * 128ull) * sizeof(float));
-
-            for (uint32_t vh = 0u; vh < m->gdn_val_heads; ++vh) {
-                const uint32_t kh = vh / gdn_gqa;
-                for (uint32_t t = 0u; t < 32u; ++t) {
-                    const float *qkv = st->buf_qkv + (size_t)t * gdn_qkv;
-                    const float *qh = qkv + (size_t)kh * 128u;
-                    const float *kh_v = qkv + key_dim + (size_t)kh * 128u;
-                    const float *vh_v = qkv + 2u * key_dim + (size_t)vh * 128u;
-                    uint16_t *dq = st->buf_gdn_c32_q + (size_t)t * 128u;
-                    uint16_t *dk = st->buf_gdn_c32_k + (size_t)t * 128u;
-                    uint16_t *dv = st->buf_gdn_c32_v + (size_t)t * 128u;
-                    for (uint32_t d = 0u; d < 128u; ++d) {
-                        dq[d] = hexrex_f32_to_fp16(qh[d]);
-                        dk[d] = hexrex_f32_to_fp16(kh_v[d]);
-                        dv[d] = hexrex_f32_to_fp16(vh_v[d]);
-                    }
-                    const float *ba = st->buf_ba + (size_t)t * (2u * m->gdn_val_heads);
-                    float a_in = ba[m->gdn_val_heads + vh] + lw->gdn_dt_bias[vh];
-                    float softplus = (a_in > 20.0f) ? a_in : log1pf(expf(a_in));
-                    st->buf_gdn_c32_gb[t] = expf(-expf(lw->gdn_a_log[vh]) * softplus);
-                    st->buf_gdn_c32_gb[32u + t] = 1.0f / (1.0f + expf(-ba[vh]));
-                }
-                float *Sh = st->gdn_S[l] + (size_t)vh * 128u * 128u;
-                memcpy(st->buf_gdn_c32_so, Sh, 128u * 128u * sizeof(float));
-
-                hexrex_cmd_t hcmd;
-                memset(&hcmd, 0, sizeof(hcmd));
-                hcmd.opcode = HEXREX_OP_GDN_HMX_CHUNK;
-                hcmd.flags = 0u;
-                hcmd.m = 32u;
-                hcmd.n = 128u;
-                hcmd.k = 128u;
-                hcmd.a_va = st->off_gdn_c32_q;
-                hcmd.b_va = st->off_gdn_c32_k;
-                hcmd.d_va = st->off_gdn_c32_v;
-                hcmd.e_va = st->off_gdn_c32_gb;
-                hcmd.c_va = st->off_gdn_c32_so;
-                hcmd.sync_in_bytes = c32_in_bytes;
-                hcmd.sync_out_bytes = c32_out_bytes;
-                rc = hexrex_sess_ring_exec_batch(m->dsp, &hcmd, NULL, 1u);
-                if (rc != HEXREX_OK) return rc;
-                st->gdn_hmx_chunks++;
-
-                memcpy(Sh, st->buf_gdn_c32_so, 128u * 128u * sizeof(float));
-                const float *out_head = st->buf_gdn_c32_so + 128u * 128u;
-                for (uint32_t t = 0u; t < 32u; ++t) {
-                    float *o_vec = st->buf_gdn_out + (size_t)t * val_dim + (size_t)vh * 128u;
-                    const float *z_vec = st->buf_z + (size_t)t * val_dim + (size_t)vh * 128u;
-                    hexrex_rmsnorm_f32(o_vec, out_head + (size_t)t * 128u, lw->gdn_out_norm, 128u, m->norm_eps);
-                    for (uint32_t d = 0u; d < 128u; ++d) o_vec[d] *= hexrex_silu_f32(z_vec[d]);
-                }
-            }
-
-            hexrex_cmd_t ocmd = q4_linear_cmd(m, C, st->off_gdn_out, &lw->gdn_out_proj, st->off_y, 0u);
-            ocmd.sync_in_bytes = C * val_dim * (uint32_t)sizeof(float);
-            ocmd.sync_out_bytes = C * H * (uint32_t)sizeof(float);
-            rc = hexrex_sess_ring_exec_batch(m->dsp, &ocmd, NULL, 1u);
-            if (rc != HEXREX_OK) return rc;
-        } else if (gdn_ring_ok) {
-            /* Batched M=C 6-op Gated DeltaNet on DSP ring (0 host round-trips!) */
-            hexrex_cmd_t cmds[6];
-            cmds[0] = q4_rmsnorm_cmd(m, C, H, st->off_u, lw->input_norm, st->off_norm, m->norm_eps,
-                                     HEXREX_FLAG_SKIP_CACHE_FLUSH);
-            cmds[0].sync_in_bytes = C * H * (uint32_t)sizeof(float);
-            cmds[1] = q4_linear_cmd(m, C, st->off_norm, &lw->gdn_in_qkv, st->off_qkv, mid);
-            cmds[2] = q4_linear_cmd(m, C, st->off_norm, &lw->gdn_in_z, st->off_z, mid);
-            cmds[3] = q4_linear_cmd(m, C, st->off_norm, &lw->gdn_in_ba, st->off_ba, mid);
-
-            memset(&cmds[4], 0, sizeof(cmds[4]));
-            cmds[4].opcode = HEXREX_OP_GDN_STEP_HVX;
-            cmds[4].flags = mid;
-            cmds[4].m = C;
-            cmds[4].a_va = st->off_gdn_desc[l];
-
-            cmds[5] = q4_linear_cmd(m, C, st->off_gdn_out, &lw->gdn_out_proj, st->off_y, HEXREX_FLAG_SKIP_CACHE_INVAL);
-            cmds[5].sync_out_bytes = C * H * (uint32_t)sizeof(float);
-
-            rc = hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, 6u);
-            if (rc != HEXREX_OK) return rc;
-        } else if (ring_ok && lw->type != 0u && q4_tensor_ring_ok(&lw->attn_q_proj) &&
-                   q4_tensor_ring_ok(&lw->attn_k_proj) && q4_tensor_ring_ok(&lw->attn_v_proj) &&
-                   q4_tensor_ring_ok(&lw->attn_o_proj)) {
-            /* Batched M=C 6-op Full GQA Attention on DSP ring (0 host round-trips!) */
-            hexrex_cmd_t cmds[6];
-            cmds[0] = q4_rmsnorm_cmd(m, C, H, st->off_u, lw->input_norm, st->off_norm, m->norm_eps,
-                                     HEXREX_FLAG_SKIP_CACHE_FLUSH);
-            cmds[0].sync_in_bytes = C * H * (uint32_t)sizeof(float);
-            cmds[1] = q4_linear_cmd(m, C, st->off_norm, &lw->attn_q_proj, st->off_qkv, mid);
-            cmds[2] = q4_linear_cmd(m, C, st->off_norm, &lw->attn_k_proj, attn_k_off, mid);
-            cmds[3] = q4_linear_cmd(m, C, st->off_norm, &lw->attn_v_proj, attn_v_off, mid);
-
-            memset(&cmds[4], 0, sizeof(cmds[4]));
-            cmds[4].opcode = HEXREX_OP_GQA_ATTN_HVX;
-            cmds[4].flags = mid | HEXREX_FLAG_KV_F32;
-            cmds[4].m = C;
-            cmds[4].aux0 = pos0 + C - 1u;
-            cmds[4].aux1 = pos0;
-            cmds[4].a_va = st->off_gqa_desc[l];
-
-            cmds[5] = q4_linear_cmd(m, C, st->off_attn_out, &lw->attn_o_proj, st->off_y, HEXREX_FLAG_SKIP_CACHE_INVAL);
-            cmds[5].sync_out_bytes = C * H * (uint32_t)sizeof(float);
-
-            rc = hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, 6u);
-            if (rc != HEXREX_OK) return rc;
-        } else {
-            /* Host CPU Batched M=C path */
             for (uint32_t r = 0u; r < C; ++r) {
                 hexrex_rmsnorm_f32(st->buf_norm + (size_t)r * H, st->buf_u + (size_t)r * H, lw->input_norm, H,
                                    m->norm_eps);
@@ -1741,30 +1945,14 @@ static int qwen4_prefill_chunk(qwen4_model_t *m, qwen4_state_t *st, const int32_
                 hexrex_linear_f32(m->dsp, st->buf_attn_out, &lw->attn_o_proj, st->buf_y, C);
                 if (scores != stack_scores) free(scores);
             }
-        }
 
-        for (uint32_t r = 0u; r < C; ++r) {
-            mhc_scatter(S, H, st->buf_streams + (size_t)r * S * H, st->buf_streams_tmp, h_res, h_post,
-                        st->buf_y + (size_t)r * H);
-        }
-
-        /* ---- Sublayer B: Batched Router -> Unique-Expert Grouped MoE + Batched Shared Expert ---- */
-        mhc_compute_weights(S, lw->mhc_moe_pre, lw->mhc_moe_post, lw->mhc_moe_res, h_pre, h_post, h_res);
-        for (uint32_t r = 0u; r < C; ++r) {
-            mhc_aggregate(S, H, st->buf_streams + (size_t)r * S * H, h_pre, st->buf_u + (size_t)r * H);
-        }
-
-        if (ring_ok && q4_tensor_ring_ok(&lw->router_w)) {
-            hexrex_cmd_t rcmds[2];
-            rcmds[0] = q4_rmsnorm_cmd(m, C, H, st->off_u, lw->post_attn_norm, st->off_norm, m->norm_eps, 0u);
-            rcmds[0].sync_in_bytes = C * H * (uint32_t)sizeof(float);
-            rcmds[0].sync_out_bytes = C * H * (uint32_t)sizeof(float);
-            rcmds[1] = q4_linear_cmd(m, C, st->off_norm, &lw->router_w, st->off_router, HEXREX_FLAG_SKIP_CACHE_INVAL);
-            rcmds[1].sync_out_bytes = C * m->num_experts * (uint32_t)sizeof(float);
-            rc = hexrex_sess_ring_exec_batch(m->dsp, rcmds, NULL, 2u);
-            if (rc != HEXREX_OK) return rc;
-        } else {
             for (uint32_t r = 0u; r < C; ++r) {
+                mhc_scatter(S, H, st->buf_streams + (size_t)r * S * H, st->buf_streams_tmp, h_res, h_post,
+                            st->buf_y + (size_t)r * H);
+            }
+            mhc_compute_weights(S, lw->mhc_moe_pre, lw->mhc_moe_post, lw->mhc_moe_res, h_pre, h_post, h_res);
+            for (uint32_t r = 0u; r < C; ++r) {
+                mhc_aggregate(S, H, st->buf_streams + (size_t)r * S * H, h_pre, st->buf_u + (size_t)r * H);
                 hexrex_rmsnorm_f32(st->buf_norm + (size_t)r * H, st->buf_u + (size_t)r * H, lw->post_attn_norm, H,
                                    m->norm_eps);
             }
@@ -1838,41 +2026,87 @@ static int qwen4_prefill_chunk(qwen4_model_t *m, qwen4_state_t *st, const int32_
                 grp_head[g] = aidx;
             }
 
-            const float *nr = st->buf_norm + (size_t)r * H;
-            double sg_dot = 0.0;
-            for (uint32_t d = 0u; d < H; ++d) sg_dot += (double)nr[d] * (double)lw->shared_gate_w[d];
-            sh_gate[r] = 1.0f / (1.0f + expf(-(float)sg_dot));
+            if (lw->has_shared_expert && lw->shared_gate_w != NULL) {
+                const float *nr = st->buf_norm + (size_t)r * H;
+                double sg_dot = 0.0;
+                for (uint32_t d = 0u; d < H; ++d) sg_dot += (double)nr[d] * (double)lw->shared_gate_w[d];
+                sh_gate[r] = 1.0f / (1.0f + expf(-(float)sg_dot));
+            } else {
+                sh_gate[r] = 1.0f;
+            }
         }
 
-        const bool shared_ring_ok =
-            q4_tensor_ring_ok(&lw->shared_w1) && q4_tensor_ring_ok(&lw->shared_w3) && q4_tensor_ring_ok(&lw->shared_w2);
-
-        if (ring_ok && shared_ring_ok) {
+        if (sub_b_dsp) {
             const bool from_ufs = m->ufs_streaming && m->has_expert_cache;
+            const bool ufs_zero_copy = from_ufs && st->ufs_slot_bound && (m->expert_cache.num_slots > 0u);
+            uint32_t batch_cap = 64u;
+            if (ufs_zero_copy && m->expert_cache.num_slots < batch_cap) batch_cap = m->expert_cache.num_slots;
+            if (from_ufs && !ufs_zero_copy) batch_cap = QWEN4_MAX_TOP_K;
+
             const uint32_t exp_dtype_f = qwen4_moe_dtype_flag(m->expert_dtype);
-            const uint32_t exp_loc_f = from_ufs ? HEXREX_FLAG_WEIGHTS_IN_ACTS : 0u;
+            const uint32_t exp_loc_f = ufs_zero_copy ? HEXREX_FLAG_ARENA_SLOTS(0u, QWEN4_UFS_ARENA_SLOT)
+                                                     : (from_ufs ? HEXREX_FLAG_WEIGHTS_IN_ACTS : 0u);
             const uint64_t mmap_base_off = from_ufs ? 0u : q4_w_off(m, lw->experts_mmap);
             bool tok_written[QWEN4_PREFILL_CHUNK];
             memset(tok_written, 0, sizeof(tok_written));
 
-            hexrex_cmd_t mcmds[QWEN4_PREFILL_CHUNK * QWEN4_MAX_TOP_K + 2u];
-            for (uint32_t u0 = 0u; u0 < n_uniq; u0 += QWEN4_MAX_TOP_K) {
-                uint32_t b = n_uniq - u0;
-                if (b > QWEN4_MAX_TOP_K) b = QWEN4_MAX_TOP_K;
+            hexrex_cmd_t mcmds[136];
+            uint32_t pinned_slots[64];
+            uint64_t batch_offs[64];
+            bool synced_cpu_inputs = sub_a_dsp;
 
-                for (uint32_t bi = 0u; bi < b; ++bi) {
-                    uint32_t e = uniq_exp[u0 + bi];
-                    if (from_ufs) {
+            for (uint32_t u0 = 0u; u0 < n_uniq; u0 += batch_cap) {
+                uint32_t b = n_uniq - u0;
+                if (b > batch_cap) b = batch_cap;
+
+                uint64_t misses_before = from_ufs ? m->expert_cache.misses : 0u;
+                if (ufs_zero_copy) {
+                    for (uint32_t bi = 0u; bi < b; ++bi) {
+                        batch_offs[bi] = lw->experts_desc->offset + (uint64_t)uniq_exp[u0 + bi] * m->expert_slab_bytes;
+                    }
+                    rc = hexrex_ufs_cache_pin_batch(&m->expert_cache, l, uniq_exp + u0, batch_offs, b, pinned_slots,
+                                                    NULL);
+                    if (rc != HEXREX_OK) return rc;
+                } else if (from_ufs) {
+                    for (uint32_t bi = 0u; bi < b; ++bi) {
+                        uint32_t e = uniq_exp[u0 + bi];
                         uint64_t off = lw->experts_desc->offset + (uint64_t)e * m->expert_slab_bytes;
                         uint8_t *dst_slab = st->buf_expert_slab + (size_t)bi * (size_t)st->expert_slab_stride;
                         rc = hexrex_ufs_cache_read_copy(&m->expert_cache, l, e, off, dst_slab);
                         if (rc != HEXREX_OK) return rc;
                     }
-                    st->moe_grouped_fetches++;
                 }
+                st->moe_grouped_fetches += b;
 
                 uint32_t mc = 0u;
-                if (from_ufs) {
+                if (!synced_cpu_inputs) {
+                    memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
+                    mcmds[mc].opcode = HEXREX_OP_NOP;
+                    mcmds[mc].flags = HEXREX_FLAG_SKIP_CACHE_FLUSH;
+                    mcmds[mc].a_va = st->off_norm;
+                    mcmds[mc].sync_in_bytes = C * H * (uint32_t)sizeof(float);
+                    mc++;
+                    memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
+                    mcmds[mc].opcode = HEXREX_OP_NOP;
+                    mcmds[mc].flags = HEXREX_FLAG_SKIP_CACHE_FLUSH;
+                    mcmds[mc].a_va = st->off_streams;
+                    mcmds[mc].sync_in_bytes = C * S * H * (uint32_t)sizeof(float);
+                    mc++;
+                    synced_cpu_inputs = true;
+                }
+
+                if (ufs_zero_copy) {
+                    if (m->expert_cache.misses > misses_before) {
+                        for (uint32_t bi = 0u; bi < b; ++bi) {
+                            memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
+                            mcmds[mc].opcode = HEXREX_OP_NOP;
+                            mcmds[mc].flags = HEXREX_FLAG_ARENA_SLOTS(0u, QWEN4_UFS_ARENA_SLOT) | mid;
+                            mcmds[mc].b_va = (uint64_t)pinned_slots[bi] * (uint64_t)m->expert_cache.slot_stride;
+                            mcmds[mc].aux0 = (uint32_t)m->expert_slab_bytes;
+                            mc++;
+                        }
+                    }
+                } else if (from_ufs) {
                     memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
                     mcmds[mc].opcode = HEXREX_OP_NOP;
                     mcmds[mc].flags = HEXREX_FLAG_SKIP_CACHE_FLUSH;
@@ -1881,12 +2115,63 @@ static int qwen4_prefill_chunk(qwen4_model_t *m, qwen4_state_t *st, const int32_
                     mc++;
                 }
 
+                uint32_t n_descs = 0u;
+                uint32_t desc_inval_idx = mc;
+                /* Reserve optional NOP slot to invalidate batched descriptors written by host */
+                mc++;
+
                 for (uint32_t bi = 0u; bi < b; ++bi) {
                     uint32_t e = uniq_exp[u0 + bi];
-                    uint64_t base_off = from_ufs ? (st->off_expert_slabs + (uint64_t)bi * st->expert_slab_stride)
-                                                 : (mmap_base_off + (uint64_t)e * m->expert_slab_bytes);
+                    uint64_t base_off = ufs_zero_copy
+                                            ? ((uint64_t)pinned_slots[bi] * (uint64_t)m->expert_cache.slot_stride)
+                                            : (from_ufs ? (st->off_expert_slabs + (uint64_t)bi * st->expert_slab_stride)
+                                                        : (mmap_base_off + (uint64_t)e * m->expert_slab_bytes));
+
+                    uint32_t cnt = 0u;
+                    uint32_t toks[QWEN4_PREFILL_CHUNK];
+                    float wts[QWEN4_PREFILL_CHUNK];
                     for (uint16_t aidx = grp_head[u0 + bi]; aidx != 0xFFFFu; aidx = assign_next[aidx]) {
-                        uint32_t r = assign_tok[aidx];
+                        toks[cnt] = assign_tok[aidx];
+                        wts[cnt] = assign_w[aidx];
+                        cnt++;
+                    }
+                    st->experts_executed += cnt;
+
+                    if (cnt >= 2u) {
+                        hexrex_moe_batch_desc_t *desc = &st->buf_moe_batch_descs[n_descs];
+                        memset(desc, 0, sizeof(*desc));
+                        desc->x_all_off = st->off_norm;
+                        desc->y_all_off = st->off_y;
+                        desc->w_gate_off = base_off;
+                        desc->w_up_off = base_off + m->expert_w1_bytes;
+                        desc->w_down_off = base_off + m->expert_w1_bytes + m->expert_w3_bytes;
+                        desc->count = cnt;
+                        desc->h_dim = H;
+                        desc->i_dim = m->moe_inter;
+                        uint32_t zmask = 0u;
+                        for (uint32_t ri = 0u; ri < cnt; ++ri) {
+                            uint32_t r = toks[ri];
+                            desc->tok_idx[ri] = r;
+                            desc->weights[ri] = wts[ri];
+                            if (!tok_written[r]) {
+                                zmask |= (1u << ri);
+                                tok_written[r] = true;
+                            }
+                        }
+                        desc->zero_mask = zmask;
+
+                        memset(&mcmds[mc], 0, sizeof(mcmds[mc]));
+                        mcmds[mc].opcode = HEXREX_OP_MOE_BATCH_HMX;
+                        mcmds[mc].flags = mid | exp_dtype_f | exp_loc_f;
+                        mcmds[mc].m = cnt;
+                        mcmds[mc].k = H;
+                        mcmds[mc].n = m->moe_inter;
+                        mcmds[mc].a_va = st->off_moe_batch_descs + (uint64_t)n_descs * sizeof(hexrex_moe_batch_desc_t);
+                        mc++;
+                        n_descs++;
+                        st->moe_hmx_batches++;
+                    } else if (cnt == 1u) {
+                        uint32_t r = toks[0];
                         uint32_t zf = tok_written[r] ? 0u : HEXREX_FLAG_ZERO_ACCUM;
                         tok_written[r] = true;
 
@@ -1901,66 +2186,89 @@ static int qwen4_prefill_chunk(qwen4_model_t *m, qwen4_state_t *st, const int32_
                         mcmds[mc].d_va = base_off + m->expert_w1_bytes;
                         mcmds[mc].e_va = base_off + m->expert_w1_bytes + m->expert_w3_bytes;
                         mcmds[mc].c_va = st->off_y + (uint64_t)r * H * sizeof(float);
-                        mcmds[mc].fparam0 = assign_w[aidx];
+                        mcmds[mc].fparam0 = wts[0];
                         mc++;
-                        st->experts_executed++;
                     }
                 }
+
+                if (n_descs > 0u) {
+                    memset(&mcmds[desc_inval_idx], 0, sizeof(mcmds[desc_inval_idx]));
+                    mcmds[desc_inval_idx].opcode = HEXREX_OP_NOP;
+                    mcmds[desc_inval_idx].flags = HEXREX_FLAG_SKIP_CACHE_FLUSH;
+                    mcmds[desc_inval_idx].a_va = st->off_moe_batch_descs;
+                    mcmds[desc_inval_idx].sync_in_bytes = n_descs * (uint32_t)sizeof(hexrex_moe_batch_desc_t);
+                } else {
+                    memmove(&mcmds[desc_inval_idx], &mcmds[desc_inval_idx + 1u],
+                            (size_t)(mc - desc_inval_idx - 1u) * sizeof(hexrex_cmd_t));
+                    mc--;
+                }
+
                 if (mc > 0u) {
                     rc = hexrex_sess_ring_exec_batch(m->dsp, mcmds, NULL, mc);
-                    if (rc != HEXREX_OK) return rc;
+                }
+                if (ufs_zero_copy) hexrex_ufs_cache_unpin_batch(&m->expert_cache, pinned_slots, b);
+                if (rc != HEXREX_OK) return rc;
+            }
+
+            /* Optional Batched M=C Shared Expert on HMX + Fused DSP mHC scatter */
+            hexrex_cmd_t scmds[QWEN4_PREFILL_CHUNK + 8u];
+            uint32_t sc = 0u;
+            if (lw->has_shared_expert) {
+                scmds[sc++] = q4_linear_cmd(m, C, st->off_norm, &lw->shared_w1, st->off_moe_h1, mid);
+                scmds[sc++] = q4_linear_cmd(m, C, st->off_norm, &lw->shared_w3, st->off_moe_h3, mid);
+
+                memset(&scmds[sc], 0, sizeof(scmds[sc]));
+                scmds[sc].opcode = HEXREX_OP_SWIGLU_HVX;
+                scmds[sc].flags = mid;
+                scmds[sc].m = C;
+                scmds[sc].k = m->moe_inter;
+                scmds[sc].a_va = st->off_moe_h1;
+                scmds[sc].b_va = st->off_moe_h3;
+                scmds[sc].c_va = st->off_moe_h1;
+                sc++;
+
+                scmds[sc++] = q4_linear_cmd(m, C, st->off_moe_h1, &lw->shared_w2, st->off_moe_out, mid);
+
+                for (uint32_t r = 0u; r < C; ++r) {
+                    memset(&scmds[sc], 0, sizeof(scmds[sc]));
+                    scmds[sc].opcode = HEXREX_OP_RESIDUAL_ADD_HVX;
+                    scmds[sc].flags = mid | HEXREX_FLAG_SCALE_ADD;
+                    scmds[sc].m = 1u;
+                    scmds[sc].k = H;
+                    scmds[sc].a_va = st->off_moe_out + (uint64_t)r * H * sizeof(float);
+                    scmds[sc].c_va = st->off_y + (uint64_t)r * H * sizeof(float);
+                    scmds[sc].fparam0 = sh_gate[r];
+                    sc++;
                 }
             }
 
-            /* Batched M=C Shared Expert on HMX + per-row scaled residual accumulate into buf_y */
-            hexrex_cmd_t scmds[QWEN4_PREFILL_CHUNK + 6u];
-            uint32_t sc = 0u;
-            scmds[sc++] = q4_linear_cmd(m, C, st->off_norm, &lw->shared_w1, st->off_moe_h1, mid);
-            scmds[sc++] = q4_linear_cmd(m, C, st->off_norm, &lw->shared_w3, st->off_moe_h3, mid);
+            scmds[sc++] =
+                q4_mhc_cmd(1u, C, S, H, st->off_streams, st->off_mhc_moe_scat[l], st->off_y, st->off_streams_tmp, mid);
 
-            memset(&scmds[sc], 0, sizeof(scmds[sc]));
-            scmds[sc].opcode = HEXREX_OP_SWIGLU_HVX;
-            scmds[sc].flags = mid;
-            scmds[sc].m = C;
-            scmds[sc].k = m->moe_inter;
-            scmds[sc].a_va = st->off_moe_h1;
-            scmds[sc].b_va = st->off_moe_h3;
-            scmds[sc].c_va = st->off_moe_h1;
-            sc++;
-
-            scmds[sc++] = q4_linear_cmd(m, C, st->off_moe_h1, &lw->shared_w2, st->off_moe_out, mid);
-
-            for (uint32_t r = 0u; r < C; ++r) {
+            if (l + 1u == m->num_layers && (out_logits || out_topk)) {
                 memset(&scmds[sc], 0, sizeof(scmds[sc]));
-                scmds[sc].opcode = HEXREX_OP_RESIDUAL_ADD_HVX;
-                scmds[sc].flags = mid | HEXREX_FLAG_SCALE_ADD;
-                scmds[sc].m = 1u;
-                scmds[sc].k = H;
-                scmds[sc].a_va = st->off_moe_out + (uint64_t)r * H * sizeof(float);
-                scmds[sc].c_va = st->off_y + (uint64_t)r * H * sizeof(float);
-                scmds[sc].fparam0 = sh_gate[r];
+                scmds[sc].opcode = HEXREX_OP_NOP;
+                scmds[sc].flags = HEXREX_FLAG_SKIP_CACHE_INVAL;
+                scmds[sc].c_va = st->off_streams + (uint64_t)(C - 1u) * S * H * sizeof(float);
+                scmds[sc].sync_out_bytes = S * H * (uint32_t)sizeof(float);
                 sc++;
             }
 
-            memset(&scmds[sc], 0, sizeof(scmds[sc]));
-            scmds[sc].opcode = HEXREX_OP_NOP;
-            scmds[sc].flags = HEXREX_FLAG_SKIP_CACHE_INVAL;
-            scmds[sc].c_va = st->off_y;
-            scmds[sc].sync_out_bytes = C * H * (uint32_t)sizeof(float);
-            sc++;
-
             rc = hexrex_sess_ring_exec_batch(m->dsp, scmds, NULL, sc);
             if (rc != HEXREX_OK) return rc;
+            streams_on_dsp = !(l + 1u == m->num_layers && (out_logits || out_topk));
         } else {
             memset(st->buf_moe_acc, 0, (size_t)C * H * sizeof(float));
             for (uint32_t u = 0u; u < n_uniq; ++u) {
                 uint32_t e = uniq_exp[u];
                 const uint8_t *slab_ptr = NULL;
+                uint32_t pslot = 0u;
+                bool pinned = false;
                 if (m->ufs_streaming && m->has_expert_cache) {
                     uint64_t off = lw->experts_desc->offset + (uint64_t)e * m->expert_slab_bytes;
-                    rc = hexrex_ufs_cache_read_copy(&m->expert_cache, l, e, off, st->buf_expert_slab);
+                    rc = hexrex_ufs_cache_pin_slot(&m->expert_cache, l, e, off, &pslot, &slab_ptr);
                     if (rc != HEXREX_OK) return rc;
-                    slab_ptr = st->buf_expert_slab;
+                    pinned = true;
                 } else {
                     slab_ptr = lw->experts_mmap + (size_t)e * m->expert_slab_bytes;
                 }
@@ -1974,28 +2282,36 @@ static int qwen4_prefill_chunk(qwen4_model_t *m, qwen4_state_t *st, const int32_
                     for (uint32_t d = 0u; d < H; ++d) acc[d] += w * st->buf_moe_out[d];
                     st->experts_executed++;
                 }
+                if (pinned) hexrex_ufs_cache_unpin_slot(&m->expert_cache, pslot);
             }
 
-            /* Batched M=C Shared Expert on CPU */
-            hexrex_linear_f32(m->dsp, st->buf_norm, &lw->shared_w1, st->buf_moe_h1, C);
-            hexrex_linear_f32(m->dsp, st->buf_norm, &lw->shared_w3, st->buf_moe_h3, C);
-            const size_t total_inter = (size_t)C * m->moe_inter;
-            for (size_t i = 0u; i < total_inter; ++i) {
-                st->buf_moe_h1[i] = hexrex_silu_f32(st->buf_moe_h1[i]) * st->buf_moe_h3[i];
+            if (lw->has_shared_expert) {
+                hexrex_linear_f32(m->dsp, st->buf_norm, &lw->shared_w1, st->buf_moe_h1, C);
+                hexrex_linear_f32(m->dsp, st->buf_norm, &lw->shared_w3, st->buf_moe_h3, C);
+                const size_t total_inter = (size_t)C * m->moe_inter;
+                for (size_t i = 0u; i < total_inter; ++i) {
+                    st->buf_moe_h1[i] = hexrex_silu_f32(st->buf_moe_h1[i]) * st->buf_moe_h3[i];
+                }
+                hexrex_linear_f32(m->dsp, st->buf_moe_h1, &lw->shared_w2, st->buf_moe_out, C);
+                for (uint32_t r = 0u; r < C; ++r) {
+                    const float *acc = st->buf_moe_acc + (size_t)r * H;
+                    const float *sho = st->buf_moe_out + (size_t)r * H;
+                    float *yr = st->buf_y + (size_t)r * H;
+                    const float sg = sh_gate[r];
+                    for (uint32_t d = 0u; d < H; ++d) yr[d] = acc[d] + sg * sho[d];
+                }
+            } else {
+                memcpy(st->buf_y, st->buf_moe_acc, (size_t)C * H * sizeof(float));
             }
-            hexrex_linear_f32(m->dsp, st->buf_moe_h1, &lw->shared_w2, st->buf_moe_out, C);
+
+            float h_pre[QWEN4_MAX_HC_STREAMS], h_post[QWEN4_MAX_HC_STREAMS];
+            float h_res[QWEN4_MAX_HC_STREAMS * QWEN4_MAX_HC_STREAMS];
+            mhc_compute_weights(S, lw->mhc_moe_pre, lw->mhc_moe_post, lw->mhc_moe_res, h_pre, h_post, h_res);
             for (uint32_t r = 0u; r < C; ++r) {
-                const float *acc = st->buf_moe_acc + (size_t)r * H;
-                const float *sho = st->buf_moe_out + (size_t)r * H;
-                float *yr = st->buf_y + (size_t)r * H;
-                const float sg = sh_gate[r];
-                for (uint32_t d = 0u; d < H; ++d) yr[d] = acc[d] + sg * sho[d];
+                mhc_scatter(S, H, st->buf_streams + (size_t)r * S * H, st->buf_streams_tmp, h_res, h_post,
+                            st->buf_y + (size_t)r * H);
             }
-        }
-
-        for (uint32_t r = 0u; r < C; ++r) {
-            mhc_scatter(S, H, st->buf_streams + (size_t)r * S * H, st->buf_streams_tmp, h_res, h_post,
-                        st->buf_y + (size_t)r * H);
+            streams_on_dsp = false;
         }
     }
 

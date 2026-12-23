@@ -104,6 +104,50 @@ static inline void hexrex_hvx_unpack_hx4_tile_to_hmx_fp16(uint8_t *restrict vtcm
 }
 
 /* ============================================================================
+ * 1B. Pure HVX-128B HX4_V81 Unpack -> 1KB HMX int8 `weight.b` Crouton (HALF FP16!)
+ *   - 4 x 128B loads -> 8 x 128B stores (1024 B total!)
+ *   - Layout: dst[kq=0..7] holds [n=0:(w0,w1,w2,w3), ..., n=31:(w0,w1,w2,w3)] (int8)
+ *   - Multiplies q4 in [-8..+7] by per-channel rel_scale in [0..15] -> int8 [-120..+105]
+ *   - Simultaneously accumulates per-channel int32 w_sum[0..31] via 1-cycle vrmpyacc!
+ * ============================================================================ */
+static inline void hexrex_hvx_unpack_hx4_tile_to_hmx_i8(uint8_t *restrict vtcm_wgt_1kb,
+                                                        const hx4_v81_tile_t *restrict tile, HVX_Vector v_rq_quad,
+                                                        HVX_Vector *restrict v_wsum_io) {
+    const HVX_Vector v_mask0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    const HVX_Vector v_bias8 = Q6_V_vsplat_R(0x08080808);
+    const HVX_Vector v_ones = Q6_V_vsplat_R(0x01010101);
+    HVX_Vector *dst = (HVX_Vector *)vtcm_wgt_1kb;
+    HVX_Vector v_wsum = *v_wsum_io;
+
+#pragma nounroll
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        HVX_Vector v_qs = hexrex_vloadu(tile->qs + b * 128u);
+        HVX_Vector v_lo = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(v_qs, v_mask0f), v_bias8);
+        HVX_Vector v_hi = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_qs, 4), v_mask0f), v_bias8);
+
+        /* Interleave (k_even, k_odd) per channel n:
+         * lo(vp_b) = [kp0(64B) | kp1(64B)], hi(vp_b) = [kp2(64B) | kp3(64B)] */
+        HVX_VectorPair vp_b = Q6_W_vshuff_VVR(v_hi, v_lo, -1);
+
+        /* Interleave 16-bit pairs from kp0 & kp1 -> [n=0:(k0,k1,k2,k3), ..., n=31:(k0,k1,k2,k3)] */
+        HVX_Vector a0 = Q6_V_lo_W(vp_b);
+        HVX_Vector q_kq0 = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(a0, 64), a0, -2));
+        HVX_VectorPair p0 = Q6_Wh_vmpy_VbVb(q_kq0, v_rq_quad);
+        HVX_Vector w0 = Q6_Vb_vshuffe_VbVb(Q6_V_hi_W(p0), Q6_V_lo_W(p0));
+        dst[2u * b + 0u] = w0;
+        v_wsum = Q6_Vw_vrmpyacc_VwVbVb(v_wsum, w0, v_ones);
+
+        HVX_Vector a1 = Q6_V_hi_W(vp_b);
+        HVX_Vector q_kq1 = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(a1, 64), a1, -2));
+        HVX_VectorPair p1 = Q6_Wh_vmpy_VbVb(q_kq1, v_rq_quad);
+        HVX_Vector w1 = Q6_Vb_vshuffe_VbVb(Q6_V_hi_W(p1), Q6_V_lo_W(p1));
+        dst[2u * b + 1u] = w1;
+        v_wsum = Q6_Vw_vrmpyacc_VwVbVb(v_wsum, w1, v_ones);
+    }
+    *v_wsum_io = v_wsum;
+}
+
+/* ============================================================================
  * 2A. Ultra-Fast Pure HVX-128B GEMV for FP16 Activations (M=1..2 Decode):
  *   Computes 2 k-pairs (64 weights) per SINGLE Q6_Wqf32_vmpy_VhfVhf instruction!
  *   - 4 x 128B vmemu loads + 16 Q6_Wqf32_vmpy_VhfVhf = 1,024 MACs/tile
@@ -500,10 +544,8 @@ static inline float hexrex_dsp_expf(float x) {
     return p * s.f;
 }
 
-static inline float hexrex_dsp_log1p_expf(float x) {
-    if (x > 20.0f) return x;
-    if (x < -20.0f) return hexrex_dsp_expf(x);
-    float y = 1.0f + hexrex_dsp_expf(x);
+static inline float hexrex_dsp_logf(float y) {
+    if (y <= 0.0f) return -88.0f;
     union {
         float f;
         uint32_t u;
@@ -520,6 +562,12 @@ static inline float hexrex_dsp_log1p_expf(float x) {
     float t2 = t * t;
     float ln_m = 2.0f * t * (1.0f + t2 * (0.33333334f + t2 * (0.20000000f + t2 * 0.14285715f)));
     return (float)e * 0.6931471805599453f + ln_m;
+}
+
+static inline float hexrex_dsp_log1p_expf(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return hexrex_dsp_expf(x);
+    return hexrex_dsp_logf(1.0f + hexrex_dsp_expf(x));
 }
 
 static inline void hexrex_dsp_sincosf(float x, float *out_c, float *out_s) {
@@ -835,10 +883,23 @@ static inline void hexrex_hvx_unpack_hx2_tile_to_hmx_fp16(uint8_t *restrict vtcm
     }
 }
 
-/* Algebraically factored HX2_V81 M=1 HVX GEMV:
- *   acc[n] += scales[n] * sum_k(x[k] * q[k,n]) + mins[n] * sum_k(x[k]) */
-static inline HVX_Vector hexrex_hvx_gemv_hx2_tile_hf_sf(HVX_Vector v_acc_sf, const uint16_t *restrict x_k32_fp16,
-                                                        const hx2_v81_tile_t *restrict tile) {
+/* Pure HVX-128B fast horizontal max of 32 FP32 lanes (5 rotates + vmax = ~6 cycles!) */
+static inline float hexrex_hvx_reduce_max_sf_inline(HVX_Vector v_sf) {
+    v_sf = Q6_Vsf_vmax_VsfVsf(v_sf, Q6_V_vror_VR(v_sf, 64));
+    v_sf = Q6_Vsf_vmax_VsfVsf(v_sf, Q6_V_vror_VR(v_sf, 32));
+    v_sf = Q6_Vsf_vmax_VsfVsf(v_sf, Q6_V_vror_VR(v_sf, 16));
+    v_sf = Q6_Vsf_vmax_VsfVsf(v_sf, Q6_V_vror_VR(v_sf, 8));
+    v_sf = Q6_Vsf_vmax_VsfVsf(v_sf, Q6_V_vror_VR(v_sf, 4));
+    float partial[32] __attribute__((aligned(128)));
+    *(HVX_Vector *)partial = v_sf;
+    return partial[0];
+}
+
+/* Algebraically factored HX2_V81 M=1 HVX GEMV with hoisted precomputed sum_x (ZERO scalar loops!):
+ *   acc[n] += scales[n] * sum_k(x[k] * q[k,n]) + mins[n] * sum_x */
+static inline HVX_Vector hexrex_hvx_gemv_hx2_tile_hf_precomp_sf(HVX_Vector v_acc_sf,
+                                                                const uint16_t *restrict x_k32_fp16, float sum_x,
+                                                                const hx2_v81_tile_t *restrict tile) {
     const HVX_Vector v_one_hf = Q6_V_vsplat_R(0x3C003C00);
     const HVX_Vector v_mask3 = Q6_V_vsplat_R(0x03030303);
 
@@ -849,9 +910,6 @@ static inline HVX_Vector hexrex_hvx_gemv_hx2_tile_hf_sf(HVX_Vector v_acc_sf, con
     HVX_VectorPair v_sm_seq = Q6_W_vshuff_VVR(v_sm_od, v_sm_ev, -4);
     const HVX_Vector v_sc_sf = Q6_V_lo_W(v_sm_seq);
     const HVX_Vector v_mn_sf = Q6_V_hi_W(v_sm_seq);
-
-    float sum_x = 0.0f;
-    for (uint32_t k = 0u; k < 32u; ++k) sum_x += hexrex_fp16_to_f32(x_k32_fp16[k]);
     const HVX_Vector v_sum_x = hexrex_hvx_splat_f32(sum_x);
 
     HVX_Vector v_sum_q = Q6_V_vzero();
@@ -893,6 +951,13 @@ static inline HVX_Vector hexrex_hvx_gemv_hx2_tile_hf_sf(HVX_Vector v_acc_sf, con
     HVX_Vector v_term_mn = Q6_Vqf32_vmpy_VsfVsf(v_sum_x, v_mn_sf);
     HVX_Vector v_tot = Q6_Vqf32_vadd_Vqf32Vqf32(v_term_sc, v_term_mn);
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_tot, v_acc_sf));
+}
+
+static inline HVX_Vector hexrex_hvx_gemv_hx2_tile_hf_sf(HVX_Vector v_acc_sf, const uint16_t *restrict x_k32_fp16,
+                                                        const hx2_v81_tile_t *restrict tile) {
+    float sum_x = 0.0f;
+    for (uint32_t k = 0u; k < 32u; ++k) sum_x += hexrex_fp16_to_f32(x_k32_fp16[k]);
+    return hexrex_hvx_gemv_hx2_tile_hf_precomp_sf(v_acc_sf, x_k32_fp16, sum_x, tile);
 }
 
 #endif /* __hexagon__ */

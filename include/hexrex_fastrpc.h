@@ -37,10 +37,16 @@ bool hexrex_sess_is_ring_bound(const hexrex_dsp_session_t *sess);
 /* Total number of commands submitted via the SPSC ring on this session (for telemetry/tests). */
 uint64_t hexrex_sess_get_ring_ops(const hexrex_dsp_session_t *sess);
 
-/* Allocate DMA-BUF shared memory (rpcmem_alloc on Android, posix_memalign on Linux).
+/* Allocate DMA-BUF shared memory (rpcmem_alloc2 on Android, posix_memalign on Linux).
  * Enforces strict Unsigned PD DMA-BUF ceiling (HEXREX_DMABUF_CEILING = 2.80 GiB). */
 void *hexrex_sess_alloc_shared(hexrex_dsp_session_t *sess, size_t bytes, int *out_fd);
+void *hexrex_sess_alloc_uncached(hexrex_dsp_session_t *sess, size_t bytes, int *out_fd);
 void hexrex_sess_free_shared(hexrex_dsp_session_t *sess, void *ptr, size_t bytes);
+
+/* Explicit non-coherent DMA-BUF CPU cache sync (DMA_BUF_IOCTL_SYNC on Android/Linux).
+ * to_device=true flushes ARM64 CPU writes before DSP reads; to_device=false invalidates
+ * ARM64 CPU cache before reading DSP outputs. No-op when fd < 0 or loopback mode. */
+void hexrex_sess_sync_dmabuf(hexrex_dsp_session_t *sess, int fd, bool to_device);
 
 /* Bind contiguous weights + activations arenas into slot (0..HEXREX_MAX_ARENAS-1) on the
  * persistent CDSP SPSC ring worker (uses fastrpc_mmap(FASTRPC_MAP_FD) on Android CDSP so
@@ -66,6 +72,10 @@ int hexrex_sess_probe_hx4_matmul(hexrex_dsp_session_t *sess, const uint16_t *a_f
 int hexrex_sess_ring_exec(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmd, hexrex_cpl_t *cpl);
 int hexrex_sess_ring_exec_batch(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmds, hexrex_cpl_t *cpls,
                                 uint32_t count);
+
+/* Configure ring spin watchdog timeout in milliseconds (0 = default 15000 ms on CDSP). */
+void hexrex_sess_set_timeout_ms(hexrex_dsp_session_t *sess, uint32_t timeout_ms);
+uint32_t hexrex_sess_get_watchdog_timeouts(const hexrex_dsp_session_t *sess);
 
 /* Recover from a CDSP Subsystem Restart (SSR, e.g. AEE_ECONNRESET / 0x8000040d):
  * reopens the Unsigned PD CDSP session, restarts the SPSC ring worker, and

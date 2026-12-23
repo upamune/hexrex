@@ -810,6 +810,134 @@ static int test_lm_head_hx2_and_ssr_recovery(void) {
     return 0;
 }
 
+static int test_new_opcodes_slot2_and_watchdog(void) {
+    hexrex_dsp_session_t *sess = NULL;
+    if (hexrex_sess_open(&sess, true) != HEXREX_OK) return 1;
+    hexrex_sess_set_timeout_ms(sess, 5000u);
+
+    const uint32_t M = 8u, V = 128u, K = 64u;
+    const size_t w0_sz = 64u * 1024u, a0_sz = 64u * 1024u, w2_sz = 32u * 1024u;
+    int w0_fd = -1, a0_fd = -1, w2_fd = -1;
+    uint8_t *w0 = (uint8_t *)hexrex_sess_alloc_shared(sess, w0_sz, &w0_fd);
+    uint8_t *a0 = (uint8_t *)hexrex_sess_alloc_shared(sess, a0_sz, &a0_fd);
+    uint8_t *w2 = (uint8_t *)hexrex_sess_alloc_shared(sess, w2_sz, &w2_fd);
+    if (!w0 || !a0 || !w2) {
+        hexrex_sess_close(sess);
+        return 2;
+    }
+
+    /* Bind Slot 0 (weights+acts) AND weights-only Slot 2 (acts_base == NULL!) */
+    if (hexrex_sess_bind_arena(sess, 0u, w0, w0_fd, w0_sz, a0, a0_fd, a0_sz) != HEXREX_OK ||
+        hexrex_sess_bind_arena(sess, 2u, w2, w2_fd, w2_sz, NULL, -1, 0u) != HEXREX_OK ||
+        !hexrex_sess_is_arena_bound(sess, 2u)) {
+        hexrex_sess_free_shared(sess, w2, w2_sz);
+        hexrex_sess_free_shared(sess, a0, a0_sz);
+        hexrex_sess_free_shared(sess, w0, w0_sz);
+        hexrex_sess_close(sess);
+        return 3;
+    }
+
+    float w_f[128u * 64u], w_dq[128u * 64u], x_f[8u * 64u];
+    for (uint32_t i = 0u; i < V * K; ++i) w_f[i] = sinf((float)(i + 3u) * 0.11f) * 0.3f;
+    for (uint32_t i = 0u; i < M * K; ++i) x_f[i] = cosf((float)(i + 1u) * 0.23f) * 0.6f;
+
+    /* Put HX4 weights into weights-only Slot 2! */
+    hexrex_quantize_f32_to_hx4((hx4_v81_tile_t *)w2, w_f, V, K);
+    hexrex_dequant_hx4_to_f32(w_dq, (const hx4_v81_tile_t *)w2, V, K);
+
+    const uint64_t a_x = 0u, a_w8 = 4096u, a_tk16 = 12288u, a_lse = 16384u, a_tk64 = 20480u;
+    memcpy(a0 + a_x, x_f, sizeof(x_f));
+
+    hexrex_cmd_t cmds[4];
+    memset(cmds, 0, sizeof(cmds));
+    /* 0: Weight-arena D-cache invalidate NOP on Slot 2 (aux0 = w_bytes) */
+    cmds[0] =
+        (hexrex_cmd_t){.opcode = HEXREX_OP_NOP, .flags = HEXREX_FLAG_ARENA_SLOTS(0u, 2u), .aux0 = (uint32_t)w2_sz};
+    /* 1: W8A8 HMX matmul reading weights from Slot 2, acts from Slot 0 */
+    cmds[1] = (hexrex_cmd_t){.opcode = HEXREX_OP_MATMUL_W8A8_HMX,
+                             .flags = HEXREX_FLAG_ACT_F32 | HEXREX_FLAG_ARENA_SLOTS(0u, 2u),
+                             .m = M,
+                             .n = V,
+                             .k = K,
+                             .a_va = a_x,
+                             .b_va = 0u,
+                             .c_va = a_w8};
+    /* 2: LM_HEAD_TOPK + EXACT LSE reading weights from Slot 2 */
+    cmds[2] = (hexrex_cmd_t){.opcode = HEXREX_OP_LM_HEAD_TOPK_HVX,
+                             .flags = HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_WGT_HX4 | HEXREX_FLAG_LM_OUT_LSE |
+                                      HEXREX_FLAG_ARENA_SLOTS(0u, 2u),
+                             .m = M,
+                             .n = V,
+                             .k = K,
+                             .a_va = a_x,
+                             .b_va = 0u,
+                             .c_va = a_tk16,
+                             .d_va = a_lse,
+                             .aux0 = 16u};
+    /* 3: LM_HEAD_TOPK64 reading weights from Slot 2 */
+    cmds[3] = (hexrex_cmd_t){.opcode = HEXREX_OP_LM_HEAD_TOPK_HVX,
+                             .flags = HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_WGT_HX4 | HEXREX_FLAG_LM_TOPK64 |
+                                      HEXREX_FLAG_ARENA_SLOTS(0u, 2u),
+                             .m = M,
+                             .n = V,
+                             .k = K,
+                             .a_va = a_x,
+                             .b_va = 0u,
+                             .c_va = a_tk64,
+                             .aux0 = 64u};
+
+    int rc = hexrex_sess_ring_exec_batch(sess, cmds, NULL, 4u);
+    const float *got_w8 = (const float *)slab_cptr(a0, a_w8);
+    const hexrex_topk_row_t *tk16 = (const hexrex_topk_row_t *)slab_cptr(a0, a_tk16);
+    const float *got_lse = (const float *)slab_cptr(a0, a_lse);
+    const hexrex_topk64_row_t *tk64 = (const hexrex_topk64_row_t *)slab_cptr(a0, a_tk64);
+
+    float max_lse_err = 0.0f;
+    double dw8 = 0.0, naw = 0.0, nbw = 0.0;
+    bool top_ok = (rc == HEXREX_OK);
+    for (uint32_t m = 0u; m < M; ++m) {
+        float mx = -1e30f, row_s[128u];
+        for (uint32_t v = 0u; v < V; ++v) {
+            float ref = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) ref += x_f[m * K + k] * w_dq[v * K + k];
+            row_s[v] = ref;
+            if (ref > mx) mx = ref;
+            float g = got_w8[m * V + v];
+            dw8 += (double)g * ref;
+            naw += (double)g * g;
+            nbw += (double)ref * ref;
+        }
+        double sum_e = 0.0;
+        for (uint32_t v = 0u; v < V; ++v) sum_e += exp((double)(row_s[v] - mx));
+        float lse_ref = mx + (float)log(sum_e);
+        float le = fabsf(got_lse[m] - lse_ref);
+        if (le > max_lse_err) max_lse_err = le;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            if (tk64[m].ids[j] != tk16[m].ids[j]) top_ok = false;
+        }
+        for (uint32_t j = 1u; j < 64u; ++j) {
+            if (tk64[m].ids[j] < 0 || tk64[m].vals[j] > tk64[m].vals[j - 1u]) top_ok = false;
+        }
+    }
+    double cos_w8 = dw8 / (sqrt(naw) * sqrt(nbw) + 1e-12);
+
+    hexrex_sess_unbind_arena(sess, 2u);
+    hexrex_sess_unbind_arena(sess, 0u);
+    hexrex_sess_free_shared(sess, w2, w2_sz);
+    hexrex_sess_free_shared(sess, a0, a0_sz);
+    hexrex_sess_free_shared(sess, w0, w0_sz);
+    hexrex_sess_close(sess);
+
+    if (!top_ok || max_lse_err > 1e-3f || !(cos_w8 >= 0.9999)) {
+        fprintf(stderr, "[FAIL] Slot-2 + W8A8 + LSE + Top64 test failed: rc=%d top=%d lse_err=%.6f cos_w8=%.6f\n", rc,
+                (int)top_ok, max_lse_err, cos_w8);
+        return 4;
+    }
+    printf("[TEST_RING] Weights-only Slot 2 + W8A8_HMX (cos=%.6f) + LSE (err=%.6f) + Top64: PASS!\n", cos_w8,
+           max_lse_err);
+    return 0;
+}
+
 int main(void) {
     hexrex_ring_shm_t *shm = NULL;
     if (posix_memalign((void **)&shm, 128, sizeof(hexrex_ring_shm_t)) != 0) return 1;
@@ -879,5 +1007,8 @@ int main(void) {
 
     /* Test 5: Cross-slot LM_HEAD_TOPK + HX2 MoE + CDSP SSR auto-recovery */
     if (test_lm_head_hx2_and_ssr_recovery() != 0) return 7;
+
+    /* Test 6: Weights-only Slot 2 + W8A8_HMX + LSE + Top-64 + Watchdog API */
+    if (test_new_opcodes_slot2_and_watchdog() != 0) return 8;
     return 0;
 }

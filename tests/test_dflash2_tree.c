@@ -160,8 +160,87 @@ static int test_tree_vs_seq_lfm3(const char *hxr_path) {
     return 0;
 }
 
+static int test_topk64_sampler_parity(void) {
+    const uint32_t V = 1024u;
+    float logits[1024u];
+    uint32_t st = 0xDEADBEEFu;
+    for (uint32_t v = 0u; v < V; ++v) {
+        st = st * 1664525u + 1013904223u;
+        logits[v] = ((float)(int32_t)(st >> 16) - 32768.0f) / 8192.0f;
+    }
+    /* Inject distinct peaked top candidates so top_k / top_p / min_p exercise non-trivial CDFs */
+    logits[17] = 6.2f;
+    logits[503] = 5.9f;
+    logits[4] = 5.5f;
+    logits[888] = 5.1f;
+    logits[250] = 4.8f;
+
+    /* Extract sorted Top-64 row */
+    hexrex_topk64_row_t row;
+    for (uint32_t i = 0u; i < HEXREX_LM_TOPK64_MAX; ++i) {
+        row.ids[i] = -1;
+        row.vals[i] = -1e30f;
+    }
+    for (uint32_t v = 0u; v < V; ++v) {
+        float val = logits[v];
+        uint32_t last = HEXREX_LM_TOPK64_MAX - 1u;
+        if (val < row.vals[last]) continue;
+        uint32_t pos = last;
+        while (pos > 0u && val > row.vals[pos - 1u]) {
+            row.vals[pos] = row.vals[pos - 1u];
+            row.ids[pos] = row.ids[pos - 1u];
+            pos--;
+        }
+        row.vals[pos] = val;
+        row.ids[pos] = (int32_t)v;
+    }
+
+    const uint32_t ks[4] = {1u, 8u, 32u, 64u};
+    const float ps[3] = {0.5f, 0.9f, 1.0f};
+    const float mps[2] = {0.0f, 0.05f};
+    uint32_t checked = 0u;
+    for (int ki = 0; ki < 4; ++ki) {
+        for (int pi = 0; pi < 3; ++pi) {
+            for (int mi = 0; mi < 2; ++mi) {
+                for (uint64_t seed = 1ull; seed <= 20ull; ++seed) {
+                    hexrex_sampler_cfg_t c_full, c_top;
+                    hexrex_sampler_init(&c_full, 0.8f, ks[ki], ps[pi], mps[mi], 1.0f, seed * 997ull);
+                    hexrex_sampler_init(&c_top, 0.8f, ks[ki], ps[pi], mps[mi], 1.0f, seed * 997ull);
+                    int32_t t_full = hexrex_sample_logits(logits, V, &c_full, NULL, 0u);
+                    int32_t t_top = hexrex_sample_topk64_row(&row, ks[ki], &c_top);
+                    if (t_full != t_top) {
+                        fprintf(
+                            stderr,
+                            "[FAIL] Top-64 sampler mismatch (k=%u, p=%.2f, min_p=%.2f, seed=%llu): full=%d top=%d\n",
+                            ks[ki], ps[pi], mps[mi], (unsigned long long)seed, t_full, t_top);
+                        return 1;
+                    }
+                    checked++;
+                }
+            }
+        }
+    }
+
+    /* Verify presence_penalty & frequency_penalty demote repeated argmax token cleanly */
+    hexrex_sampler_cfg_t c_pen;
+    hexrex_sampler_init(&c_pen, 0.0f, 0u, 1.0f, 0.0f, 1.0f, 1ull);
+    c_pen.presence_penalty = 0.5f;
+    c_pen.frequency_penalty = 0.5f;
+    const int32_t hist[3] = {17, 17, 17}; /* total penalty on tok 17 = 0.5 + 1.5 = 2.0 -> 4.2 < 5.9 (tok 503) */
+    int32_t penalized = hexrex_sample_logits(logits, V, &c_pen, hist, 3u);
+    if (penalized != 503) {
+        fprintf(stderr, "[FAIL] presence/frequency penalty expected 503 got %d\n", penalized);
+        return 1;
+    }
+
+    printf("[TEST_DFLASH2] Zero-DRAM Top-64 sampler parity (%u draws) + presence/freq penalties: BIT-EXACT PASS\n",
+           checked);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (test_best_first_tree() != 0) return 1;
+    if (test_topk64_sampler_parity() != 0) return 1;
     const char *model = (argc > 1) ? argv[1] : "/home/antigravity/models/hxr/lfm3-1.7b-hx4.hxr";
     if (test_tree_vs_seq_lfm3(model) != 0) return 1;
     printf("[TEST_DFLASH2] ALL TREE & COMMIT EQUIVALENCE GATES PASSED!\n");

@@ -16,37 +16,51 @@
 #include <stdbool.h>
 #include <pthread.h>
 #include "hexrex_types.h"
+#include "hexrex_fastrpc.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* ============================================================================
- * 1. Bounded LRU Slab Cache for UFS-Streamed MoE Experts
+ * 1. Bounded O(1) Zero-Copy LRU Slab Cache for UFS-Streamed MoE Experts
+ *    - O(1) doubly-linked hash bucket chains (ZERO ht_rebuild on eviction!)
+ *    - pread() executes OUTSIDE the global mutex for concurrent QD=8 UFS IOPS
+ *    - DMA-BUF-backed arena (hexrex_ufs_cache_init_shared) enables zero-copy
+ *      CDSP Arena Slot 2 direct expert execution (ZERO slab memcpy!)
  * ============================================================================ */
 typedef struct {
     uint64_t key;        /* (layer << 32) | expert_id */
     uint8_t *data;       /* Resident slab buffer */
-    int32_t prev;       /* LRU doubly-linked list prev */
-    int32_t next;       /* LRU doubly-linked list next */
+    int32_t prev;        /* LRU doubly-linked list prev */
+    int32_t next;        /* LRU doubly-linked list next */
+    int32_t ht_prev;     /* Hash bucket doubly-linked chain prev */
+    int32_t ht_next;     /* Hash bucket doubly-linked chain next */
+    int32_t ht_bucket;   /* Active bucket index (-1 if not hashed) */
+    uint32_t pin_count;  /* > 0 while pinned for in-flight DSP execution */
     bool valid;
+    bool loading;        /* true while a thread is streaming pread() without mu */
 } hexrex_slab_slot_t;
 
 typedef struct {
     int fd;
     uint64_t base_offset;
-    size_t slab_bytes;      /* Fixed byte size per expert slab */
-    uint32_t num_slots;       /* floor(ram_budget / slab_bytes) */
+    size_t slab_bytes;       /* Fixed byte size per expert slab */
+    size_t slot_stride;      /* 128B-aligned byte stride between resident slots */
+    uint32_t num_slots;      /* floor(ram_budget / slot_stride) */
     size_t ram_budget_bytes;
 
-    uint8_t *arena;           /* Contiguous arena: num_slots * slab_bytes */
+    hexrex_dsp_session_t *dsp; /* Non-NULL if arena is DMA-BUF shared with CDSP */
+    uint8_t *arena;            /* Contiguous arena: num_slots * slot_stride */
+    size_t arena_bytes;
+    int arena_fd;              /* DMA-BUF fd when dsp != NULL, else -1 */
     hexrex_slab_slot_t *slots;
-    int32_t lru_head;        /* Most recently used */
-    int32_t lru_tail;        /* Least recently used */
+    int32_t lru_head;          /* Most recently used */
+    int32_t lru_tail;          /* Least recently used */
 
-    /* Open-addressing hash table: power-of-2 buckets mapping key -> slot index (-1 empty) */
+    /* O(1) separate-chaining hash table: power-of-2 bucket heads (-1 empty) */
     uint32_t ht_mask;
-    int32_t *ht_slots;
+    int32_t *ht_heads;
 
     /* Live telemetry counters */
     uint64_t hits;
@@ -55,17 +69,30 @@ typedef struct {
     double read_sec;
     bool evict_page_cache;
     pthread_mutex_t mu;
+    pthread_cond_t cv;
 } hexrex_ufs_cache_t;
 
 int hexrex_ufs_cache_init(hexrex_ufs_cache_t *c, int fd, size_t slab_bytes, size_t ram_budget_bytes,
                           bool evict_page_cache);
+int hexrex_ufs_cache_init_shared(hexrex_ufs_cache_t *c, hexrex_dsp_session_t *dsp, int fd, size_t slab_bytes,
+                                 size_t ram_budget_bytes, bool evict_page_cache);
 void hexrex_ufs_cache_free(hexrex_ufs_cache_t *c);
 
-/* Fetch expert slab at `file_offset` for `(layer, expert)` into resident LRU cache.
- * Returns pointer valid until next eviction (caller reads under lock or copies to VTCM).
- * Thread-safe when using hexrex_ufs_cache_read_copy(). */
+/* Copy-out fetch (thread-safe, pread outside mutex, O(1) eviction) */
 int hexrex_ufs_cache_read_copy(hexrex_ufs_cache_t *c, uint32_t layer, uint32_t expert, uint64_t file_offset,
                                void *dst_buf);
+
+/* Zero-copy pin/unpin: returns resident slot index + pointer (guaranteed un-evicted until unpin!). */
+int hexrex_ufs_cache_pin_slot(hexrex_ufs_cache_t *c, uint32_t layer, uint32_t expert, uint64_t file_offset,
+                              uint32_t *out_slot_idx, const uint8_t **out_ptr);
+void hexrex_ufs_cache_unpin_slot(hexrex_ufs_cache_t *c, uint32_t slot_idx);
+
+/* Parallel QD=N batch pin: streams all missing unique experts concurrently via pread()
+ * outside mutex, then flushes DMA-BUF once so CDSP Arena Slot 2 reads zero-copy! */
+int hexrex_ufs_cache_pin_batch(hexrex_ufs_cache_t *c, uint32_t layer, const uint32_t *experts,
+                               const uint64_t *file_offsets, uint32_t count, uint32_t *out_slot_idxs,
+                               const uint8_t **out_ptrs);
+void hexrex_ufs_cache_unpin_batch(hexrex_ufs_cache_t *c, const uint32_t *slot_idxs, uint32_t count);
 
 double hexrex_ufs_cache_hit_rate(const hexrex_ufs_cache_t *c);
 
@@ -110,7 +137,7 @@ void hexrex_engram_dequant_row(float *dst_f32, const uint8_t *src_row, uint32_t 
 int hexrex_engram_open(hexrex_engram_ufs_t *e, const char *path, bool evict_page_cache);
 void hexrex_engram_close(hexrex_engram_ufs_t *e);
 
-/* Stream `num_heads` 4-bit rows directly from UFS for trigram (t0, t1, t2) and
+/* Stream `num_heads` 4-bit rows directly from UFS in parallel (QD=num_heads) and
  * dequantize concatenated output into `out_vec[num_heads * head_dim]` (FP32). */
 int hexrex_engram_lookup(hexrex_engram_ufs_t *e, int32_t t0, int32_t t1, int32_t t2, float *out_vec);
 

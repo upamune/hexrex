@@ -460,25 +460,34 @@ static void quant_hx4_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
                     continue;
                 }
 
-                static const float k_alphas[7] = {1.00f, 0.94f, 0.88f, 0.82f, 0.76f, 0.70f, 0.62f};
+                /* Compute RMS for outlier-aware clipping candidate alongside minimax grid */
+                float sum_sq = 0.0f;
+                for (uint32_t k = 0u; k < 32u; ++k) sum_sq += row_buf[k] * row_buf[k];
+                float rms = sqrtf(sum_sq * (1.0f / 32.0f));
+
+                static const float k_alphas[8] = {1.00f, 0.94f, 0.88f, 0.82f, 0.76f, 0.70f, 0.62f, 0.54f};
                 float best_err = 1e30f;
                 uint16_t best_sc16 = hexrex_f32_to_fp16(sc_max);
                 int8_t best_q[32] = {0};
 
-                for (int a = 0; a < 7; ++a) {
-                    float sc = sc_max * k_alphas[a];
-                    float inv = 1.0f / sc;
-                    float wq = 0.0f, qq = 0.0f;
+                for (int a = 0; a < 10; ++a) {
+                    float sc = (a < 8) ? (sc_max * k_alphas[a]) : ((a == 8) ? (rms * 0.42f) : (rms * 0.34f));
+                    if (sc <= 1e-12f) continue;
                     int8_t qtmp[32];
-                    for (uint32_t k = 0; k < 32u; ++k) {
-                        int qi = (int)lrintf(row_buf[k] * inv);
-                        if (qi < -8) qi = -8;
-                        if (qi > 7) qi = 7;
-                        qtmp[k] = (int8_t)qi;
-                        wq += row_buf[k] * (float)qi;
-                        qq += (float)(qi * qi);
+                    /* 2-round alternating least-squares refinement (Lloyd-Max coordinate descent) */
+                    for (int it = 0; it < 2; ++it) {
+                        float inv = 1.0f / sc;
+                        float wq = 0.0f, qq = 0.0f;
+                        for (uint32_t k = 0; k < 32u; ++k) {
+                            int qi = (int)lrintf(row_buf[k] * inv);
+                            if (qi < -8) qi = -8;
+                            if (qi > 7) qi = 7;
+                            qtmp[k] = (int8_t)qi;
+                            wq += row_buf[k] * (float)qi;
+                            qq += (float)(qi * qi);
+                        }
+                        if (qq > 0.0f && wq > 0.0f) sc = wq / qq;
                     }
-                    if (qq > 0.0f && wq > 0.0f) sc = wq / qq;
                     uint16_t sc16 = hexrex_f32_to_fp16(sc);
                     float sc_eff = fast_fp16_to_f32(sc16);
                     if (sc_eff <= 1e-12f) continue;
@@ -588,11 +597,13 @@ static void quant_hx2_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
                 const size_t base = (size_t)(nt * 32u + n) * j->K + (size_t)(kt * 32u);
                 float wmin = 3.402823466e38f;
                 float wmax = -3.402823466e38f;
+                float sum_w_all = 0.0f;
                 if (j->src_kind == 0) {
                     const float *p = (const float *)j->src + base;
                     for (uint32_t k = 0u; k < 32u; ++k) {
                         float v = p[k];
                         row_buf[k] = v;
+                        sum_w_all += v;
                         if (v < wmin) wmin = v;
                         if (v > wmax) wmax = v;
                     }
@@ -601,6 +612,7 @@ static void quant_hx2_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
                     for (uint32_t k = 0u; k < 32u; ++k) {
                         float v = hexrex_bf16_to_f32(p[k]);
                         row_buf[k] = v;
+                        sum_w_all += v;
                         if (v < wmin) wmin = v;
                         if (v > wmax) wmax = v;
                     }
@@ -609,6 +621,7 @@ static void quant_hx2_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
                     for (uint32_t k = 0u; k < 32u; ++k) {
                         float v = fast_fp16_to_f32(p[k]);
                         row_buf[k] = v;
+                        sum_w_all += v;
                         if (v < wmin) wmin = v;
                         if (v > wmax) wmax = v;
                     }
@@ -622,7 +635,17 @@ static void quant_hx2_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
                     continue;
                 }
 
-                static const float k_clips[6] = {1.00f, 0.92f, 0.84f, 0.76f, 0.68f, 0.58f};
+                /* Compute robust mean & std for outlier-immune initial seeds */
+                const float mean_w = sum_w_all * (1.0f / 32.0f);
+                float var_w = 0.0f;
+                for (uint32_t k = 0u; k < 32u; ++k) {
+                    float d = row_buf[k] - mean_w;
+                    var_w += d * d;
+                }
+                const float std_w = sqrtf(var_w * (1.0f / 32.0f));
+
+                static const float k_clips[6] = {1.00f, 0.90f, 0.80f, 0.70f, 0.60f, 0.48f};
+                static const float k_stds[3] = {1.50f, 2.00f, 2.50f};
                 const float mid = 0.5f * (wmin + wmax);
                 const float half_s = 0.5f * span;
                 float best_err = 3.402823466e38f;
@@ -630,32 +653,46 @@ static void quant_hx2_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
                 uint16_t best_mn16 = hexrex_f32_to_fp16(wmin);
                 uint8_t best_q[32] = {0};
 
-                for (int c = 0; c < 6; ++c) {
-                    float lo = mid - half_s * k_clips[c];
-                    float sc = (2.0f * half_s * k_clips[c]) / 3.0f;
+                for (int c = 0; c < 9; ++c) {
+                    float lo, sc;
+                    if (c < 6) {
+                        lo = mid - half_s * k_clips[c];
+                        sc = (2.0f * half_s * k_clips[c]) / 3.0f;
+                    } else {
+                        float hw = k_stds[c - 6] * std_w;
+                        lo = mean_w - hw;
+                        sc = (2.0f * hw) / 3.0f;
+                    }
                     if (sc <= 1e-12f) continue;
-                    float inv = 1.0f / sc;
-                    float sum_w = 0.0f, sum_q = 0.0f;
+
                     uint8_t qtmp[32];
-                    for (uint32_t k = 0u; k < 32u; ++k) {
-                        int qi = (int)lrintf((row_buf[k] - lo) * inv);
-                        if (qi < 0) qi = 0;
-                        if (qi > 3) qi = 3;
-                        qtmp[k] = (uint8_t)qi;
-                        sum_w += row_buf[k];
-                        sum_q += (float)qi;
+                    float sc_ref = sc;
+                    float mn_ref = lo;
+                    /* 3-round alternating Lloyd-Max 2-parameter least-squares refinement */
+                    for (int it = 0; it < 3; ++it) {
+                        float inv = 1.0f / sc_ref;
+                        float sum_q = 0.0f;
+                        for (uint32_t k = 0u; k < 32u; ++k) {
+                            int qi = (int)lrintf((row_buf[k] - mn_ref) * inv);
+                            if (qi < 0) qi = 0;
+                            if (qi > 3) qi = 3;
+                            qtmp[k] = (uint8_t)qi;
+                            sum_q += (float)qi;
+                        }
+                        float mq = sum_q * (1.0f / 32.0f);
+                        float vq = 0.0f, cwq = 0.0f;
+                        for (uint32_t k = 0u; k < 32u; ++k) {
+                            float dq = (float)qtmp[k] - mq;
+                            vq += dq * dq;
+                            cwq += (row_buf[k] - mean_w) * dq;
+                        }
+                        if (vq > 1e-9f && cwq > 0.0f) {
+                            sc_ref = cwq / vq;
+                            mn_ref = mean_w - sc_ref * mq;
+                        } else {
+                            break;
+                        }
                     }
-                    /* 2-parameter least-squares refinement of (scale, min) */
-                    float mw = sum_w * (1.0f / 32.0f);
-                    float mq = sum_q * (1.0f / 32.0f);
-                    float vq = 0.0f, cwq = 0.0f;
-                    for (uint32_t k = 0u; k < 32u; ++k) {
-                        float dq = (float)qtmp[k] - mq;
-                        vq += dq * dq;
-                        cwq += (row_buf[k] - mw) * dq;
-                    }
-                    float sc_ref = (vq > 1e-9f && cwq > 0.0f) ? (cwq / vq) : sc;
-                    float mn_ref = (vq > 1e-9f && cwq > 0.0f) ? (mw - sc_ref * mq) : lo;
 
                     uint16_t sc16 = hexrex_f32_to_fp16(sc_ref);
                     uint16_t mn16 = hexrex_f32_to_fp16(mn_ref);

@@ -31,8 +31,13 @@ typedef enum {
     HEXREX_OP_COMMIT_TREE_HVX = 16, /* O(1) DSP-side DFlash2 accepted tree path commit (Conv-7 & KV caches) */
     HEXREX_OP_BIND_ARENA = 17,      /* Dynamically bind DMA-BUF arena slot (0..3) on live ring worker */
     HEXREX_OP_UNBIND_ARENA = 18,    /* Dynamically unbind DMA-BUF arena slot (0..3) on live ring worker */
-    HEXREX_OP_LM_HEAD_TOPK_HVX = 19,/* NPU-resident lm_head (HMX/6xHVX) + fused argmax/Top-K (K<=16) or full logits */
+    HEXREX_OP_LM_HEAD_TOPK_HVX =
+        19,/* NPU-resident lm_head (HMX/6xHVX) + fused argmax/Top-K (K<=16/64) or full logits */
     HEXREX_OP_MATMUL_HX2_HMX = 20,  /* Phase 3: 3.00-bpw HX2_V81 2-bit tile unpack + HMX/6xHVX matmul/GEMV */
+    HEXREX_OP_MHC_HVX = 21,         /* Phase 3: Qwen4 mHC aggregate (aux0=0) / scatter (aux0=1) on HVX-128B */
+    HEXREX_OP_ENGRAM_GATE_HVX = 22, /* Phase 3: Qwen4 Engram sigmoid(dot(a,b)*fparam0) * d residual add on HVX */
+    HEXREX_OP_MOE_BATCH_HMX = 23,   /* Phase 3: Batched M=cnt grouped MoE expert on HMX 32x32 + VTCM SwiGLU */
+    HEXREX_OP_MATMUL_W8A8_HMX = 24, /* Phase 1-3: HMX W8A8 (32x64 INT8, 2x K-density) dynamic-act HX4 matmul */
     HEXREX_OP_SHUTDOWN = 255
 } hexrex_dsp_op_t;
 
@@ -62,12 +67,15 @@ typedef enum {
 #define HEXREX_FLAG_ZERO_ACCUM        (1u << 18) /* Zero c_va before accumulating (first routed MoE expert) */
 #define HEXREX_FLAG_WGT_F32           (1u << 19) /* Weight matrix is FP32 (MoE / LM_HEAD) */
 #define HEXREX_FLAG_SCALE_ADD         (1u << 20) /* RESIDUAL_ADD_HVX: c[i] += fparam0 * a[i] */
-#define HEXREX_FLAG_LM_TOPK_ONLY      (1u << 21) /* LM_HEAD_TOPK_HVX: write ONLY hexrex_topk_row_t[M] (0 logits DRAM!) */
+#define HEXREX_FLAG_LM_TOPK_ONLY      (1u << 21) /* LM_HEAD_TOPK_HVX: write ONLY top-k rows (0 logits DRAM!) */
 #define HEXREX_FLAG_WGT_HX4           (1u << 22) /* LM_HEAD_TOPK_HVX: weight matrix is HX4_V81 */
 #define HEXREX_FLAG_WGT_HX2           (1u << 23) /* Weight matrix is HX2_V81 2-bit 3.00-bpw (LM_HEAD / MoE) */
 #define HEXREX_FLAG_LM_DUAL_OUT       (1u << 24) /* LM_HEAD_TOPK_HVX: write logits->c_va AND topk->d_va */
+#define HEXREX_FLAG_LM_OUT_LSE        (1u << 25) /* LM_HEAD_TOPK_HVX (TOPK_ONLY): write exact logsumexp[M] to d_va */
+#define HEXREX_FLAG_LM_TOPK64         (1u << 26) /* LM_HEAD_TOPK_HVX (TOPK_ONLY): output hexrex_topk64_row_t[M] (K<=64) */
 
 #define HEXREX_LM_TOPK_MAX            16u
+#define HEXREX_LM_TOPK64_MAX          64u
 
 /* 128-byte per-row Top-K result written by HEXREX_OP_LM_HEAD_TOPK_HVX (4.2 KB for M=33 vs 16.9 MB logits!) */
 typedef struct __attribute__((aligned(64))) {
@@ -76,6 +84,31 @@ typedef struct __attribute__((aligned(64))) {
 } hexrex_topk_row_t;
 
 _Static_assert(sizeof(hexrex_topk_row_t) == 128, "hexrex_topk_row_t must be 128 bytes");
+
+/* 512-byte per-row Top-64 result for zero-DRAM NPU sampled tree verification (17 KB vs 17.4 MB logits!) */
+typedef struct __attribute__((aligned(64))) {
+    int32_t ids[HEXREX_LM_TOPK64_MAX];
+    float vals[HEXREX_LM_TOPK64_MAX];
+} hexrex_topk64_row_t;
+
+_Static_assert(sizeof(hexrex_topk64_row_t) == 512, "hexrex_topk64_row_t must be 512 bytes");
+
+/* Descriptor for HEXREX_OP_MOE_BATCH_HMX (batched grouped prefill expert on HMX 32x32 + VTCM SwiGLU) */
+typedef struct __attribute__((aligned(64))) {
+    uint64_t x_all_off; /* acts: [C, H] FP32 normalized inputs */
+    uint64_t y_all_off; /* acts: [C, H] FP32 accumulated outputs */
+    uint64_t w_gate_off; /* w_eff: expert W_gate (HX4 / HX2 / F32) */
+    uint64_t w_up_off; /* w_eff: expert W_up */
+    uint64_t w_down_off; /* w_eff: expert W_down */
+    uint32_t count; /* Number of tokens routed to this expert (1..32) */
+    uint32_t h_dim;
+    uint32_t i_dim;
+    uint32_t pad0;
+    uint32_t tok_idx[32]; /* Token row indices in [0..C-1] */
+    float weights[32]; /* Router weights per token */
+    uint32_t zero_mask; /* Bit r set => zero y_all[tok_idx[r]] before accumulating */
+    uint32_t pad1[3];
+} hexrex_moe_batch_desc_t;
 
 /* Shared tree metadata placed inside acts_arena for DFlash2 tree verification (max 64 rows) */
 typedef struct __attribute__((aligned(64))) {

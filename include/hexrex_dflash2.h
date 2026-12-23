@@ -129,6 +129,7 @@ typedef struct {
     uint64_t off_ff3;
     uint64_t off_hp;
     uint64_t off_topk;
+    uint64_t off_lse;
     uint64_t off_gqa_ctx_desc[DF2_NUM_LAYERS];
     uint64_t off_gqa_blk_desc[DF2_NUM_LAYERS];
     uint64_t off_k_cache[DF2_NUM_LAYERS];
@@ -158,7 +159,10 @@ typedef struct {
     float *buf_dlogits;          /* [15, 128000] (CPU fallback only) */
     float *buf_hp;               /* [15, 256]    (block rows 1..15) */
     hexrex_topk_row_t *buf_topk; /* [15]         (cross-slot NPU Top-16, 1,920 B total!) */
+    float *buf_lse;              /* [16]         (exact NPU log-sum-exp for cm[k], 64 B!) */
     float *buf_vlogits;          /* [64, 128000] (target verify tree logits for sampling) */
+    int32_t *run_hist;           /* [max_seq + DF2_BLOCK + 8] reusable sampled-step history (0 malloc!) */
+    uint32_t run_hist_cap;
 } dflash2_state_t;
 
 int dflash2_model_load(dflash2_model_t *dm, const char *hxr_path, hexrex_dsp_session_t *dsp);

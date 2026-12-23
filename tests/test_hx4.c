@@ -169,9 +169,85 @@ int main(void) {
         free(w2_dq);
     }
 
+    /* 5. Outlier-heavy Gaussian test: verify Lloyd-Max HX4 & HX2 beat naive min-max MSE */
+    {
+        float *w_out = (float *)malloc((size_t)N * K * sizeof(float));
+        float *dq4 = (float *)malloc((size_t)N * K * sizeof(float));
+        float *dq2 = (float *)malloc((size_t)N * K * sizeof(float));
+        hx4_v81_tile_t *ot4 = (hx4_v81_tile_t *)aligned_alloc(64, (size_t)(N >> 5) * (K >> 5) * sizeof(hx4_v81_tile_t));
+        hx2_v81_tile_t *ot2 = (hx2_v81_tile_t *)aligned_alloc(64, (size_t)(N >> 5) * (K >> 5) * sizeof(hx2_v81_tile_t));
+
+        /* Box-Muller-like sum of 4 uniforms (sigma ~ 0.15) + 1/32 outliers at +/- 1.5 */
+        for (uint32_t i = 0u; i < N * K; ++i) {
+            float g = (randf() + randf() + randf() + randf()) * 0.08f;
+            if ((i & 31u) == 7u) g = (i & 32u) ? 1.5f : -1.5f;
+            w_out[i] = g;
+        }
+        hexrex_quantize_f32_to_hx4(ot4, w_out, N, K);
+        hexrex_dequant_hx4_to_f32(dq4, ot4, N, K);
+        hexrex_quantize_f32_to_hx2(ot2, w_out, N, K);
+        hexrex_dequant_hx2_to_f32(dq2, ot2, N, K);
+
+        /* Compare against naive min-max quantization over each 32-element group */
+        double mse4_lm = 0.0, mse4_mm = 0.0, mse2_lm = 0.0, mse2_mm = 0.0;
+        for (uint32_t r = 0u; r < N; ++r) {
+            for (uint32_t g0 = 0u; g0 < K; g0 += 32u) {
+                const float *grp = w_out + (size_t)r * K + g0;
+                float amax = 0.0f, mn = grp[0], mx = grp[0];
+                for (uint32_t k = 0u; k < 32u; ++k) {
+                    float v = grp[k];
+                    if (fabsf(v) > amax) amax = fabsf(v);
+                    if (v < mn) mn = v;
+                    if (v > mx) mx = v;
+                }
+                float sc4 = amax / 7.0f;
+                float sc2 = (mx - mn) / 3.0f;
+                for (uint32_t k = 0u; k < 32u; ++k) {
+                    float v = grp[k];
+                    double e4_lm = (double)dq4[(size_t)r * K + g0 + k] - v;
+                    double e2_lm = (double)dq2[(size_t)r * K + g0 + k] - v;
+                    mse4_lm += e4_lm * e4_lm;
+                    mse2_lm += e2_lm * e2_lm;
+
+                    int q4 = (int)lrintf(v / sc4);
+                    if (q4 < -8) q4 = -8;
+                    if (q4 > 7) q4 = 7;
+                    double e4_mm = (double)((float)q4 * sc4) - v;
+                    mse4_mm += e4_mm * e4_mm;
+
+                    int q2 = (int)lrintf((v - mn) / sc2);
+                    if (q2 < 0) q2 = 0;
+                    if (q2 > 3) q2 = 3;
+                    double e2_mm = (double)(mn + (float)q2 * sc2) - v;
+                    mse2_mm += e2_mm * e2_mm;
+                }
+            }
+        }
+        mse4_lm /= (double)(N * K);
+        mse4_mm /= (double)(N * K);
+        mse2_lm /= (double)(N * K);
+        mse2_mm /= (double)(N * K);
+        printf("[TEST_LLOYDMAX] Outlier MSE: HX4 %.6f vs minmax %.6f (%.1f%% lower) | HX2 %.6f vs minmax %.6f (%.1f%% "
+               "lower)\n",
+               mse4_lm, mse4_mm, (1.0 - mse4_lm / mse4_mm) * 100.0, mse2_lm, mse2_mm,
+               (1.0 - mse2_lm / mse2_mm) * 100.0);
+        free(w_out);
+        free(dq4);
+        free(dq2);
+        free(ot4);
+        free(ot2);
+        if (!(mse4_lm < mse4_mm) || !(mse2_lm < mse2_mm)) {
+            fprintf(stderr, "[FAIL] Lloyd-Max did not improve MSE over naive min-max!\n");
+            free(w_f32);
+            free(w_dq);
+            free(tiles);
+            return 7;
+        }
+    }
+
     free(w_f32);
     free(w_dq);
     free(tiles);
-    printf("[TEST_HX4] ALL PHASE 1a HX4_V81 + HX2_V81 GATES PASSED!\n");
+    printf("[TEST_HX4] ALL PHASE 1a HX4_V81 + HX2_V81 + LLOYD-MAX GATES PASSED!\n");
     return 0;
 }

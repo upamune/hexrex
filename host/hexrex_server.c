@@ -43,9 +43,11 @@
 #include "../include/hexrex_dflash2.h"
 #include "../include/hexrex_qwen4.h"
 
-#define SRV_MAX_REQ_BYTES   (512 * 1024)
-#define SRV_MAX_PROMPT_TOKS 2048
-#define SRV_MAX_GEN_TOKS    2048
+#define SRV_MAX_REQ_BYTES (4 * 1024 * 1024)
+#define SRV_MAX_GEN_TOKS  2048
+#define SRV_MAX_STOPS     8
+#define SRV_MAX_STOP_LEN  128
+#define SRV_MAX_CLIENTS   32
 
 /* ============================================================================
  * Embedded Single-File Dark-Mode Chat + Live NPU Telemetry UI (GET /)
@@ -121,7 +123,13 @@ static const char k_embedded_ui_html[] =
  * Server State + Lock-Free C11 SPSC Ring Worker + Multi-Turn Prefix Cache
  * ============================================================================ */
 typedef struct {
-    int32_t prompt_ids[SRV_MAX_PROMPT_TOKS];
+    int count;
+    char seq[SRV_MAX_STOPS][SRV_MAX_STOP_LEN];
+    size_t len[SRV_MAX_STOPS];
+} srv_stops_t;
+
+typedef struct {
+    int32_t *prompt_ids; /* Borrowed from srv_ctx_t.job_prompt_ids (cap = max_seq) */
     int n_prompt;
     int sys_prefix_toks;
     int max_tokens;
@@ -150,20 +158,27 @@ typedef struct {
     int max_seq;
     const char *model_id;
 
-    /* Worker-exclusive exact KV + ShortConv-7 prefix cache (3 slots = 1.87 MiB total) */
+    /* Worker-exclusive exact KV + ShortConv-7 / GDN prefix cache (3 slots) */
     int32_t *kv_tokens;
     uint32_t kv_len;
     lfm3_prefix_snap_t snap_sys;
     lfm3_prefix_snap_t snap_turn;
     lfm3_prefix_snap_t snap_post;
+    qwen4_prefix_snap_t qsnap_sys;
+    qwen4_prefix_snap_t qsnap_turn;
+    qwen4_prefix_snap_t qsnap_post;
 
     /* Lock-free C11 SPSC ring buffer (HTTP handler <-> Inference Worker) */
     hexrex_ring_shm_t *ring;
+    int32_t *job_prompt_ids;  /* Dynamic [max_seq] buffer owned by ctx, guarded by req_mu */
     srv_job_t cur_job;
-    pthread_mutex_t req_mu;   /* Serializes concurrent HTTP requests onto the SPSC ring */
+    pthread_mutex_t req_mu;   /* Serializes concurrent POST /chat/completions onto the SPSC ring */
     pthread_mutex_t stats_mu; /* Protects floating-point telemetry snapshots */
+    pthread_mutex_t cli_mu;   /* Tracks detached HTTP client threads for clean shutdown */
+    pthread_cond_t cli_cv;
+    int active_clients;
     pthread_t worker_tid;
-    _Atomic int req_cancel; /* Set by HTTP thread if client disconnects during SSE */
+    _Atomic int req_cancel; /* Set by HTTP thread if client disconnects or stop sequence triggers */
 
     /* Telemetry (atomic counters + mutex-guarded float rates for TSan-clean GET /metrics) */
     double last_prefill_tps;
@@ -209,6 +224,15 @@ static uint32_t srv_snap_match_len(const lfm3_prefix_snap_t *s, const int32_t *k
     return s->cur_pos;
 }
 
+static uint32_t srv_qsnap_match_len(const qwen4_prefix_snap_t *s, const int32_t *kv_tokens, uint32_t kv_len,
+                                    const int32_t *prompt, uint32_t n_prompt, bool allow_exact) {
+    if (!s || !s->valid || !s->tokens || s->cur_pos == 0u || s->cur_pos > kv_len || s->cur_pos > n_prompt) return 0u;
+    if (s->cur_pos == n_prompt && (!allow_exact || !s->has_last_logits || !s->last_logits)) return 0u;
+    if (memcmp(kv_tokens, s->tokens, (size_t)s->cur_pos * sizeof(int32_t)) != 0) return 0u;
+    if (memcmp(prompt, s->tokens, (size_t)s->cur_pos * sizeof(int32_t)) != 0) return 0u;
+    return s->cur_pos;
+}
+
 static int srv_lfm3_prefill_range(srv_ctx_t *ctx, const int32_t *ids, uint32_t start, uint32_t count,
                                   float *out_logits) {
     if (count == 0u) return HEXREX_OK;
@@ -227,11 +251,24 @@ static int srv_lfm3_prefill_range(srv_ctx_t *ctx, const int32_t *ids, uint32_t s
     return HEXREX_OK;
 }
 
+static int srv_qwen4_prefill_range(srv_ctx_t *ctx, const int32_t *ids, uint32_t start, uint32_t count,
+                                   float *out_logits) {
+    if (count == 0u) return HEXREX_OK;
+    int rc = qwen4_forward_seq(&ctx->qmodel, &ctx->qstate, ids + start, count, out_logits);
+    if (rc != HEXREX_OK) return rc;
+    if (ctx->kv_tokens && start + count <= (uint32_t)ctx->max_seq) {
+        memcpy(ctx->kv_tokens + start, ids + start, (size_t)count * sizeof(int32_t));
+        ctx->kv_len = start + count;
+    }
+    return HEXREX_OK;
+}
+
 static void *inference_worker_main(void *arg) {
     srv_ctx_t *ctx = (srv_ctx_t *)arg;
     const uint32_t vocab_sz = ctx->is_qwen4 ? ctx->qmodel.vocab_size : LFM3_VOCAB;
+    const size_t hist_cap = (size_t)ctx->max_seq * 2u + 64u;
     float *logits = (float *)malloc((size_t)vocab_sz * sizeof(float));
-    int32_t *hist = (int32_t *)malloc((SRV_MAX_PROMPT_TOKS + SRV_MAX_GEN_TOKS + 64u) * sizeof(int32_t));
+    int32_t *hist = (int32_t *)malloc(hist_cap * sizeof(int32_t));
     int32_t eos_id = hexrex_tok_eos_id(ctx->tok);
     atomic_store_explicit(&ctx->ring->dsp_ready, 1u, memory_order_release);
 
@@ -244,13 +281,16 @@ static void *inference_worker_main(void *arg) {
         }
         atomic_fetch_add_explicit(&ctx->ring_ops, 1u, memory_order_relaxed);
         srv_job_t *job = &ctx->cur_job;
-        if (!logits || !hist) {
+        if (!logits || !hist || !job->prompt_ids) {
             ring_push_token(ctx, cmd.seq, 0, -1);
             continue;
         }
 
-        const bool greedy = (job->sampler.temperature <= 0.0f && job->sampler.repeat_penalty <= 1.0f);
+        const bool has_penalty = (job->sampler.repeat_penalty > 1.0f || job->sampler.presence_penalty != 0.0f ||
+                                  job->sampler.frequency_penalty != 0.0f);
+        const bool greedy = (job->sampler.temperature <= 0.0f && !has_penalty);
         uint32_t hist_len = (uint32_t)job->n_prompt;
+        if (hist_len > hist_cap) hist_len = (uint32_t)hist_cap;
         memcpy(hist, job->prompt_ids, (size_t)hist_len * sizeof(int32_t));
 
         double t_pre0 = hexrex_now_sec();
@@ -258,17 +298,74 @@ static void *inference_worker_main(void *arg) {
         int32_t next_tok = 0;
 
         if (ctx->is_qwen4) {
-            qwen4_state_reset(&ctx->qstate, &ctx->qmodel);
-            if (greedy) {
-                hexrex_topk_row_t tk;
-                rc = qwen4_forward_seq_topk(&ctx->qmodel, &ctx->qstate, job->prompt_ids, (uint32_t)job->n_prompt, 1u,
-                                            &tk);
-                next_tok = tk.ids[0];
-            } else {
-                rc = qwen4_forward_seq(&ctx->qmodel, &ctx->qstate, job->prompt_ids, (uint32_t)job->n_prompt, logits);
-                if (rc == HEXREX_OK) {
-                    next_tok = hexrex_sample_logits(logits, vocab_sz, &job->sampler, hist, hist_len);
+            /* Exact Multi-Turn GDN + Full-Attn KV Prefix Cache lookup for Qwen4 */
+            const qwen4_prefix_snap_t *qbest = NULL;
+            uint32_t matched = 0u;
+            if (job->cache_prompt && ctx->kv_tokens) {
+                const qwen4_prefix_snap_t *qcands[3] = {&ctx->qsnap_sys, &ctx->qsnap_turn, &ctx->qsnap_post};
+                for (int ci = 0; ci < 3; ++ci) {
+                    uint32_t ml = srv_qsnap_match_len(qcands[ci], ctx->kv_tokens, ctx->kv_len, job->prompt_ids,
+                                                      (uint32_t)job->n_prompt, true);
+                    if (ml > matched) {
+                        matched = ml;
+                        qbest = qcands[ci];
+                    }
                 }
+            }
+            if (qbest && matched > 0u) {
+                const bool exact_hit = (matched == (uint32_t)job->n_prompt);
+                (void)qwen4_state_restore_snap(&ctx->qmodel, &ctx->qstate, qbest);
+                if (exact_hit && qbest->has_last_logits && qbest->last_logits) {
+                    memcpy(logits, qbest->last_logits, (size_t)vocab_sz * sizeof(float));
+                }
+                ctx->kv_len = matched;
+                job->prefix_reused = (int)matched;
+                atomic_fetch_add_explicit(&ctx->prefix_cache_hits, 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&ctx->prefix_tokens_reused, (uint64_t)matched, memory_order_relaxed);
+            } else {
+                qwen4_state_reset(&ctx->qstate, &ctx->qmodel);
+                ctx->kv_len = 0u;
+                matched = 0u;
+            }
+
+            uint32_t cur = matched;
+            const uint32_t n_prompt = (uint32_t)job->n_prompt;
+            if (job->cache_prompt && job->sys_prefix_toks > 0 && (uint32_t)job->sys_prefix_toks > cur &&
+                (uint32_t)job->sys_prefix_toks < n_prompt) {
+                uint32_t sys_len = (uint32_t)job->sys_prefix_toks;
+                rc = srv_qwen4_prefill_range(ctx, job->prompt_ids, cur, sys_len - cur, NULL);
+                if (rc == HEXREX_OK) {
+                    (void)qwen4_state_save_snap(&ctx->qmodel, &ctx->qstate, job->prompt_ids, sys_len, NULL,
+                                                &ctx->qsnap_sys);
+                    cur = sys_len;
+                }
+            }
+            if (rc == HEXREX_OK && cur < n_prompt) {
+                if (greedy && !job->cache_prompt) {
+                    hexrex_topk_row_t tk;
+                    rc = qwen4_forward_seq_topk(&ctx->qmodel, &ctx->qstate, job->prompt_ids + cur, n_prompt - cur, 1u,
+                                                &tk);
+                    if (rc == HEXREX_OK) {
+                        if (ctx->kv_tokens && n_prompt <= (uint32_t)ctx->max_seq) {
+                            memcpy(ctx->kv_tokens + cur, job->prompt_ids + cur, (size_t)(n_prompt - cur) * 4u);
+                            ctx->kv_len = n_prompt;
+                        }
+                        next_tok = tk.ids[0];
+                    }
+                } else {
+                    rc = srv_qwen4_prefill_range(ctx, job->prompt_ids, cur, n_prompt - cur, logits);
+                    if (rc == HEXREX_OK && job->cache_prompt) {
+                        (void)qwen4_state_save_snap(&ctx->qmodel, &ctx->qstate, job->prompt_ids, n_prompt, logits,
+                                                    &ctx->qsnap_turn);
+                    }
+                    if (rc == HEXREX_OK) {
+                        next_tok = greedy ? lfm3_argmax(logits, vocab_sz)
+                                          : hexrex_sample_logits(logits, vocab_sz, &job->sampler, hist, hist_len);
+                    }
+                }
+            } else if (rc == HEXREX_OK) {
+                next_tok = greedy ? lfm3_argmax(logits, vocab_sz)
+                                  : hexrex_sample_logits(logits, vocab_sz, &job->sampler, hist, hist_len);
             }
         } else {
             /* Exact Multi-Turn KV + ShortConv-7 Prefix Cache lookup (zero stale KV!) */
@@ -343,7 +440,7 @@ static void *inference_worker_main(void *arg) {
             if (!ring_push_token(ctx, cmd.seq, next_tok, 0)) {
                 cancelled = true;
             } else {
-                hist[hist_len++] = next_tok;
+                if (hist_len < hist_cap) hist[hist_len++] = next_tok;
                 n_gen++;
             }
         }
@@ -357,22 +454,29 @@ static void *inference_worker_main(void *arg) {
                 break;
             }
             if (ctx->is_qwen4) {
+                uint32_t pos_before = ctx->qstate.cur_pos;
+                int32_t fed = next_tok;
                 if (greedy) {
                     hexrex_topk_row_t tk;
-                    rc = qwen4_forward_seq_topk(&ctx->qmodel, &ctx->qstate, &next_tok, 1u, 1u, &tk);
+                    rc = qwen4_forward_seq_topk(&ctx->qmodel, &ctx->qstate, &fed, 1u, 1u, &tk);
                     next_tok = tk.ids[0];
                 } else {
-                    rc = qwen4_forward_seq(&ctx->qmodel, &ctx->qstate, &next_tok, 1u, logits);
+                    rc = qwen4_forward_seq(&ctx->qmodel, &ctx->qstate, &fed, 1u, logits);
                     if (rc == HEXREX_OK) {
                         next_tok = hexrex_sample_logits(logits, vocab_sz, &job->sampler, hist, hist_len);
                     }
                 }
-                if (rc != HEXREX_OK || next_tok == eos_id) break;
+                if (rc != HEXREX_OK) break;
+                if (ctx->kv_tokens && pos_before < (uint32_t)ctx->max_seq) {
+                    ctx->kv_tokens[pos_before] = fed;
+                    ctx->kv_len = ctx->qstate.cur_pos;
+                }
+                if (next_tok == eos_id) break;
                 if (!ring_push_token(ctx, cmd.seq, next_tok, 0)) {
                     cancelled = true;
                     break;
                 }
-                hist[hist_len++] = next_tok;
+                if (hist_len < hist_cap) hist[hist_len++] = next_tok;
                 n_gen++;
             } else if (ctx->use_draft) {
                 int32_t chunk[32];
@@ -404,7 +508,7 @@ static void *inference_worker_main(void *arg) {
                         cancelled = true;
                         break;
                     }
-                    hist[hist_len++] = next_tok;
+                    if (hist_len < hist_cap) hist[hist_len++] = next_tok;
                     n_gen++;
                 }
             } else {
@@ -430,14 +534,23 @@ static void *inference_worker_main(void *arg) {
                     cancelled = true;
                     break;
                 }
-                hist[hist_len++] = next_tok;
+                if (hist_len < hist_cap) hist[hist_len++] = next_tok;
                 n_gen++;
             }
         }
 
-        if (!ctx->is_qwen4 && !cancelled && job->cache_prompt && ctx->kv_tokens &&
-            ctx->kv_len > (uint32_t)job->n_prompt && ctx->kv_len == ctx->state.cur_pos) {
-            (void)lfm3_state_save_snap(&ctx->model, &ctx->state, ctx->kv_tokens, ctx->kv_len, NULL, &ctx->snap_post);
+        if (!cancelled && job->cache_prompt && ctx->kv_tokens) {
+            if (ctx->is_qwen4) {
+                if (ctx->kv_len > (uint32_t)job->n_prompt && ctx->kv_len == ctx->qstate.cur_pos) {
+                    (void)qwen4_state_save_snap(&ctx->qmodel, &ctx->qstate, ctx->kv_tokens, ctx->kv_len, NULL,
+                                                &ctx->qsnap_post);
+                }
+            } else {
+                if (ctx->kv_len > (uint32_t)job->n_prompt && ctx->kv_len == ctx->state.cur_pos) {
+                    (void)lfm3_state_save_snap(&ctx->model, &ctx->state, ctx->kv_tokens, ctx->kv_len, NULL,
+                                               &ctx->snap_post);
+                }
+            }
         }
 
         double dec_sec = hexrex_now_sec() - t_dec0;
@@ -708,16 +821,237 @@ static const char *parse_multipart_content(const char *p, sbuf_t *out_content) {
     return NULL;
 }
 
-/* Parse POST /v1/chat/completions body -> ChatML prompt + sampling + system prefix length + stream flag */
+/* Parse a JSON object {"k1":"v1","k2":42} into LFM3 <parameter=k>v</parameter> blocks */
+static void parse_args_json_to_params(const char *json_obj, sbuf_t *out_params) {
+    const char *p = skip_ws(json_obj);
+    if (!p || *p != '{') {
+        if (json_obj && *json_obj) {
+            sb_append(out_params, "<parameter=arguments>");
+            sb_append(out_params, json_obj);
+            sb_append(out_params, "</parameter>");
+        }
+        return;
+    }
+    p++;
+    while (p && *p) {
+        p = skip_ws(p);
+        if (*p == '}') break;
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        sbuf_t k, v;
+        sb_init(&k, 64);
+        sb_init(&v, 128);
+        p = parse_json_str(p, &k);
+        if (!p || !k.data) {
+            sb_free(&k);
+            sb_free(&v);
+            break;
+        }
+        p = skip_ws(p);
+        if (*p != ':') {
+            sb_free(&k);
+            sb_free(&v);
+            break;
+        }
+        p = skip_ws(p + 1);
+        if (*p == '"') {
+            p = parse_json_str(p, &v);
+        } else {
+            const char *vs = p;
+            const char *ve = skip_json_val(p);
+            if (ve && ve > vs) sb_append_n(&v, vs, (size_t)(ve - vs));
+            p = ve;
+        }
+        if (k.len > 0) {
+            sb_append(out_params, "<parameter=");
+            sb_append_n(out_params, k.data, k.len);
+            sb_append(out_params, ">");
+            if (v.data && v.len > 0) sb_append_n(out_params, v.data, v.len);
+            sb_append(out_params, "</parameter>");
+        }
+        sb_free(&k);
+        sb_free(&v);
+        if (!p) break;
+    }
+}
+
+/* Parse OpenAI assistant message tool_calls array into native <tool_call>...</tool_call> ChatML history */
+static const char *parse_msg_tool_calls(const char *p, sbuf_t *out_tc) {
+    if (!p || *p != '[') return NULL;
+    p++;
+    while (p && *p) {
+        p = skip_ws(p);
+        if (*p == ']') return p + 1;
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p != '{') {
+            const char *np = skip_json_val(p);
+            if (!np) return NULL;
+            p = np;
+            continue;
+        }
+        p++;
+        sbuf_t fn_name, fn_args;
+        sb_init(&fn_name, 64);
+        sb_init(&fn_args, 256);
+        while (p && *p) {
+            p = skip_ws(p);
+            if (*p == '}') {
+                p++;
+                break;
+            }
+            if (*p == ',') {
+                p++;
+                continue;
+            }
+            sbuf_t tk;
+            sb_init(&tk, 32);
+            p = parse_json_str(p, &tk);
+            if (!p || !tk.data) {
+                sb_free(&tk);
+                sb_free(&fn_name);
+                sb_free(&fn_args);
+                return NULL;
+            }
+            p = skip_ws(p);
+            if (*p != ':') {
+                sb_free(&tk);
+                sb_free(&fn_name);
+                sb_free(&fn_args);
+                return NULL;
+            }
+            p = skip_ws(p + 1);
+            if (strcmp(tk.data, "function") == 0 && *p == '{') {
+                p++;
+                while (p && *p) {
+                    p = skip_ws(p);
+                    if (*p == '}') {
+                        p++;
+                        break;
+                    }
+                    if (*p == ',') {
+                        p++;
+                        continue;
+                    }
+                    sbuf_t fk;
+                    sb_init(&fk, 32);
+                    p = parse_json_str(p, &fk);
+                    if (!p || !fk.data) {
+                        sb_free(&fk);
+                        break;
+                    }
+                    p = skip_ws(p);
+                    if (*p != ':') {
+                        sb_free(&fk);
+                        p = NULL;
+                        break;
+                    }
+                    p = skip_ws(p + 1);
+                    if (strcmp(fk.data, "name") == 0 && *p == '"') {
+                        p = parse_json_str(p, &fn_name);
+                    } else if (strcmp(fk.data, "arguments") == 0 && *p == '"') {
+                        p = parse_json_str(p, &fn_args);
+                    } else if (strcmp(fk.data, "arguments") == 0 && *p == '{') {
+                        const char *as = p;
+                        p = skip_json_val(p);
+                        if (p && p > as) sb_append_n(&fn_args, as, (size_t)(p - as));
+                    } else {
+                        p = skip_json_val(p);
+                    }
+                    sb_free(&fk);
+                    if (!p) break;
+                }
+            } else {
+                p = skip_json_val(p);
+            }
+            sb_free(&tk);
+            if (!p) {
+                sb_free(&fn_name);
+                sb_free(&fn_args);
+                return NULL;
+            }
+        }
+        if (fn_name.data && fn_name.len > 0) {
+            if (out_tc->len > 0) sb_append(out_tc, "\n");
+            sb_append(out_tc, "<tool_call><function=");
+            sb_append_n(out_tc, fn_name.data, fn_name.len);
+            sb_append(out_tc, ">");
+            if (fn_args.data && fn_args.len > 0) {
+                parse_args_json_to_params(fn_args.data, out_tc);
+            }
+            sb_append(out_tc, "</function></tool_call>");
+        }
+        sb_free(&fn_name);
+        sb_free(&fn_args);
+    }
+    return NULL;
+}
+
+/* Parse OpenAI "stop" parameter (either a single JSON string or array of strings, max SRV_MAX_STOPS) */
+static const char *parse_stop_sequences(const char *p, srv_stops_t *stops) {
+    p = skip_ws(p);
+    if (!p || !*p) return NULL;
+    if (*p == '"') {
+        sbuf_t s;
+        sb_init(&s, 64);
+        p = parse_json_str(p, &s);
+        if (stops && s.data && s.len > 0u && stops->count < SRV_MAX_STOPS) {
+            size_t n = (s.len < SRV_MAX_STOP_LEN - 1u) ? s.len : (SRV_MAX_STOP_LEN - 1u);
+            memcpy(stops->seq[stops->count], s.data, n);
+            stops->seq[stops->count][n] = '\0';
+            stops->len[stops->count] = n;
+            stops->count++;
+        }
+        sb_free(&s);
+        return p;
+    }
+    if (*p == '[') {
+        p++;
+        while (p && *p) {
+            p = skip_ws(p);
+            if (*p == ']') return p + 1;
+            if (*p == ',') {
+                p++;
+                continue;
+            }
+            if (*p == '"') {
+                sbuf_t s;
+                sb_init(&s, 64);
+                p = parse_json_str(p, &s);
+                if (stops && s.data && s.len > 0u && stops->count < SRV_MAX_STOPS) {
+                    size_t n = (s.len < SRV_MAX_STOP_LEN - 1u) ? s.len : (SRV_MAX_STOP_LEN - 1u);
+                    memcpy(stops->seq[stops->count], s.data, n);
+                    stops->seq[stops->count][n] = '\0';
+                    stops->len[stops->count] = n;
+                    stops->count++;
+                }
+                sb_free(&s);
+            } else {
+                p = skip_json_val(p);
+            }
+            if (!p) return NULL;
+        }
+        return NULL;
+    }
+    return skip_json_val(p);
+}
+
+/* Parse POST /v1/chat/completions body -> ChatML prompt + sampling + stops + system prefix length + stream flag */
 static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_max_tokens, bool *out_stream,
                                  hexrex_sampler_cfg_t *out_sampler, size_t *out_sys_prefix_bytes,
-                                 bool *out_cache_prompt) {
+                                 bool *out_cache_prompt, srv_stops_t *out_stops, int max_gen_limit) {
     if (!body || !out_prompt || !out_prompt->data || !out_max_tokens || !out_stream) return -1;
+    if (max_gen_limit <= 0) max_gen_limit = SRV_MAX_GEN_TOKS;
     *out_max_tokens = 128;
     *out_stream = false;
     if (out_sampler) hexrex_sampler_init(out_sampler, 0.0f, 0u, 1.0f, 0.0f, 1.0f, 42ull);
     if (out_sys_prefix_bytes) *out_sys_prefix_bytes = 0u;
     if (out_cache_prompt) *out_cache_prompt = true;
+    if (out_stops) memset(out_stops, 0, sizeof(*out_stops));
 
     sbuf_t tools_doc, msgs_buf;
     sb_init(&tools_doc, 512);
@@ -729,6 +1063,7 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
     }
     bool has_tools = false;
     bool has_system = false;
+    size_t first_sys_insert_off = 0u;
     size_t first_sys_end = 0u;
     int msg_count = 0;
 
@@ -764,7 +1099,7 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
 
         if (strcmp(key.data, "max_tokens") == 0 || strcmp(key.data, "max_completion_tokens") == 0) {
             long mt = strtol(p, NULL, 10);
-            if (mt > 0 && mt <= SRV_MAX_GEN_TOKS) *out_max_tokens = (int)mt;
+            if (mt > 0 && mt <= max_gen_limit) *out_max_tokens = (int)mt;
             p = skip_json_val(p);
         } else if (strcmp(key.data, "stream") == 0) {
             if (strncmp(p, "true", 4) == 0) *out_stream = true;
@@ -802,12 +1137,26 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
                 if (v >= 1.0 && v <= 4.0) out_sampler->repeat_penalty = (float)v;
             }
             p = skip_json_val(p);
+        } else if (strcmp(key.data, "presence_penalty") == 0) {
+            if (out_sampler) {
+                double v = strtod(p, NULL);
+                if (v >= -2.0 && v <= 2.0) out_sampler->presence_penalty = (float)v;
+            }
+            p = skip_json_val(p);
+        } else if (strcmp(key.data, "frequency_penalty") == 0) {
+            if (out_sampler) {
+                double v = strtod(p, NULL);
+                if (v >= -2.0 && v <= 2.0) out_sampler->frequency_penalty = (float)v;
+            }
+            p = skip_json_val(p);
         } else if (strcmp(key.data, "seed") == 0) {
             if (out_sampler) {
                 unsigned long long v = strtoull(p, NULL, 10);
                 out_sampler->rng_state = (v != 0ull) ? (uint64_t)v : 0x9E3779B97F4A7C15ull;
             }
             p = skip_json_val(p);
+        } else if (strcmp(key.data, "stop") == 0) {
+            p = parse_stop_sequences(p, out_stops);
         } else if (strcmp(key.data, "tools") == 0 && *p == '[') {
             const char *t_start = p;
             p = skip_json_val(p);
@@ -842,9 +1191,10 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
                     continue;
                 }
                 p++;
-                sbuf_t role, content;
+                sbuf_t role, content, tc_buf;
                 sb_init(&role, 32);
                 sb_init(&content, 512);
+                sb_init(&tc_buf, 256);
                 while (p && *p) {
                     p = skip_ws(p);
                     if (*p == '}') {
@@ -875,6 +1225,8 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
                         p = parse_json_str(p, &content);
                     } else if (strcmp(mk.data, "content") == 0 && *p == '[') {
                         p = parse_multipart_content(p, &content);
+                    } else if (strcmp(mk.data, "tool_calls") == 0 && *p == '[') {
+                        p = parse_msg_tool_calls(p, &tc_buf);
                     } else {
                         p = skip_json_val(p);
                     }
@@ -883,12 +1235,28 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
                 }
                 if (role.data && role.len > 0) {
                     bool is_sys = (strcmp(role.data, "system") == 0);
-                    if (is_sys) has_system = true;
+                    bool is_tool = (strcmp(role.data, "tool") == 0);
                     sb_append(&msgs_buf, "<|im_start|>");
                     sb_append(&msgs_buf, role.data);
                     sb_append(&msgs_buf, "\n");
-                    if (content.data && content.len > 0) {
+                    if (is_tool && content.data && content.len > 0) {
+                        if (strstr(content.data, "<tool_response>") == NULL) {
+                            sb_append(&msgs_buf, "<tool_response>\n");
+                            sb_append_n(&msgs_buf, content.data, content.len);
+                            sb_append(&msgs_buf, "\n</tool_response>");
+                        } else {
+                            sb_append_n(&msgs_buf, content.data, content.len);
+                        }
+                    } else if (content.data && content.len > 0) {
                         sb_append_n(&msgs_buf, content.data, content.len);
+                    }
+                    if (tc_buf.data && tc_buf.len > 0) {
+                        if (content.len > 0) sb_append(&msgs_buf, "\n");
+                        sb_append_n(&msgs_buf, tc_buf.data, tc_buf.len);
+                    }
+                    if (is_sys && !has_system) {
+                        has_system = true;
+                        first_sys_insert_off = msgs_buf.len;
                     }
                     sb_append(&msgs_buf, "<|im_end|>\n");
                     if (is_sys && msg_count == 0) first_sys_end = msgs_buf.len;
@@ -896,6 +1264,7 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
                 }
                 sb_free(&role);
                 sb_free(&content);
+                sb_free(&tc_buf);
                 if (!p) break;
             }
         } else {
@@ -917,12 +1286,20 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
         sb_append_n(out_prompt, tools_doc.data, tools_doc.len);
         sb_append(out_prompt, "<|im_end|>\n");
         sys_bytes = out_prompt->len;
-    } else if (first_sys_end > 0u) {
-        sys_bytes = first_sys_end;
+        sb_append_n(out_prompt, msgs_buf.data, msgs_buf.len);
+    } else if (has_tools && has_system && first_sys_insert_off <= msgs_buf.len) {
+        /* Inject tools_doc INSIDE existing system block right before <|im_end|>! */
+        sb_append_n(out_prompt, msgs_buf.data, first_sys_insert_off);
+        sb_append(out_prompt, "\n\n");
+        sb_append_n(out_prompt, tools_doc.data, tools_doc.len);
+        sb_append_n(out_prompt, msgs_buf.data + first_sys_insert_off, msgs_buf.len - first_sys_insert_off);
+        if (first_sys_end > 0u) sys_bytes = first_sys_end + 2u + tools_doc.len;
+    } else {
+        if (first_sys_end > 0u) sys_bytes = first_sys_end;
+        sb_append_n(out_prompt, msgs_buf.data, msgs_buf.len);
     }
     if (out_sys_prefix_bytes) *out_sys_prefix_bytes = sys_bytes;
 
-    sb_append_n(out_prompt, msgs_buf.data, msgs_buf.len);
     sb_append(out_prompt, "<|im_start|>assistant\n");
 
     sb_free(&tools_doc);
@@ -933,7 +1310,8 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
 /* Backwards-compatible wrapper used by Hypothesis PBT shim (tests/pbt/pbt_server_shim.c) */
 static int __attribute__((unused)) parse_chat_request(const char *body, sbuf_t *out_prompt, int *out_max_tokens,
                                                       bool *out_stream) {
-    return parse_chat_request_ex(body, out_prompt, out_max_tokens, out_stream, NULL, NULL, NULL);
+    return parse_chat_request_ex(body, out_prompt, out_max_tokens, out_stream, NULL, NULL, NULL, NULL,
+                                 SRV_MAX_GEN_TOKS);
 }
 
 /* Parse a single <function=NAME><parameter=K>V</parameter></function> block into OpenAI tool_call JSON */
@@ -1287,17 +1665,99 @@ static void sse_flush_eof(sse_stream_t *st) {
     if (st->pend.data) st->pend.data[0] = '\0';
 }
 
+/* Incremental stop-sequence holdback filter (runs before SSE parser & non-streaming collector) */
+typedef struct {
+    const srv_stops_t *stops;
+    sbuf_t buf;
+    bool triggered;
+    sse_stream_t *sse_out;
+    sbuf_t *raw_out;
+} stop_filter_t;
+
+static void stop_filter_init(stop_filter_t *sf, const srv_stops_t *stops, sse_stream_t *sse_out, sbuf_t *raw_out) {
+    memset(sf, 0, sizeof(*sf));
+    sf->stops = stops;
+    sf->sse_out = sse_out;
+    sf->raw_out = raw_out;
+    sb_init(&sf->buf, 256);
+}
+
+static void stop_filter_emit(stop_filter_t *sf, const char *s, size_t n) {
+    if (!s || n == 0u) return;
+    if (sf->sse_out) sse_feed_piece(sf->sse_out, s, n);
+    if (sf->raw_out) sb_append_n(sf->raw_out, s, n);
+}
+
+static bool stop_filter_feed(stop_filter_t *sf, const char *piece, size_t plen) {
+    if (sf->triggered || !piece || plen == 0u) return sf->triggered;
+    if (!sf->stops || sf->stops->count <= 0) {
+        stop_filter_emit(sf, piece, plen);
+        return false;
+    }
+    sb_append_n(&sf->buf, piece, plen);
+    if (!sf->buf.data || sf->buf.len == 0u) return false;
+
+    /* Check earliest complete stop sequence occurrence */
+    const char *earliest = NULL;
+    for (int i = 0; i < sf->stops->count; ++i) {
+        if (sf->stops->len[i] == 0u) continue;
+        const char *hit = strstr(sf->buf.data, sf->stops->seq[i]);
+        if (hit && (!earliest || hit < earliest)) earliest = hit;
+    }
+    if (earliest) {
+        size_t emit = (size_t)(earliest - sf->buf.data);
+        if (emit > 0u) stop_filter_emit(sf, sf->buf.data, emit);
+        sf->buf.len = 0u;
+        sf->buf.data[0] = '\0';
+        sf->triggered = true;
+        return true;
+    }
+
+    /* Hold back longest suffix that is a proper prefix of any stop sequence */
+    size_t hold = 0u;
+    for (int i = 0; i < sf->stops->count; ++i) {
+        size_t slen = sf->stops->len[i];
+        if (slen <= 1u) continue;
+        size_t max_k = (sf->buf.len < slen - 1u) ? sf->buf.len : (slen - 1u);
+        for (size_t k = max_k; k > hold; --k) {
+            if (memcmp(sf->buf.data + (sf->buf.len - k), sf->stops->seq[i], k) == 0) {
+                hold = k;
+                break;
+            }
+        }
+    }
+    if (sf->buf.len > hold) {
+        size_t emit = sf->buf.len - hold;
+        stop_filter_emit(sf, sf->buf.data, emit);
+        sb_erase_prefix(&sf->buf, emit);
+    }
+    return false;
+}
+
+static void stop_filter_flush_eof(stop_filter_t *sf) {
+    if (!sf->triggered && sf->buf.data && sf->buf.len > 0u) {
+        stop_filter_emit(sf, sf->buf.data, sf->buf.len);
+        sf->buf.len = 0u;
+        sf->buf.data[0] = '\0';
+    }
+}
+
+static void stop_filter_free(stop_filter_t *sf) {
+    sb_free(&sf->buf);
+}
+
 static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
     sbuf_t prompt_str;
-    sb_init(&prompt_str, 2048);
+    sb_init(&prompt_str, 4096);
     int max_tokens = 128;
     bool stream = false;
     hexrex_sampler_cfg_t sampler;
     size_t sys_prefix_bytes = 0u;
     bool cache_prompt = true;
+    srv_stops_t stops;
 
-    if (parse_chat_request_ex(body, &prompt_str, &max_tokens, &stream, &sampler, &sys_prefix_bytes, &cache_prompt) !=
-        0) {
+    if (parse_chat_request_ex(body, &prompt_str, &max_tokens, &stream, &sampler, &sys_prefix_bytes, &cache_prompt,
+                              &stops, ctx->max_seq) != 0) {
         sb_free(&prompt_str);
         const char *err = "{\"error\":{\"message\":\"Invalid JSON or missing messages\"}}";
         send_http_response(cfd, "400 Bad Request", "application/json", err, strlen(err));
@@ -1309,21 +1769,29 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
 
     srv_job_t *job = &ctx->cur_job;
     memset(job, 0, sizeof(*job));
-    job->n_prompt = hexrex_tok_encode(ctx->tok, prompt_str.data, true, job->prompt_ids, SRV_MAX_PROMPT_TOKS);
+    job->prompt_ids = ctx->job_prompt_ids;
+    job->n_prompt = hexrex_tok_encode(ctx->tok, prompt_str.data, true, job->prompt_ids, ctx->max_seq);
     job->max_tokens = max_tokens;
+    if (job->n_prompt > 0 && job->n_prompt + job->max_tokens > ctx->max_seq) {
+        int avail = ctx->max_seq - job->n_prompt;
+        if (avail > 0) job->max_tokens = avail;
+    }
     job->tree_nodes = ctx->tree_nodes;
     job->sampler = sampler;
     job->cache_prompt = cache_prompt;
 
     if (sys_prefix_bytes > 0u && sys_prefix_bytes < prompt_str.len && job->n_prompt > 1) {
-        char saved_ch = prompt_str.data[sys_prefix_bytes];
-        prompt_str.data[sys_prefix_bytes] = '\0';
-        int32_t sys_ids[SRV_MAX_PROMPT_TOKS];
-        int n_sys = hexrex_tok_encode(ctx->tok, prompt_str.data, true, sys_ids, SRV_MAX_PROMPT_TOKS);
-        prompt_str.data[sys_prefix_bytes] = saved_ch;
-        int match = 0;
-        while (match < n_sys && match < job->n_prompt - 1 && sys_ids[match] == job->prompt_ids[match]) match++;
-        job->sys_prefix_toks = match;
+        int32_t *sys_ids = (int32_t *)malloc((size_t)ctx->max_seq * sizeof(int32_t));
+        if (sys_ids) {
+            char saved_ch = prompt_str.data[sys_prefix_bytes];
+            prompt_str.data[sys_prefix_bytes] = '\0';
+            int n_sys = hexrex_tok_encode(ctx->tok, prompt_str.data, true, sys_ids, ctx->max_seq);
+            prompt_str.data[sys_prefix_bytes] = saved_ch;
+            int match = 0;
+            while (match < n_sys && match < job->n_prompt - 1 && sys_ids[match] == job->prompt_ids[match]) match++;
+            job->sys_prefix_toks = match;
+            free(sys_ids);
+        }
     }
     sb_free(&prompt_str);
 
@@ -1335,8 +1803,8 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
     }
 
     /* Enqueue job onto the lock-free C11 SPSC ring buffer! */
-    static uint32_t g_seq = 1u;
-    uint32_t seq = g_seq++;
+    static _Atomic uint32_t g_seq = 1u;
+    uint32_t seq = atomic_fetch_add_explicit(&g_seq, 1u, memory_order_relaxed);
     hexrex_cmd_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.seq = seq;
@@ -1370,6 +1838,8 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
         sst.alive = send_all(cfd, sse_hdr, strlen(sse_hdr));
         sst.mode = SSE_MODE_START;
         sb_init(&sst.pend, 256);
+        stop_filter_t sf;
+        stop_filter_init(&sf, &stops, &sst, NULL);
         if (!sst.alive) atomic_store_explicit(&ctx->req_cancel, 1, memory_order_release);
 
         int hit_eos = 0;
@@ -1386,15 +1856,18 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
                 hit_eos = (cpl.checksum != 0u);
                 break;
             }
-            if (!sst.alive) continue;
+            if (!sst.alive || sf.triggered) continue;
             int32_t tid = (int32_t)cpl.checksum;
             char *piece = hexrex_tok_decode(ctx->tok, &tid, 1);
             if (piece) {
-                sse_feed_piece(&sst, piece, strlen(piece));
+                if (stop_filter_feed(&sf, piece, strlen(piece))) {
+                    atomic_store_explicit(&ctx->req_cancel, 1, memory_order_release);
+                }
                 if (!sst.alive) atomic_store_explicit(&ctx->req_cancel, 1, memory_order_release);
                 free(piece);
             }
         }
+        stop_filter_flush_eof(&sf);
         sse_flush_eof(&sst);
         if (sst.alive) {
             sbuf_t fin;
@@ -1404,14 +1877,18 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
             sb_append(&fin, "\",\"object\":\"chat.completion.chunk\",\"model\":\"");
             sb_append(&fin, ctx->model_id);
             sb_append(&fin, "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"");
-            sb_append(&fin, sst.num_tool_calls > 0 ? "tool_calls" : (hit_eos ? "stop" : "length"));
+            sb_append(&fin, sst.num_tool_calls > 0 ? "tool_calls" : ((hit_eos || sf.triggered) ? "stop" : "length"));
             sb_append(&fin, "\"}]}\n\ndata: [DONE]\n\n");
             (void)send_all(cfd, fin.data, fin.len);
             sb_free(&fin);
         }
+        stop_filter_free(&sf);
         sb_free(&sst.pend);
     } else {
-        int32_t gen_ids[SRV_MAX_GEN_TOKS];
+        sbuf_t raw_buf;
+        sb_init(&raw_buf, 1024);
+        stop_filter_t sf;
+        stop_filter_init(&sf, &stops, NULL, &raw_buf);
         int n_gen = 0, hit_eos = 0;
         for (;;) {
             hexrex_cpl_t cpl;
@@ -1426,16 +1903,28 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
                 hit_eos = (cpl.checksum != 0u);
                 break;
             }
-            if (n_gen < SRV_MAX_GEN_TOKS) gen_ids[n_gen++] = (int32_t)cpl.checksum;
+            if (sf.triggered) continue;
+            int32_t tid = (int32_t)cpl.checksum;
+            n_gen++;
+            char *piece = hexrex_tok_decode(ctx->tok, &tid, 1);
+            if (piece) {
+                if (stop_filter_feed(&sf, piece, strlen(piece))) {
+                    atomic_store_explicit(&ctx->req_cancel, 1, memory_order_release);
+                }
+                free(piece);
+            }
         }
-        char *raw = hexrex_tok_decode(ctx->tok, gen_ids, n_gen);
+        stop_filter_flush_eof(&sf);
+        const bool stopped = (hit_eos != 0 || sf.triggered);
+        stop_filter_free(&sf);
+
         sbuf_t reasoning, content, tc_json;
         sb_init(&reasoning, 512);
         sb_init(&content, 512);
         sb_init(&tc_json, 512);
         int num_tc = 0;
-        extract_lfm3_structured_response(raw ? raw : "", &reasoning, &content, &tc_json, &num_tc);
-        free(raw);
+        extract_lfm3_structured_response(raw_buf.data ? raw_buf.data : "", &reasoning, &content, &tc_json, &num_tc);
+        sb_free(&raw_buf);
 
         sbuf_t resp;
         sb_init(&resp, 1024);
@@ -1461,7 +1950,7 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
                  "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,"
                  "\"total_tokens\":%d},\"hexrex_metrics\":{\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,"
                  "\"dflash2_accept\":%.2f,\"prefix_reused\":%d,\"peak_rss_mib\":%.2f}}",
-                 num_tc > 0 ? "tool_calls" : (hit_eos ? "stop" : "length"), job->n_prompt, n_gen, job->n_prompt + n_gen,
+                 num_tc > 0 ? "tool_calls" : (stopped ? "stop" : "length"), job->n_prompt, n_gen, job->n_prompt + n_gen,
                  job->prefill_tok_s, job->decode_tok_s, job->dflash2_accept, job->prefix_reused,
                  hexrex_get_peak_rss_bytes() / 1048576.0);
         sb_append(&resp, tail);
@@ -1476,63 +1965,201 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
     pthread_mutex_unlock(&ctx->req_mu);
 }
 
+/* Case-insensitive ASCII header utilities + RFC 9112 chunked transfer decoder */
+static int ascii_strncasecmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0u; i < n; ++i) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return (int)ca - (int)cb;
+        if (ca == '\0') return 0;
+    }
+    return 0;
+}
+
+static bool ascii_contains_ci(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0u || hay_len < nlen) return false;
+    for (size_t i = 0u; i + nlen <= hay_len; ++i) {
+        if (ascii_strncasecmp(hay + i, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static const char *find_http_header(const char *req, const char *hdr_end, const char *name, size_t *out_val_len) {
+    size_t nlen = strlen(name);
+    const char *line = strstr(req, "\r\n");
+    while (line && line < hdr_end) {
+        line += 2;
+        if (line >= hdr_end) break;
+        const char *eol = strstr(line, "\r\n");
+        if (!eol || eol > hdr_end) eol = hdr_end;
+        if ((size_t)(eol - line) > nlen && line[nlen] == ':' && ascii_strncasecmp(line, name, nlen) == 0) {
+            const char *v = line + nlen + 1;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            if (out_val_len) *out_val_len = (size_t)(eol - v);
+            return v;
+        }
+        line = eol;
+    }
+    if (out_val_len) *out_val_len = 0u;
+    return NULL;
+}
+
+/* Returns 1 if complete chunked body decoded, 0 if more bytes needed, -1 on syntax/size error */
+static int decode_chunked_body(const char *src, size_t src_len, sbuf_t *out) {
+    const char *p = src;
+    const char *end = src + src_len;
+    if (out) {
+        out->len = 0u;
+        if (out->data) out->data[0] = '\0';
+    }
+    while (p < end) {
+        const char *crlf = NULL;
+        for (const char *q = p; q + 1 < end; ++q) {
+            if (q[0] == '\r' && q[1] == '\n') {
+                crlf = q;
+                break;
+            }
+        }
+        if (!crlf) return 0; /* Need more bytes for chunk-size line */
+        const char *s = p;
+        while (s < crlf && (*s == ' ' || *s == '\t')) s++;
+        if (s == crlf) return -1;
+        size_t chunk_sz = 0u;
+        bool has_digit = false;
+        while (s < crlf && *s != ';' && *s != ' ' && *s != '\t') {
+            int hv = json_hex_val(*s++);
+            if (hv < 0) return -1;
+            if (chunk_sz > (SRV_MAX_REQ_BYTES >> 4)) return -1;
+            chunk_sz = (chunk_sz << 4) | (size_t)hv;
+            has_digit = true;
+        }
+        if (!has_digit) return -1;
+        p = crlf + 2;
+        if (chunk_sz == 0u) {
+            /* Terminating chunk: consume optional trailers up to empty line \r\n */
+            if (p + 2 <= end && p[0] == '\r' && p[1] == '\n') return 1;
+            for (const char *q = p; q + 3 < end; ++q) {
+                if (q[0] == '\r' && q[1] == '\n' && q[2] == '\r' && q[3] == '\n') return 1;
+            }
+            return 0;
+        }
+        if ((size_t)(end - p) < chunk_sz + 2u) return 0; /* Need more bytes */
+        if (p[chunk_sz] != '\r' || p[chunk_sz + 1] != '\n') return -1;
+        if (out) {
+            if (out->len + chunk_sz > SRV_MAX_REQ_BYTES) return -1;
+            sb_append_n(out, p, chunk_sz);
+        }
+        p += chunk_sz + 2u;
+    }
+    return 0;
+}
+
 static void handle_client(srv_ctx_t *ctx, int cfd) {
-    struct timeval rtv = {5, 0};
-    struct timeval stv = {10, 0};
+    struct timeval rtv = {10, 0};
+    struct timeval stv = {15, 0};
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 
     char *req = (char *)malloc(SRV_MAX_REQ_BYTES + 1u);
     if (!req) return;
 
-    size_t got = 0;
-    size_t expected_total = 0;
+    size_t got = 0u;
+    size_t hdr_len = 0u;
+    size_t expected_total = 0u;
     char *hdr_end = NULL;
+    bool is_chunked = false;
     bool payload_too_large = false;
+    bool bad_chunked = false;
+    sbuf_t decoded_body;
+    memset(&decoded_body, 0, sizeof(decoded_body));
 
     while (got < SRV_MAX_REQ_BYTES) {
         ssize_t n = recv(cfd, req + got, SRV_MAX_REQ_BYTES - got, 0);
-        if (n <= 0) break;
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
         got += (size_t)n;
         req[got] = '\0';
         if (!hdr_end) {
             hdr_end = strstr(req, "\r\n\r\n");
             if (hdr_end) {
-                size_t hdr_len = (size_t)(hdr_end - req) + 4u;
-                size_t clen = 0;
-                const char *cl = strstr(req, "Content-Length:");
-                if (!cl) cl = strstr(req, "content-length:");
-                if (cl && cl < hdr_end) {
-                    errno = 0;
-                    unsigned long long parsed = strtoull(cl + 15, NULL, 10);
-                    if (errno == ERANGE || parsed > (unsigned long long)(SRV_MAX_REQ_BYTES - hdr_len)) {
-                        payload_too_large = true;
+                hdr_len = (size_t)(hdr_end - req) + 4u;
+                size_t exp_len = 0u;
+                const char *exp_hdr = find_http_header(req, hdr_end, "Expect", &exp_len);
+                if (exp_hdr && ascii_contains_ci(exp_hdr, exp_len, "100-continue")) {
+                    (void)send_all(cfd, "HTTP/1.1 100 Continue\r\n\r\n", 25u);
+                }
+                size_t te_len = 0u;
+                const char *te_hdr = find_http_header(req, hdr_end, "Transfer-Encoding", &te_len);
+                if (te_hdr && ascii_contains_ci(te_hdr, te_len, "chunked")) {
+                    is_chunked = true;
+                    sb_init(&decoded_body, 1024u);
+                    int ck = decode_chunked_body(req + hdr_len, got - hdr_len, &decoded_body);
+                    if (ck == 1) break;
+                    if (ck < 0) {
+                        bad_chunked = true;
                         break;
                     }
-                    clen = (size_t)parsed;
+                } else {
+                    size_t clen = 0u;
+                    size_t cl_vlen = 0u;
+                    const char *cl = find_http_header(req, hdr_end, "Content-Length", &cl_vlen);
+                    if (cl && cl_vlen > 0u) {
+                        errno = 0;
+                        unsigned long long parsed = strtoull(cl, NULL, 10);
+                        if (errno == ERANGE || parsed > (unsigned long long)(SRV_MAX_REQ_BYTES - hdr_len)) {
+                            payload_too_large = true;
+                            break;
+                        }
+                        clen = (size_t)parsed;
+                    }
+                    expected_total = hdr_len + clen;
+                    if (got >= expected_total) break;
                 }
-                expected_total = hdr_len + clen;
-                if (got >= expected_total) break;
+            }
+        } else if (is_chunked) {
+            int ck = decode_chunked_body(req + hdr_len, got - hdr_len, &decoded_body);
+            if (ck == 1) break;
+            if (ck < 0) {
+                bad_chunked = true;
+                break;
             }
         } else if (got >= expected_total) {
             break;
         }
     }
 
+    if (is_chunked && got >= SRV_MAX_REQ_BYTES && !bad_chunked) {
+        if (decode_chunked_body(req + hdr_len, got - hdr_len, &decoded_body) != 1) payload_too_large = true;
+    }
+
     if (payload_too_large) {
         const char *err = "{\"error\":{\"message\":\"Payload Too Large\"}}";
         send_http_response(cfd, "413 Payload Too Large", "application/json", err, strlen(err));
+        sb_free(&decoded_body);
         free(req);
         return;
     }
-    if (got == 0 || !hdr_end) {
+    if (bad_chunked) {
+        const char *err = "{\"error\":{\"message\":\"Malformed chunked encoding\"}}";
+        send_http_response(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        sb_free(&decoded_body);
+        free(req);
+        return;
+    }
+    if (got == 0u || !hdr_end) {
+        sb_free(&decoded_body);
         free(req);
         return;
     }
 
     char method[16] = {0}, path[256] = {0};
     sscanf(req, "%15s %255s", method, path);
-    const char *body = hdr_end + 4;
+    const char *body = is_chunked ? (decoded_body.data ? decoded_body.data : "") : (hdr_end + 4);
 
     if (strcmp(method, "OPTIONS") == 0) {
         send_http_response(cfd, "204 No Content", "text/plain", NULL, 0);
@@ -1586,7 +2213,27 @@ static void handle_client(srv_ctx_t *ctx, int cfd) {
         send_http_response(cfd, "404 Not Found", "application/json", nf, strlen(nf));
     }
 
+    sb_free(&decoded_body);
     free(req);
+}
+
+typedef struct {
+    srv_ctx_t *ctx;
+    int cfd;
+} cli_task_t;
+
+static void *client_thread_main(void *arg) {
+    cli_task_t *t = (cli_task_t *)arg;
+    srv_ctx_t *ctx = t->ctx;
+    int cfd = t->cfd;
+    free(t);
+    handle_client(ctx, cfd);
+    close(cfd);
+    pthread_mutex_lock(&ctx->cli_mu);
+    ctx->active_clients--;
+    if (ctx->active_clients == 0) pthread_cond_signal(&ctx->cli_cv);
+    pthread_mutex_unlock(&ctx->cli_mu);
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -1641,6 +2288,7 @@ int main(int argc, char **argv) {
                 argv[0]);
         return 1;
     }
+    if (max_seq < 64) max_seq = 64;
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -1664,6 +2312,8 @@ int main(int argc, char **argv) {
     ctx.model_id = custom_model_id ? custom_model_id : (ctx.is_qwen4 ? "qwen4-35b-a3b-hx4" : "lfm3-1.7b-hx4");
     pthread_mutex_init(&ctx.req_mu, NULL);
     pthread_mutex_init(&ctx.stats_mu, NULL);
+    pthread_mutex_init(&ctx.cli_mu, NULL);
+    pthread_cond_init(&ctx.cli_cv, NULL);
     atomic_init(&ctx.req_cancel, 0);
     atomic_init(&ctx.total_requests, 0u);
     atomic_init(&ctx.total_tokens, 0u);
@@ -1671,11 +2321,22 @@ int main(int argc, char **argv) {
     atomic_init(&ctx.prefix_cache_hits, 0u);
     atomic_init(&ctx.prefix_tokens_reused, 0u);
 
+    ctx.job_prompt_ids = (int32_t *)calloc((size_t)max_seq, sizeof(int32_t));
+    ctx.kv_tokens = (int32_t *)calloc((size_t)max_seq, sizeof(int32_t));
+    if (!ctx.job_prompt_ids || !ctx.kv_tokens) {
+        fprintf(stderr, "[ERROR] OOM allocating prompt/KV token tables\n");
+        free(ctx.job_prompt_ids);
+        free(ctx.kv_tokens);
+        return 1;
+    }
+
     if (!use_cpu) {
         if (hexrex_sess_open(&ctx.dsp, false) != HEXREX_OK) ctx.dsp = NULL;
     }
     if (hexrex_tok_load(&ctx.tok, tok_path) != 0) {
         fprintf(stderr, "[ERROR] Failed to load tokenizer: %s\n", tok_path);
+        free(ctx.job_prompt_ids);
+        free(ctx.kv_tokens);
         return 1;
     }
 
@@ -1686,13 +2347,15 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[ERROR] Failed to load Qwen4 model: %s\n", model_path);
             return 1;
         }
+        (void)qwen4_prefix_snap_init(&ctx.qsnap_sys, &ctx.qmodel, (uint32_t)max_seq, false);
+        (void)qwen4_prefix_snap_init(&ctx.qsnap_turn, &ctx.qmodel, (uint32_t)max_seq, true);
+        (void)qwen4_prefix_snap_init(&ctx.qsnap_post, &ctx.qmodel, (uint32_t)max_seq, false);
     } else {
         if (lfm3_model_load(&ctx.model, model_path, ctx.dsp) != HEXREX_OK ||
             lfm3_state_alloc(&ctx.state, &ctx.model, (uint32_t)max_seq, 64u) != HEXREX_OK) {
             fprintf(stderr, "[ERROR] Failed to load LFM3 model: %s\n", model_path);
             return 1;
         }
-        ctx.kv_tokens = (int32_t *)calloc((size_t)max_seq, sizeof(int32_t));
         (void)lfm3_prefix_snap_init(&ctx.snap_sys, (uint32_t)max_seq, false);
         (void)lfm3_prefix_snap_init(&ctx.snap_turn, (uint32_t)max_seq, true);
         (void)lfm3_prefix_snap_init(&ctx.snap_post, (uint32_t)max_seq, false);
@@ -1739,7 +2402,7 @@ int main(int argc, char **argv) {
         perror("bind");
         return 1;
     }
-    if (listen(sfd, 16) != 0) {
+    if (listen(sfd, 32) != 0) {
         perror("listen");
         return 1;
     }
@@ -1762,16 +2425,52 @@ int main(int argc, char **argv) {
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) continue;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        pthread_mutex_lock(&ctx.cli_mu);
+        bool can_spawn = (ctx.active_clients < SRV_MAX_CLIENTS);
+        if (can_spawn) ctx.active_clients++;
+        pthread_mutex_unlock(&ctx.cli_mu);
+
+        if (can_spawn) {
+            cli_task_t *task = (cli_task_t *)malloc(sizeof(cli_task_t));
+            pthread_t ctid;
+            if (task) {
+                task->ctx = &ctx;
+                task->cfd = cfd;
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                if (pthread_create(&ctid, &attr, client_thread_main, task) == 0) {
+                    pthread_attr_destroy(&attr);
+                    continue;
+                }
+                pthread_attr_destroy(&attr);
+                free(task);
+            }
+            pthread_mutex_lock(&ctx.cli_mu);
+            ctx.active_clients--;
+            if (ctx.active_clients == 0) pthread_cond_signal(&ctx.cli_cv);
+            pthread_mutex_unlock(&ctx.cli_mu);
+        }
         handle_client(&ctx, cfd);
         close(cfd);
     }
 
     close(sfd);
     atomic_store_explicit(&ctx.req_cancel, 1, memory_order_release);
+    pthread_mutex_lock(&ctx.cli_mu);
+    while (ctx.active_clients > 0) {
+        pthread_cond_wait(&ctx.cli_cv, &ctx.cli_mu);
+    }
+    pthread_mutex_unlock(&ctx.cli_mu);
+
     atomic_store_explicit(&ctx.ring->shutdown, 1u, memory_order_release);
     pthread_join(ctx.worker_tid, NULL);
     free(ctx.ring);
     if (ctx.is_qwen4) {
+        qwen4_prefix_snap_free(&ctx.qsnap_sys);
+        qwen4_prefix_snap_free(&ctx.qsnap_turn);
+        qwen4_prefix_snap_free(&ctx.qsnap_post);
         qwen4_state_free(&ctx.qstate);
         qwen4_model_free(&ctx.qmodel);
     } else {
@@ -1782,12 +2481,15 @@ int main(int argc, char **argv) {
         lfm3_prefix_snap_free(&ctx.snap_sys);
         lfm3_prefix_snap_free(&ctx.snap_turn);
         lfm3_prefix_snap_free(&ctx.snap_post);
-        free(ctx.kv_tokens);
         lfm3_state_free(&ctx.state);
         lfm3_model_free(&ctx.model);
     }
+    free(ctx.kv_tokens);
+    free(ctx.job_prompt_ids);
     hexrex_tok_free(ctx.tok);
     if (ctx.dsp) hexrex_sess_close(ctx.dsp);
+    pthread_cond_destroy(&ctx.cli_cv);
+    pthread_mutex_destroy(&ctx.cli_mu);
     pthread_mutex_destroy(&ctx.stats_mu);
     pthread_mutex_destroy(&ctx.req_mu);
     return 0;

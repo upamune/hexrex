@@ -22,6 +22,7 @@ Verifies:
 import os
 import re
 import sys
+import json
 import struct
 import tempfile
 import subprocess
@@ -585,11 +586,86 @@ def main():
         print(f"36-tok prefill cosine vs PyTorch: {cos36:.6f} (gate >= 0.999) | top1={top1_36}")
         print(f"gdn_hmx32={hmx32_cnt} (>0) | moe_grp={grp36} < expert_exec={exec36} | ring_ops={ring36}")
 
+        # ---- GATE 3E: HF 3D Fused MoE (gate_up_proj + down_proj, both [E,2I,H] & transposed [E,H,2I]) ----
+        quant_bin = os.path.abspath("build/host/hexrex-quant")
+        fused3d_ok = True
+        for layout_name, transposed in [("std_[E,2I,H]", False), ("trans_[E,H,2I]", True)]:
+            st_dir = os.path.join(td, f"hf3d_{layout_name}")
+            os.makedirs(st_dir, exist_ok=True)
+            cfg_hf = {
+                "architectures": ["Qwen3NextForCausalLM"],
+                "vocab_size": cfg32["vocab"],
+                "hidden_size": H32,
+                "intermediate_size": I32,
+                "moe_intermediate_size": I32,
+                "num_hidden_layers": cfg32["L"],
+                "num_attention_heads": cfg32["attn_heads"],
+                "num_key_value_heads": cfg32["attn_kv_heads"],
+                "head_dim": cfg32["attn_head_dim"],
+                "num_experts": E32,
+                "num_experts_per_tok": cfg32["top_k"],
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 10000000.0,
+                "partial_rotary_factor": 0.25,
+                "linear_conv_kernel_dim": cfg32["conv_k"],
+                "layer_types": ["linear_attention", "full_attention"],
+            }
+            with open(os.path.join(st_dir, "config.json"), "w") as cf:
+                json.dump(cfg_hf, cf)
+            # Build raw safetensors with 3D fused gate_up_proj & down_proj!
+            st_hdr = {}
+            payload = bytearray()
+            for k, v in W32.items():
+                if k.endswith("mlp.experts"):
+                    gu_list = [torch.cat([w1, w3], dim=0) for (w1, w3, _w2) in v]  # each [2I, H]
+                    dn_list = [w2 for (_w1, _w3, w2) in v]                         # each [H, I]
+                    gu_3d = torch.stack(gu_list, dim=0)  # [E, 2I, H]
+                    dn_3d = torch.stack(dn_list, dim=0)  # [E, H, I]
+                    if transposed:
+                        gu_3d = gu_3d.transpose(1, 2).contiguous()  # [E, H, 2I]
+                        dn_3d = dn_3d.transpose(1, 2).contiguous()  # [E, I, H]
+                    for nm, ten in [(k + ".gate_up_proj", gu_3d), (k + ".down_proj", dn_3d)]:
+                        raw = ten.numpy().astype(np.float32).tobytes()
+                        s0 = len(payload)
+                        payload += raw
+                        st_hdr[nm] = {"dtype": "F32", "shape": list(ten.shape), "data_offsets": [s0, len(payload)]}
+                else:
+                    arr = v.numpy().astype(np.float32)
+                    raw = arr.tobytes()
+                    s0 = len(payload)
+                    payload += raw
+                    st_hdr[k] = {"dtype": "F32", "shape": list(arr.shape), "data_offsets": [s0, len(payload)]}
+            hdr_bytes = json.dumps(st_hdr).encode("utf-8")
+            with open(os.path.join(st_dir, "model.safetensors"), "wb") as sf:
+                sf.write(struct.pack("<Q", len(hdr_bytes)))
+                sf.write(hdr_bytes)
+                sf.write(payload)
+
+            out_hxr = os.path.join(td, f"qwen4_3d_{layout_name}.hxr")
+            subprocess.run(
+                [quant_bin, "--input", st_dir, "--output", out_hxr, "--arch", "auto",
+                 "--mode", "f32", "--expert-mode", "hx4", "--threads", "4"],
+                check=True, capture_output=True, text=True,
+            )
+            dump_3d = out_hxr + ".logits.bin"
+            subprocess.run(
+                [QWEN4_BIN, "--model", out_hxr, "--tokens", ",".join(str(x) for x in prompt36[:8]),
+                 "--max-tokens", "2", "--ram-budget-mb", "4", "--dump-logits", dump_3d, "--threads", "4"],
+                check=True, capture_output=True, text=True, env=env_r,
+            )
+            lg_3d = np.fromfile(dump_3d, dtype=np.float32)
+            ref8 = run_pytorch_qwen4(cfg32, W32, prompt36[:8], lambda a, b, c: np.zeros(H32, dtype=np.float32))
+            cos_3d = cosine(ref8, lg_3d)
+            print(f"--- [GATE 3E: HF 3D Fused MoE {layout_name} -> HX4 slabs] cosine={cos_3d:.6f} (gate >= 0.990) ---")
+            if not (cos_3d >= 0.990):
+                fused3d_ok = False
+
     ok = (
         (cos_f32 >= 0.9999) and top1_f32
         and (cos_hx4 >= 0.990) and (rss_hx4 < 512.0)
         and (cos_ring >= 0.990) and (cos_ring_vs_cpu >= 0.9999) and (ring_ops > 0) and toks_ring_match
         and (cos36 >= 0.999) and top1_36 and (hmx32_cnt > 0) and (grp36 < exec36) and (ring36 > 0)
+        and fused3d_ok
     )
     print("\n=========================================================================")
     print("PHASE 3 GATE RESULT:", "PASS!" if ok else "FAIL!")

@@ -257,30 +257,134 @@ def main():
         assert len(chunks) >= 2 and (len(s_reason) > 0 or len(s_content) > 0)
         print(f"[6/8] SSE Structured Stream -> {len(chunks)} chunks | reasoning={s_reason[:50]!r} | content={s_content[:50]!r}")
 
-        # 7. OpenAI tools schema + /metrics telemetry
+        # 7. OpenAI system + tools + multi-turn tool_calls + role=tool + stop + chunked + concurrent /health
+        tools_spec = [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file from disk",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            },
+        }]
         st, _, tbody = http_post_json(BASE, "/v1/chat/completions", {
             "model": "lfm3-1.7b-hx4",
-            "messages": [{"role": "user", "content": "Read Makefile using read_file."}],
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "read_file",
-                    "description": "Read a file from disk",
-                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            "messages": [
+                {"role": "system", "content": "You are a coding agent."},
+                {"role": "user", "content": "Read Makefile using read_file."},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"Makefile\"}"},
+                    }],
                 },
-            }],
-            "max_tokens": 32, "stream": False,
+                {"role": "tool", "tool_call_id": "call_0", "content": "CC=gcc\nCFLAGS=-O3\n"},
+                {"role": "user", "content": "What compiler is set in Makefile?"},
+            ],
+            "tools": tools_spec,
+            "presence_penalty": 0.1,
+            "frequency_penalty": 0.1,
+            "max_tokens": 24, "stream": False,
         })
         tresp = json.loads(tbody)
         assert st == 200 and tresp["usage"]["completion_tokens"] > 0
 
+        # 7B. Stop sequence verification (non-streaming + SSE streaming)
+        # First get a baseline 20-token completion so we pick a guaranteed substring as stop sequence
+        st, _, base_b = http_post_json(BASE, "/v1/chat/completions", {
+            "model": "lfm3-1.7b-hx4",
+            "messages": [{"role": "user", "content": "Count from 1 to 10 separated by commas."}],
+            "max_tokens": 24, "stream": False,
+        })
+        base_r = json.loads(base_b)
+        base_txt = base_r["choices"][0]["message"].get("content", "") or base_r["choices"][0]["message"].get("reasoning_content", "")
+        stop_tok = base_txt[2:5] if len(base_txt) >= 6 else " "
+        st, _, st_b = http_post_json(BASE, "/v1/chat/completions", {
+            "model": "lfm3-1.7b-hx4",
+            "messages": [{"role": "user", "content": "Count from 1 to 10 separated by commas."}],
+            "stop": [stop_tok, "<|END|>"],
+            "max_tokens": 24, "stream": False,
+        })
+        st_r = json.loads(st_b)
+        st_txt = (st_r["choices"][0]["message"].get("content", "") +
+                  st_r["choices"][0]["message"].get("reasoning_content", ""))
+        assert st == 200 and st_r["choices"][0]["finish_reason"] == "stop" and stop_tok not in st_txt, (
+            f"Stop sequence failed! stop={stop_tok!r} finish={st_r['choices'][0]['finish_reason']} txt={st_txt!r}"
+        )
+
+        st, ct, st_sse = http_post_json(BASE, "/v1/chat/completions", {
+            "model": "lfm3-1.7b-hx4",
+            "messages": [{"role": "user", "content": "Count from 1 to 10 separated by commas."}],
+            "stop": stop_tok,
+            "max_tokens": 24, "stream": True,
+        })
+        sse_ch = [json.loads(ln[6:]) for ln in st_sse.splitlines() if ln.startswith("data: {")]
+        sse_txt = "".join(
+            c["choices"][0]["delta"].get("content", "") + c["choices"][0]["delta"].get("reasoning_content", "")
+            for c in sse_ch
+        )
+        assert st == 200 and sse_ch[-1]["choices"][0]["finish_reason"] == "stop" and stop_tok not in sse_txt
+
+        # 7C. Transfer-Encoding: chunked + case-insensitive headers over raw TCP socket
+        import socket, threading
+        ck_payload = json.dumps({
+            "model": "lfm3-1.7b-hx4",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 6, "stream": False,
+        }).encode("utf-8")
+        half = len(ck_payload) // 2
+        chunked_req = (
+            b"POST /v1/chat/completions HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"cOnTeNt-TyPe: application/json\r\n"
+            b"tRaNsFeR-eNcOdInG: chunked\r\n\r\n"
+            + f"{half:x}\r\n".encode() + ck_payload[:half] + b"\r\n"
+            + f"{len(ck_payload)-half:x}\r\n".encode() + ck_payload[half:] + b"\r\n"
+            + b"0\r\n\r\n"
+        )
+        with socket.create_connection(("127.0.0.1", PORT), timeout=30) as sock:
+            sock.sendall(chunked_req)
+            raw_resp = b""
+            while True:
+                d = sock.recv(4096)
+                if not d:
+                    break
+                raw_resp += d
+        assert b"200 OK" in raw_resp and b"chat.completion" in raw_resp
+
+        # 7D. Concurrent /health & /metrics responsiveness WHILE generation is running!
+        gen_done = threading.Event()
+        gen_err = []
+        def bg_gen():
+            try:
+                http_post_json(BASE, "/v1/chat/completions", {
+                    "model": "lfm3-1.7b-hx4",
+                    "messages": [{"role": "user", "content": "Explain virtual memory briefly."}],
+                    "max_tokens": 32, "stream": False, "cache_prompt": False,
+                })
+            except Exception as exc:
+                gen_err.append(exc)
+            finally:
+                gen_done.set()
+        t_bg = threading.Thread(target=bg_gen)
+        t_bg.start()
+        time.sleep(0.05)
+        t_h0 = time.monotonic()
+        st_h, _, _ = http_get(BASE, "/health")
+        st_m, _, mbody = http_get(BASE, "/metrics")
+        h_ms = (time.monotonic() - t_h0) * 1000.0
+        t_bg.join(timeout=60)
+        assert not gen_err and st_h == 200 and st_m == 200 and h_ms < 1000.0, f"Concurrent health slow: {h_ms:.1f} ms"
+
         st, _, mbody = http_get(BASE, "/metrics")
         metrics = json.loads(mbody)
-        assert (st == 200 and metrics["total_requests"] >= 6 and metrics["ring_ops"] > 20
+        assert (st == 200 and metrics["total_requests"] >= 9 and metrics["ring_ops"] > 20
                 and metrics["dflash2_enabled"] and metrics["prefix_cache_hits"] >= 2
                 and metrics["prefix_tokens_reused"] > 0)
-        print(f"[7/8] GET /metrics -> {st} cache_hits={metrics['prefix_cache_hits']} "
-              f"reused={metrics['prefix_tokens_reused']} ring_ops={metrics['ring_ops']}")
+        print(f"[7/8] Coding-agent API (system+tools, multi-turn tool_calls, stop={stop_tok!r}, chunked, "
+              f"concurrent /health={h_ms:.1f}ms) -> PASS!")
     finally:
         proc.send_signal(signal.SIGTERM)
         try:
@@ -288,7 +392,7 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
 
-    # 8. Qwen4-35B-A3B Auto-Detect HTTP Server Mode (JSON + SSE + Live Ring Loopback!)
+    # 8. Qwen4-35B-A3B Auto-Detect HTTP Server Mode (JSON + SSE + Live Ring + Multi-Turn Prefix Cache!)
     with tempfile.TemporaryDirectory() as td:
         q4_hxr, q4_tok = build_tiny_qwen4_and_tok(td)
         env_q4 = os.environ.copy()
@@ -306,25 +410,43 @@ def main():
             hj = json.loads(hbody)
             assert st == 200 and hj["arch"] == "qwen4" and hj["dflash2"] is False
 
+            qsys = {"role": "system", "content": "sys"}
             st, _, qresp_b = http_post_json(BASE_Q4, "/v1/chat/completions", {
                 "model": "qwen4-35b-a3b-hx4",
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 8, "stream": False,
+                "messages": [qsys, {"role": "user", "content": "hi"}],
+                "max_tokens": 6, "stream": False,
             })
             qr = json.loads(qresp_b)
             assert st == 200 and qr["usage"]["completion_tokens"] > 0
 
+            # Turn 2 on Qwen4: same system prompt -> MUST hit Qwen4 GDN/KV prefix cache & match uncached!
+            q2_msgs = [qsys, {"role": "user", "content": "ok"}]
+            st, _, q2_c_b = http_post_json(BASE_Q4, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b-hx4", "messages": q2_msgs, "max_tokens": 6, "stream": False,
+            })
+            q2_c = json.loads(q2_c_b)
+            st, _, q2_n_b = http_post_json(BASE_Q4, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b-hx4", "messages": q2_msgs, "max_tokens": 6, "stream": False,
+                "cache_prompt": False,
+            })
+            q2_n = json.loads(q2_n_b)
+            assert q2_c["hexrex_metrics"]["prefix_reused"] > 0 and q2_n["hexrex_metrics"]["prefix_reused"] == 0
+            assert q2_c["choices"][0]["message"] == q2_n["choices"][0]["message"], (
+                f"Qwen4 prefix cache mismatch!\nCached:   {q2_c['choices'][0]['message']}\n"
+                f"Uncached: {q2_n['choices'][0]['message']}"
+            )
+
             st, ct, qsse = http_post_json(BASE_Q4, "/v1/chat/completions", {
                 "model": "qwen4-35b-a3b-hx4",
-                "messages": [{"role": "user", "content": "hi"}],
+                "messages": [qsys, {"role": "user", "content": "hi"}],
                 "max_tokens": 6, "stream": True, "temperature": 0.8, "seed": 7,
             })
             assert st == 200 and "text/event-stream" in ct and "data: [DONE]" in qsse
             st, _, qmet_b = http_get(BASE_Q4, "/metrics")
             qm = json.loads(qmet_b)
-            assert st == 200 and qm["arch"] == "qwen4" and qm["total_requests"] >= 2
-            print(f"[8/8] Qwen4 HTTP Server Mode (Live Ring) -> PASS! arch={qm['arch']} "
-                  f"reqs={qm['total_requests']} toks={qm['total_tokens']}")
+            assert st == 200 and qm["arch"] == "qwen4" and qm["total_requests"] >= 4 and qm["prefix_cache_hits"] >= 1
+            print(f"[8/8] Qwen4 HTTP Server Mode (Live Ring + Prefix Cache reused={q2_c['hexrex_metrics']['prefix_reused']} tok) -> PASS! "
+                  f"arch={qm['arch']} reqs={qm['total_requests']} toks={qm['total_tokens']}")
         finally:
             qproc.send_signal(signal.SIGTERM)
             try:

@@ -838,11 +838,84 @@ static bool parse_qwen4_expert_name(const char *name, uint32_t *out_l, uint32_t 
     return true;
 }
 
+/* Parse HF 3D fused MoE expert tensors (Qwen3/3.5/4 style):
+ *   model.layers.<L>.mlp.experts.gate_up_proj[.weight] -> kind 0 ([E, 2I, H] or [E, H, 2I])
+ *   model.layers.<L>.mlp.experts.down_proj[.weight]    -> kind 1 ([E, H, I]  or [E, I, H]) */
+static bool parse_qwen4_fused3d_name(const char *name, uint32_t *out_l, uint32_t *out_kind) {
+    unsigned int l = 0u;
+    char tail[48] = {0};
+    if (sscanf(name, "model.layers.%u.mlp.experts.%47s", &l, tail) != 2) return false;
+    if (l >= QUANT_MAX_LAYERS) return false;
+    if (strcmp(tail, "gate_up_proj") == 0 || strcmp(tail, "gate_up_proj.weight") == 0) {
+        *out_l = l;
+        *out_kind = 0u;
+        return true;
+    }
+    if (strcmp(tail, "down_proj") == 0 || strcmp(tail, "down_proj.weight") == 0) {
+        *out_l = l;
+        *out_kind = 1u;
+        return true;
+    }
+    return false;
+}
+
+static inline float read_elem_as_f32(const void *src_v, int src_kind, size_t idx) {
+    if (src_kind == 0) return ((const float *)src_v)[idx];
+    if (src_kind == 1) return hexrex_bf16_to_f32(((const uint16_t *)src_v)[idx]);
+    return hexrex_fp16_to_f32(((const uint16_t *)src_v)[idx]);
+}
+
+/* Extract a [rows, cols] FP32 matrix slice for `expert_idx` from a 3D tensor `[E, S1, S2]`.
+ *   - !transposed: expert slab is [S1, cols], take rows [row_off .. row_off + rows)
+ *   -  transposed: expert slab is [cols, S2], transpose rows [row_off .. row_off + rows) from axis 2 */
+static int extract_3d_slice_to_f32(const st_entry_t *e, const void *src_v, uint32_t expert_idx, uint32_t row_off,
+                                   uint32_t rows, uint32_t cols, bool transposed, float *dst) {
+    int src_kind = -1;
+    if (strcmp(e->dtype, "F32") == 0)
+        src_kind = 0;
+    else if (strcmp(e->dtype, "BF16") == 0)
+        src_kind = 1;
+    else if (strcmp(e->dtype, "F16") == 0)
+        src_kind = 2;
+    else
+        return -1;
+
+    const size_t s1 = (size_t)e->shape[1];
+    const size_t s2 = (size_t)e->shape[2];
+    const size_t exp_base = (size_t)expert_idx * s1 * s2;
+
+    if (!transposed) {
+        const size_t base = exp_base + (size_t)row_off * s2;
+        const size_t total = (size_t)rows * cols;
+        if (src_kind == 0) {
+            memcpy(dst, (const float *)src_v + base, total * sizeof(float));
+        } else {
+            for (size_t i = 0u; i < total; ++i) dst[i] = read_elem_as_f32(src_v, src_kind, base + i);
+        }
+    } else {
+        for (uint32_t r = 0u; r < rows; ++r) {
+            float *drow = dst + (size_t)r * cols;
+            const size_t col_off = (size_t)row_off + r;
+            for (uint32_t c = 0u; c < cols; ++c) {
+                drow[c] = read_elem_as_f32(src_v, src_kind, exp_base + (size_t)c * s2 + col_off);
+            }
+        }
+    }
+    return 0;
+}
+
 typedef struct {
     bool is_slab;
+    bool is_fused3d;
     uint32_t entry_idx; /* if !is_slab */
     uint32_t layer_idx; /* if is_slab */
     uint32_t num_experts;
+    uint32_t gu_idx;
+    uint32_t dn_idx;
+    uint32_t moe_H;
+    uint32_t moe_I;
+    bool gu_transposed;
+    bool dn_transposed;
     hxr_dtype_t dtype;
     uint64_t w1_bytes;
     uint64_t w3_bytes;
@@ -1210,7 +1283,7 @@ int main(int argc, char **argv) {
     }
     if (eff_cfg) apply_config_json(eff_cfg, &hdr, &arch, arch_is_auto);
 
-    /* 3. Detect per-expert Qwen4 weights to pack into contiguous 4096B-aligned .experts.slabs! */
+    /* 3. Detect per-expert 2D OR HF 3D fused Qwen3/4 MoE weights to pack into 4096B-aligned .experts.slabs! */
     int32_t *exp_map = (int32_t *)malloc((size_t)QUANT_MAX_LAYERS * QUANT_MAX_EXPERTS * 3u * sizeof(int32_t));
     if (!exp_map) {
         free(entries);
@@ -1219,7 +1292,23 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0u; i < (size_t)QUANT_MAX_LAYERS * QUANT_MAX_EXPERTS * 3u; ++i) exp_map[i] = -1;
     uint32_t layer_max_e[QUANT_MAX_LAYERS];
+    int32_t fused3d_gu[QUANT_MAX_LAYERS];
+    int32_t fused3d_dn[QUANT_MAX_LAYERS];
+    bool layer_is_fused3d[QUANT_MAX_LAYERS];
+    uint32_t layer_moe_H[QUANT_MAX_LAYERS];
+    uint32_t layer_moe_I[QUANT_MAX_LAYERS];
+    bool layer_gu_trans[QUANT_MAX_LAYERS];
+    bool layer_dn_trans[QUANT_MAX_LAYERS];
     memset(layer_max_e, 0, sizeof(layer_max_e));
+    memset(layer_is_fused3d, 0, sizeof(layer_is_fused3d));
+    memset(layer_moe_H, 0, sizeof(layer_moe_H));
+    memset(layer_moe_I, 0, sizeof(layer_moe_I));
+    memset(layer_gu_trans, 0, sizeof(layer_gu_trans));
+    memset(layer_dn_trans, 0, sizeof(layer_dn_trans));
+    for (uint32_t l = 0u; l < QUANT_MAX_LAYERS; ++l) {
+        fused3d_gu[l] = -1;
+        fused3d_dn[l] = -1;
+    }
     uint32_t total_slabs = 0u;
 
     for (uint32_t i = 0u; i < num_entries; ++i) {
@@ -1227,29 +1316,73 @@ int main(int argc, char **argv) {
         if (parse_qwen4_expert_name(entries[i].name, &l, &e, &p)) {
             exp_map[((size_t)l * QUANT_MAX_EXPERTS + e) * 3u + p] = (int32_t)i;
             if (e + 1u > layer_max_e[l]) layer_max_e[l] = e + 1u;
+        } else if (entries[i].ndim == 3u && parse_qwen4_fused3d_name(entries[i].name, &l, &p)) {
+            if (p == 0u)
+                fused3d_gu[l] = (int32_t)i;
+            else
+                fused3d_dn[l] = (int32_t)i;
         }
     }
     for (uint32_t l = 0u; l < QUANT_MAX_LAYERS; ++l) {
-        if (layer_max_e[l] == 0u) continue;
-        bool complete = true;
-        for (uint32_t e = 0u; e < layer_max_e[l]; ++e) {
-            for (uint32_t p = 0u; p < 3u; ++p) {
-                if (exp_map[((size_t)l * QUANT_MAX_EXPERTS + e) * 3u + p] < 0) {
-                    complete = false;
-                    break;
-                }
-            }
-            if (!complete) break;
-        }
-        if (complete) {
+        if (layer_max_e[l] > 0u) {
+            bool complete = true;
             for (uint32_t e = 0u; e < layer_max_e[l]; ++e) {
                 for (uint32_t p = 0u; p < 3u; ++p) {
-                    entries[exp_map[((size_t)l * QUANT_MAX_EXPERTS + e) * 3u + p]].consumed_by_slab = true;
+                    if (exp_map[((size_t)l * QUANT_MAX_EXPERTS + e) * 3u + p] < 0) {
+                        complete = false;
+                        break;
+                    }
+                }
+                if (!complete) break;
+            }
+            if (complete) {
+                for (uint32_t e = 0u; e < layer_max_e[l]; ++e) {
+                    for (uint32_t p = 0u; p < 3u; ++p) {
+                        entries[exp_map[((size_t)l * QUANT_MAX_EXPERTS + e) * 3u + p]].consumed_by_slab = true;
+                    }
+                }
+                total_slabs++;
+                continue;
+            }
+            layer_max_e[l] = 0u;
+        }
+
+        if (fused3d_gu[l] >= 0 && fused3d_dn[l] >= 0) {
+            const st_entry_t *gu = &entries[fused3d_gu[l]];
+            const st_entry_t *dn = &entries[fused3d_dn[l]];
+            const uint32_t E = gu->shape[0];
+            if (E > 0u && E <= QUANT_MAX_EXPERTS && dn->shape[0] == E) {
+                const uint32_t s1 = gu->shape[1], s2 = gu->shape[2];
+                const uint32_t d1 = dn->shape[1], d2 = dn->shape[2];
+                /* Candidate A: gu=[E, 2I, H]; Candidate B: gu=[E, H, 2I] */
+                bool cand_a = ((s1 & 1u) == 0u) && ((d1 == s2 && d2 == s1 / 2u) || (d2 == s2 && d1 == s1 / 2u));
+                bool cand_b = ((s2 & 1u) == 0u) && ((d1 == s1 && d2 == s2 / 2u) || (d2 == s1 && d1 == s2 / 2u));
+                bool use_b = false;
+                if (cand_a && cand_b) {
+                    if (s1 != s2) {
+                        use_b = (s1 == hdr.hidden_size && s2 != hdr.hidden_size);
+                    } else {
+                        /* Square gate_up (2*I == H): infer orientation from rectangular down_proj! */
+                        use_b = (d1 == s1 / 2u && d2 == s1);
+                    }
+                } else if (cand_b) {
+                    use_b = true;
+                }
+                if (cand_a || cand_b) {
+                    uint32_t H = use_b ? s1 : s2;
+                    uint32_t I = use_b ? (s2 / 2u) : (s1 / 2u);
+                    bool dn_t = (d1 == I && d2 == H && !(d1 == H && d2 == I));
+                    layer_max_e[l] = E;
+                    layer_is_fused3d[l] = true;
+                    layer_moe_H[l] = H;
+                    layer_moe_I[l] = I;
+                    layer_gu_trans[l] = use_b;
+                    layer_dn_trans[l] = dn_t;
+                    entries[fused3d_gu[l]].consumed_by_slab = true;
+                    entries[fused3d_dn[l]].consumed_by_slab = true;
+                    total_slabs++;
                 }
             }
-            total_slabs++;
-        } else {
-            layer_max_e[l] = 0u;
         }
     }
 
@@ -1308,20 +1441,36 @@ int main(int argc, char **argv) {
 
     for (uint32_t l = 0u; l < QUANT_MAX_LAYERS; ++l) {
         if (layer_max_e[l] == 0u) continue;
-        const st_entry_t *e0_w1 = &entries[exp_map[((size_t)l * QUANT_MAX_EXPERTS + 0u) * 3u + 0u]];
-        const st_entry_t *e0_w3 = &entries[exp_map[((size_t)l * QUANT_MAX_EXPERTS + 0u) * 3u + 1u]];
-        const st_entry_t *e0_w2 = &entries[exp_map[((size_t)l * QUANT_MAX_EXPERTS + 0u) * 3u + 2u]];
-        uint64_t n1 = (uint64_t)e0_w1->shape[0] * e0_w1->shape[1];
-        uint64_t n3 = (uint64_t)e0_w3->shape[0] * e0_w3->shape[1];
-        uint64_t n2 = (uint64_t)e0_w2->shape[0] * e0_w2->shape[1];
+        uint32_t w1_N, w1_K, w3_N, w3_K, w2_N, w2_K;
+        if (layer_is_fused3d[l]) {
+            w1_N = w3_N = layer_moe_I[l];
+            w1_K = w3_K = layer_moe_H[l];
+            w2_N = layer_moe_H[l];
+            w2_K = layer_moe_I[l];
+        } else {
+            const st_entry_t *e0_w1 = &entries[exp_map[((size_t)l * QUANT_MAX_EXPERTS + 0u) * 3u + 0u]];
+            const st_entry_t *e0_w3 = &entries[exp_map[((size_t)l * QUANT_MAX_EXPERTS + 0u) * 3u + 1u]];
+            const st_entry_t *e0_w2 = &entries[exp_map[((size_t)l * QUANT_MAX_EXPERTS + 0u) * 3u + 2u]];
+            w1_N = e0_w1->shape[0];
+            w1_K = e0_w1->shape[1];
+            w3_N = e0_w3->shape[0];
+            w3_K = e0_w3->shape[1];
+            w2_N = e0_w2->shape[0];
+            w2_K = e0_w2->shape[1];
+        }
+        if (hdr.num_experts == 0u) hdr.num_experts = layer_max_e[l];
+        if (hdr.moe_intermediate == 0u) hdr.moe_intermediate = w1_N;
+
+        uint64_t n1 = (uint64_t)w1_N * w1_K;
+        uint64_t n3 = (uint64_t)w3_N * w3_K;
+        uint64_t n2 = (uint64_t)w2_N * w2_K;
         hxr_dtype_t dt = exp_dt;
-        if ((dt == HXR_DTYPE_HX4_V81 || dt == HXR_DTYPE_HX2_V81) &&
-            ((e0_w1->shape[0] & 31u) != 0u || (e0_w1->shape[1] & 31u) != 0u)) {
+        if ((dt == HXR_DTYPE_HX4_V81 || dt == HXR_DTYPE_HX2_V81) && ((w1_N & 31u) != 0u || (w1_K & 31u) != 0u)) {
             dt = HXR_DTYPE_F32;
         }
-        uint64_t b1 = bytes_for_matrix(dt, e0_w1->shape[0], e0_w1->shape[1], n1);
-        uint64_t b3 = bytes_for_matrix(dt, e0_w3->shape[0], e0_w3->shape[1], n3);
-        uint64_t b2 = bytes_for_matrix(dt, e0_w2->shape[0], e0_w2->shape[1], n2);
+        uint64_t b1 = bytes_for_matrix(dt, w1_N, w1_K, n1);
+        uint64_t b3 = bytes_for_matrix(dt, w3_N, w3_K, n3);
+        uint64_t b2 = bytes_for_matrix(dt, w2_N, w2_K, n2);
         uint64_t slab_b = b1 + b3 + b2;
 
         hxr_tensor_desc_t *d = &descs[oi];
@@ -1335,8 +1484,17 @@ int main(int argc, char **argv) {
         cur_off = align_up(cur_off + d->nbytes, HXR_ALIGN);
 
         plans[oi].is_slab = true;
+        plans[oi].is_fused3d = layer_is_fused3d[l];
         plans[oi].layer_idx = l;
         plans[oi].num_experts = layer_max_e[l];
+        if (layer_is_fused3d[l]) {
+            plans[oi].gu_idx = (uint32_t)fused3d_gu[l];
+            plans[oi].dn_idx = (uint32_t)fused3d_dn[l];
+            plans[oi].moe_H = layer_moe_H[l];
+            plans[oi].moe_I = layer_moe_I[l];
+            plans[oi].gu_transposed = layer_gu_trans[l];
+            plans[oi].dn_transposed = layer_dn_trans[l];
+        }
         plans[oi].dtype = dt;
         plans[oi].w1_bytes = b1;
         plans[oi].w3_bytes = b3;
@@ -1386,6 +1544,8 @@ int main(int argc, char **argv) {
     shard_mapper_init(&sm, shards, num_shards);
     uint8_t *work_buf = NULL;
     size_t work_cap = 0u;
+    float *slice_f32 = NULL;
+    size_t slice_cap = 0u;
 
     for (uint32_t i = 0u; i < out_count; ++i) {
         const out_plan_t *pl = &plans[i];
@@ -1410,6 +1570,63 @@ int main(int argc, char **argv) {
             }
             if (write_all(ofd, work_buf, (size_t)d->nbytes) != 0) goto fail;
             file_pos += d->nbytes;
+        } else if (pl->is_fused3d) {
+            /* Stream-slice 3D HF fused gate_up_proj & down_proj one expert [w1 | w3 | w2] at a time! */
+            uint64_t max_part = pl->w1_bytes;
+            if (pl->w3_bytes > max_part) max_part = pl->w3_bytes;
+            if (pl->w2_bytes > max_part) max_part = pl->w2_bytes;
+            if (max_part > work_cap) {
+                free(work_buf);
+                work_cap = (size_t)max_part;
+                if (posix_memalign((void **)&work_buf, 64u, work_cap) != 0) goto fail;
+            }
+            size_t need_elems = (size_t)pl->moe_I * pl->moe_H;
+            if (need_elems > slice_cap) {
+                free(slice_f32);
+                slice_cap = need_elems;
+                slice_f32 = (float *)malloc(slice_cap * sizeof(float));
+                if (!slice_f32) goto fail;
+            }
+            const st_entry_t *gu = &entries[pl->gu_idx];
+            const st_entry_t *dn = &entries[pl->dn_idx];
+            st_entry_t syn_gu, syn_dn;
+            memset(&syn_gu, 0, sizeof(syn_gu));
+            memset(&syn_dn, 0, sizeof(syn_dn));
+            snprintf(syn_gu.dtype, sizeof(syn_gu.dtype), "F32");
+            syn_gu.ndim = 2u;
+            syn_gu.shape[0] = pl->moe_I;
+            syn_gu.shape[1] = pl->moe_H;
+            snprintf(syn_dn.dtype, sizeof(syn_dn.dtype), "F32");
+            syn_dn.ndim = 2u;
+            syn_dn.shape[0] = pl->moe_H;
+            syn_dn.shape[1] = pl->moe_I;
+
+            for (uint32_t e_idx = 0u; e_idx < pl->num_experts; ++e_idx) {
+                const uint8_t *gu_src = shard_mapper_get(&sm, gu);
+                if (!gu_src) goto fail;
+                if (extract_3d_slice_to_f32(gu, gu_src, e_idx, 0u, pl->moe_I, pl->moe_H, pl->gu_transposed,
+                                            slice_f32) != 0 ||
+                    convert_tensor_payload(&syn_gu, slice_f32, pl->dtype, work_buf) != 0 ||
+                    write_all(ofd, work_buf, (size_t)pl->w1_bytes) != 0)
+                    goto fail;
+                file_pos += pl->w1_bytes;
+
+                if (extract_3d_slice_to_f32(gu, gu_src, e_idx, pl->moe_I, pl->moe_I, pl->moe_H, pl->gu_transposed,
+                                            slice_f32) != 0 ||
+                    convert_tensor_payload(&syn_gu, slice_f32, pl->dtype, work_buf) != 0 ||
+                    write_all(ofd, work_buf, (size_t)pl->w3_bytes) != 0)
+                    goto fail;
+                file_pos += pl->w3_bytes;
+
+                const uint8_t *dn_src = shard_mapper_get(&sm, dn);
+                if (!dn_src) goto fail;
+                if (extract_3d_slice_to_f32(dn, dn_src, e_idx, 0u, pl->moe_H, pl->moe_I, pl->dn_transposed,
+                                            slice_f32) != 0 ||
+                    convert_tensor_payload(&syn_dn, slice_f32, pl->dtype, work_buf) != 0 ||
+                    write_all(ofd, work_buf, (size_t)pl->w2_bytes) != 0)
+                    goto fail;
+                file_pos += pl->w2_bytes;
+            }
         } else {
             /* Stream-pack one expert [w1 | w3 | w2] at a time into the contiguous layer slab! */
             uint64_t max_part = pl->w1_bytes;
@@ -1443,6 +1660,7 @@ int main(int argc, char **argv) {
     double elapsed = hexrex_now_sec() - t0;
     shard_mapper_close(&sm);
     close(ofd);
+    free(slice_f32);
     free(work_buf);
     free(plans);
     free(descs);
@@ -1460,6 +1678,7 @@ int main(int argc, char **argv) {
 fail:
     shard_mapper_close(&sm);
     close(ofd);
+    free(slice_f32);
     free(work_buf);
     free(plans);
     free(descs);

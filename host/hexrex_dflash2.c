@@ -236,6 +236,8 @@ int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm
     cur = df2_align128(cur + (uint64_t)(DF2_BLOCK - 1u) * DF2_SEL_RANK * sizeof(float));
     ds->off_topk = cur;
     cur = df2_align128(cur + (uint64_t)(DF2_BLOCK - 1u) * sizeof(hexrex_topk_row_t));
+    ds->off_lse = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * sizeof(float));
 
     for (uint32_t l = 0u; l < DF2_NUM_LAYERS; ++l) {
         ds->off_gqa_ctx_desc[l] = cur;
@@ -278,6 +280,7 @@ int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm
     ds->buf_ff3 = (float *)df2_arena_ptr(ds->acts_arena, ds->off_ff3);
     ds->buf_hp = (float *)df2_arena_ptr(ds->acts_arena, ds->off_hp);
     ds->buf_topk = (hexrex_topk_row_t *)df2_arena_ptr(ds->acts_arena, ds->off_topk);
+    ds->buf_lse = (float *)df2_arena_ptr(ds->acts_arena, ds->off_lse);
 
     const float eps = (dm && dm->hxr.hdr.norm_eps > 0.0f) ? dm->hxr.hdr.norm_eps : 1e-5f;
     const float attn_scale = 1.0f / sqrtf((float)DF2_HEAD_DIM);
@@ -320,7 +323,9 @@ int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm
 
     ds->buf_dlogits = (float *)malloc((DF2_BLOCK - 1u) * LFM3_VOCAB * sizeof(float));
     ds->buf_vlogits = (float *)malloc((DF2_MAX_TREE_NODES + 1u) * LFM3_VOCAB * sizeof(float));
-    if (!ds->buf_dlogits || !ds->buf_vlogits) goto oom;
+    ds->run_hist_cap = max_seq + DF2_BLOCK + 8u;
+    ds->run_hist = (int32_t *)malloc((size_t)ds->run_hist_cap * sizeof(int32_t));
+    if (!ds->buf_dlogits || !ds->buf_vlogits || !ds->run_hist) goto oom;
 
     if (ds->acts_sess && dm && dm->weights_ring_ready) {
         if (hexrex_sess_bind_arena(dm->dsp, DF2_DSP_ARENA_SLOT, dm->hxr.map_base, dm->hxr.dmabuf_fd,
@@ -359,6 +364,7 @@ void dflash2_state_free(dflash2_state_t *ds) {
     }
     free(ds->buf_dlogits);
     free(ds->buf_vlogits);
+    free(ds->run_hist);
     if (ds->acts_arena) {
         if (ds->acts_sess) {
             hexrex_sess_free_shared(ds->acts_sess, ds->acts_arena, ds->acts_bytes);
@@ -952,13 +958,14 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
             memset(&cmds[nc], 0, sizeof(cmds[nc]));
             cmds[nc].opcode = HEXREX_OP_LM_HEAD_TOPK_HVX;
             cmds[nc].flags = HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, 0u) | HEXREX_FLAG_SKIP_CACHE_INVAL |
-                             HEXREX_FLAG_LM_TOPK_ONLY | df2_lm_wgt_flag(&tm->embed_tokens);
+                             HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_LM_OUT_LSE | df2_lm_wgt_flag(&tm->embed_tokens);
             cmds[nc].m = DF2_BLOCK - 1u;
             cmds[nc].n = LFM3_VOCAB;
             cmds[nc].k = DF2_HIDDEN;
             cmds[nc].a_va = ds->off_x;
             cmds[nc].b_va = tm->embed_tokens.desc->offset;
             cmds[nc].c_va = ds->off_topk;
+            cmds[nc].d_va = ds->off_lse;
             cmds[nc].aux0 = DF2_SEL_TOPK;
             cmds[nc].sync_out_bytes = (DF2_BLOCK - 1u) * (uint32_t)sizeof(hexrex_topk_row_t);
             nc++;
@@ -1064,7 +1071,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
         hexrex_linear_f32(dm->dsp, ds->buf_x, &dm->sel_hidden_proj, ds->buf_hp, DF2_BLOCK - 1u);
     }
 
-    /* 4. Parallel Selector Step 1 (df2_top): from 1,920 B NPU Top-16 or CPU full logits */
+    /* 4. Parallel Selector Step 1 (df2_top): from 1,920 B NPU Top-16 + 60 B exact LSE or CPU full logits */
     int32_t cand[DF2_BLOCK][DF2_SEL_TOPK];
     float cu[DF2_BLOCK][DF2_SEL_TOPK];
     float cm[DF2_BLOCK];
@@ -1079,7 +1086,15 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
                 cand[k][r] = (ds->buf_topk[idx].ids[r] >= 0) ? ds->buf_topk[idx].ids[r] : 0;
                 cu[k][r] = ds->buf_topk[idx].vals[r];
             }
-            cm[k] = 0.0f;
+            /* Exact candidate mass log P(Top-16) = log(sum_{r<16} exp(cu[r])) - lse_all (60 B from NPU!) */
+            const float max_u = cu[k][0];
+            double s16 = 0.0;
+            for (uint32_t r = 0u; r < DF2_SEL_TOPK; ++r) {
+                s16 += (double)expf(cu[k][r] - max_u);
+            }
+            float lse16 = max_u + (float)log(s16 > 0.0 ? s16 : 1.0);
+            float mass = lse16 - ds->buf_lse[idx];
+            cm[k] = (mass > 0.0f) ? 0.0f : mass;
         }
     } else {
         df2_top_job_t tjob = {ds->buf_dlogits, cand, cu, cm};
@@ -1224,7 +1239,10 @@ int32_t dflash2_specinfer_reject_step(const float *p_target, const float *q_draf
 int dflash2_step_sampled(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
                          int32_t anchor_tok, uint32_t tree_nodes, hexrex_sampler_cfg_t *sampler, const int32_t *history,
                          uint32_t hist_len, int32_t *out_tokens, uint32_t *out_num_tokens) {
-    if (!sampler || (sampler->temperature <= 0.0f && sampler->repeat_penalty <= 1.0f)) {
+    const bool has_penalty =
+        (sampler != NULL) &&
+        (sampler->repeat_penalty > 1.0f || sampler->presence_penalty != 0.0f || sampler->frequency_penalty != 0.0f);
+    if (!sampler || (sampler->temperature <= 0.0f && !has_penalty)) {
         return dflash2_step_greedy(tm, ts, dm, ds, anchor_tok, tree_nodes, out_tokens, out_num_tokens);
     }
     if (!tm || !ts || !dm || !ds || !out_tokens || !out_num_tokens) return HEXREX_ERR_INVALID;
@@ -1241,16 +1259,32 @@ int dflash2_step_sampled(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2
     int rc = dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, &tree);
     if (rc != HEXREX_OK) return rc;
 
-    /* 2. Single-pass target tree verification producing full logits [num_rows, V] on NPU */
-    rc = lfm3_forward_tree(tm, ts, tree.tokens, tree.pos_ids, tree.parent_idx, tree.num_rows, ds->buf_vlogits);
+    /* 2. Single-pass target tree verification:
+     *    Zero-DRAM Top-64 path (17 KiB vs 17.4 MiB — 1,024x less DRAM!) when top_k in [1..64] and no history penalty! */
+    const bool use_topk64 = (ts->dsp_ring_active && tm->all_layers_ring_ready && !has_penalty && sampler->top_k > 0u &&
+                             sampler->top_k <= HEXREX_LM_TOPK64_MAX);
+    hexrex_topk64_row_t vtopk64[DF2_MAX_TREE_NODES + 1u];
+    if (use_topk64) {
+        rc = lfm3_forward_tree_topk64(tm, ts, tree.tokens, tree.pos_ids, tree.parent_idx, tree.num_rows, sampler->top_k,
+                                      vtopk64);
+    } else {
+        rc = lfm3_forward_tree(tm, ts, tree.tokens, tree.pos_ids, tree.parent_idx, tree.num_rows, ds->buf_vlogits);
+    }
     if (rc != HEXREX_OK) return rc;
 
-    /* Maintain dynamic history buffer if repeat_penalty > 1.0 so depth-k penalty matches autoregressive! */
+    /* Maintain dynamic history buffer using pre-allocated ds->run_hist (zero per-step malloc!) */
     int32_t *run_hist = NULL;
+    bool run_hist_owned = false;
     uint32_t run_len = hist_len;
-    if (sampler->repeat_penalty > 1.0f && history && hist_len > 0u) {
-        run_hist = (int32_t *)malloc(((size_t)hist_len + DF2_BLOCK + 2u) * sizeof(int32_t));
-        if (!run_hist) return HEXREX_ERR_NOMEM;
+    if (has_penalty && history && hist_len > 0u) {
+        const uint32_t need = hist_len + DF2_BLOCK + 2u;
+        if (ds->run_hist && need <= ds->run_hist_cap) {
+            run_hist = ds->run_hist;
+        } else {
+            run_hist = (int32_t *)malloc((size_t)need * sizeof(int32_t));
+            if (!run_hist) return HEXREX_ERR_NOMEM;
+            run_hist_owned = true;
+        }
         memcpy(run_hist, history, (size_t)hist_len * sizeof(int32_t));
     }
 
@@ -1262,8 +1296,13 @@ int dflash2_step_sampled(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2
     accepted_nodes[num_accept++] = 0u;
 
     for (;;) {
-        const float *lg = ds->buf_vlogits + (size_t)cur * LFM3_VOCAB;
-        int32_t target_tok = hexrex_sample_logits(lg, LFM3_VOCAB, sampler, run_hist, run_len);
+        int32_t target_tok;
+        if (use_topk64) {
+            target_tok = hexrex_sample_topk64_row(&vtopk64[cur], sampler->top_k, sampler);
+        } else {
+            const float *lg = ds->buf_vlogits + (size_t)cur * LFM3_VOCAB;
+            target_tok = hexrex_sample_logits(lg, LFM3_VOCAB, sampler, run_hist, run_len);
+        }
         out_tokens[n_out++] = target_tok;
         if (run_hist) run_hist[run_len++] = target_tok;
 
@@ -1281,7 +1320,7 @@ int dflash2_step_sampled(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2
         cur = (uint32_t)match_child;
     }
 
-    free(run_hist);
+    if (run_hist_owned) free(run_hist);
 
     /* 4. Dual commit to target Conv-7/KV + drafter context KV */
     rc = dflash2_commit_dual(tm, ts, dm, ds, accepted_nodes, num_accept);

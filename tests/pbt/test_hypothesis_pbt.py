@@ -246,6 +246,29 @@ def run_pbt_2_server_parsers():
     got_mp = out_p.value.decode("utf-8", errors="strict")
     assert rc == 0 and "Hello Fold8!" in got_mp, f"Multi-part content parse failed! got={got_mp!r}"
 
+    # Regression: system + tools MUST inject tools inside existing system prompt, plus multi-turn tool_calls & role=tool!
+    st_body = json.dumps({
+        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+        "stop": ["END", "STOP"],
+        "presence_penalty": 0.2,
+        "frequency_penalty": 0.3,
+        "messages": [
+            {"role": "system", "content": "Be terse."},
+            {"role": "user", "content": "Read foo.c"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"foo.c\",\"line\":10}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_0", "content": "int main(){}"},
+        ],
+    }).encode("utf-8")
+    rc = lib.hexrex_pbt_parse_chat(st_body, out_p, len(out_p), ctypes.byref(mt), ctypes.byref(st_flag))
+    got_st = out_p.value.decode("utf-8", errors="strict")
+    assert rc == 0, f"system+tools+tool_calls failed rc={rc}"
+    assert got_st.count("<|im_start|>system\n") == 1, f"Expected single merged system block: {got_st!r}"
+    assert "Be terse." in got_st and "Available tools" in got_st and "read_file" in got_st
+    assert "<tool_call><function=read_file><parameter=path>foo.c</parameter><parameter=line>10</parameter></function></tool_call>" in got_st
+    assert "<tool_response>\nint main(){}\n</tool_response>" in got_st
+
     # 2B: Structured <think> + <tool_call> parser MUST ALWAYS emit valid JSON!
     tag_pieces = st.sampled_from([
         "<think>", "</think>", "<tool_call>", "</tool_call>",

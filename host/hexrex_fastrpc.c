@@ -20,6 +20,10 @@
 #include <pthread.h>
 #include <sched.h>
 #include <dlfcn.h>
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
+#endif
 #if defined(__F16C__) && defined(__AVX2__)
 #include <immintrin.h>
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
@@ -56,7 +60,7 @@ struct hexrex_dsp_session {
     size_t dmabuf_allocated;
     hexrex_hw_info_t hw;
 
-    /* Lock-free C11 SPSC ring shared memory (loopback or DMA-BUF) */
+    /* Lock-free C11 SPSC ring shared memory (loopback or uncached DMA-BUF) */
     hexrex_ring_shm_t *ring_shm;
     int ring_fd;
     bool ring_mapped;
@@ -79,10 +83,12 @@ struct hexrex_dsp_session {
     int init_acts_fd;
     uint64_t init_acts_bytes;
 
-    /* CDSP Subsystem Restart (SSR, e.g. AEE_ECONNRESET 0x8000040d) auto-recovery */
+    /* CDSP Subsystem Restart (SSR, e.g. AEE_ECONNRESET 0x8000040d) & ring watchdog */
     _Atomic int ring_worker_exited;
     _Atomic int cdsp_rpc_err;
     uint32_t ssr_recoveries;
+    uint32_t ring_timeout_ms;
+    uint32_t watchdog_timeouts;
 };
 
 /* ============================================================================
@@ -217,41 +223,6 @@ static void cpu_matmul_hx2_generic(const float *a_f32, const hx2_v81_tile_t *w, 
     }
 }
 
-static inline void cpu_topk_init(hexrex_topk_row_t *row) {
-    for (uint32_t i = 0u; i < HEXREX_LM_TOPK_MAX; ++i) {
-        row->ids[i] = -1;
-        row->vals[i] = -1e30f;
-    }
-}
-
-static inline void cpu_topk_insert(hexrex_topk_row_t *row, uint32_t k_cnt, int32_t id, float val) {
-    if (k_cnt == 1u) {
-        if (val > row->vals[0] || (val == row->vals[0] && (row->ids[0] < 0 || id < row->ids[0]))) {
-            row->vals[0] = val;
-            row->ids[0] = id;
-        }
-        return;
-    }
-    const uint32_t last = k_cnt - 1u;
-    if (val < row->vals[last] || (val == row->vals[last] && row->ids[last] >= 0 && id > row->ids[last])) {
-        return;
-    }
-    uint32_t pos = last;
-    while (pos > 0u) {
-        float pv = row->vals[pos - 1u];
-        int32_t pid = row->ids[pos - 1u];
-        if (val > pv || (val == pv && (pid < 0 || id < pid))) {
-            row->vals[pos] = pv;
-            row->ids[pos] = pid;
-            pos--;
-        } else {
-            break;
-        }
-    }
-    row->vals[pos] = val;
-    row->ids[pos] = id;
-}
-
 static inline void lb_unpack_f16_row(float *restrict dst, const uint16_t *restrict src, uint32_t K) {
     uint32_t k = 0u;
 #if defined(__F16C__) && defined(__AVX2__)
@@ -268,24 +239,108 @@ static inline void lb_unpack_f16_row(float *restrict dst, const uint16_t *restri
     for (; k < K; ++k) dst[k] = hexrex_fp16_to_f32(src[k]);
 }
 
-static int cpu_lm_head_topk(const float *x_f32, const void *w_ptr, void *c_out, hexrex_topk_row_t *d_topk_out,
-                            uint32_t M, uint32_t V, uint32_t K, uint32_t k_top, uint32_t flags) {
+static inline void cpu_topk_buf_init(int32_t *ids, float *vals, uint32_t cap) {
+    for (uint32_t i = 0u; i < cap; ++i) {
+        ids[i] = -1;
+        vals[i] = -1e30f;
+    }
+}
+
+static inline void cpu_topk_buf_insert(int32_t *ids, float *vals, uint32_t k_cnt, int32_t id, float val) {
+    if (k_cnt == 1u) {
+        if (val > vals[0] || (val == vals[0] && (ids[0] < 0 || id < ids[0]))) {
+            vals[0] = val;
+            ids[0] = id;
+        }
+        return;
+    }
+    const uint32_t last = k_cnt - 1u;
+    if (val < vals[last] || (val == vals[last] && ids[last] >= 0 && id > ids[last])) return;
+    uint32_t pos = last;
+    while (pos > 0u) {
+        float pv = vals[pos - 1u];
+        int32_t pid = ids[pos - 1u];
+        if (val > pv || (val == pv && (pid < 0 || id < pid))) {
+            vals[pos] = pv;
+            ids[pos] = pid;
+            pos--;
+        } else {
+            break;
+        }
+    }
+    vals[pos] = val;
+    ids[pos] = id;
+}
+
+static inline void cpu_topk_row_ptrs(void *base, uint32_t idx, bool is_topk64, int32_t **out_ids, float **out_vals) {
+    if (is_topk64) {
+        hexrex_topk64_row_t *r = (hexrex_topk64_row_t *)base + idx;
+        *out_ids = r->ids;
+        *out_vals = r->vals;
+    } else {
+        hexrex_topk_row_t *r = (hexrex_topk_row_t *)base + idx;
+        *out_ids = r->ids;
+        *out_vals = r->vals;
+    }
+}
+
+typedef struct {
+    float max_v;
+    double sum_e;
+} cpu_lse_acc_t;
+
+static inline void cpu_lse_update(cpu_lse_acc_t *a, float val) {
+    if (a->sum_e == 0.0) {
+        a->max_v = val;
+        a->sum_e = 1.0;
+    } else if (val > a->max_v) {
+        float diff = a->max_v - val;
+        a->sum_e = (diff > -20.0f) ? (a->sum_e * (double)expf(diff) + 1.0) : 1.0;
+        a->max_v = val;
+    } else if (val > a->max_v - 20.0f) {
+        a->sum_e += (double)expf(val - a->max_v);
+    }
+}
+
+static int cpu_lm_head_topk(const float *x_f32, const void *w_ptr, void *c_out, void *d_out, uint32_t M, uint32_t V,
+                            uint32_t K, uint32_t k_top, uint32_t flags) {
     if (!x_f32 || !w_ptr || !c_out || M == 0u || V == 0u || K == 0u) return HEXREX_ERR_INVALID;
+    const bool is_topk64 = (flags & HEXREX_FLAG_LM_TOPK64) != 0u;
+    const uint32_t max_k = is_topk64 ? HEXREX_LM_TOPK64_MAX : HEXREX_LM_TOPK_MAX;
     if (k_top == 0u) k_top = 1u;
-    if (k_top > HEXREX_LM_TOPK_MAX) k_top = HEXREX_LM_TOPK_MAX;
+    if (k_top > max_k) k_top = max_k;
     const bool topk_only = (flags & HEXREX_FLAG_LM_TOPK_ONLY) != 0u;
     const bool dual_out = (flags & HEXREX_FLAG_LM_DUAL_OUT) != 0u;
+    const bool want_lse = (flags & HEXREX_FLAG_LM_OUT_LSE) != 0u;
     const bool w_f32 = (flags & HEXREX_FLAG_WGT_F32) != 0u;
     const bool w_hx4 = (flags & HEXREX_FLAG_WGT_HX4) != 0u;
     const bool w_hx2 = (flags & HEXREX_FLAG_WGT_HX2) != 0u;
     if ((w_hx4 || w_hx2) && ((V & 31u) != 0u || (K & 31u) != 0u)) return HEXREX_ERR_INVALID;
 
     if (topk_only) {
-        hexrex_topk_row_t *topk_out = (hexrex_topk_row_t *)c_out;
-        for (uint32_t m = 0u; m < M; ++m) cpu_topk_init(&topk_out[m]);
+        float *lse_out = want_lse ? (float *)d_out : NULL;
+        cpu_lse_acc_t stack_lse[64];
+        cpu_lse_acc_t *lse_acc = NULL;
+        if (lse_out) {
+            lse_acc = (M <= 64u) ? stack_lse : (cpu_lse_acc_t *)calloc(M, sizeof(cpu_lse_acc_t));
+            if (!lse_acc) return HEXREX_ERR_NOMEM;
+            for (uint32_t m = 0u; m < M; ++m) {
+                lse_acc[m].max_v = -1e30f;
+                lse_acc[m].sum_e = 0.0;
+            }
+        }
+        for (uint32_t m = 0u; m < M; ++m) {
+            int32_t *ids;
+            float *vals;
+            cpu_topk_row_ptrs(c_out, m, is_topk64, &ids, &vals);
+            cpu_topk_buf_init(ids, vals, max_k);
+        }
         if (w_hx4 || w_hx2) {
             float *row_buf = (float *)malloc((size_t)V * sizeof(float));
-            if (!row_buf) return HEXREX_ERR_NOMEM;
+            if (!row_buf) {
+                if (lse_acc && lse_acc != stack_lse) free(lse_acc);
+                return HEXREX_ERR_NOMEM;
+            }
             for (uint32_t m = 0u; m < M; ++m) {
                 if (w_hx4) {
                     cpu_matmul_hx4_generic(x_f32 + (size_t)m * K, true, (const hx4_v81_tile_t *)w_ptr, row_buf, 1u, V,
@@ -293,7 +348,13 @@ static int cpu_lm_head_topk(const float *x_f32, const void *w_ptr, void *c_out, 
                 } else {
                     cpu_matmul_hx2_generic(x_f32 + (size_t)m * K, (const hx2_v81_tile_t *)w_ptr, row_buf, 1u, V, K);
                 }
-                for (uint32_t v = 0u; v < V; ++v) cpu_topk_insert(&topk_out[m], k_top, (int32_t)v, row_buf[v]);
+                int32_t *ids;
+                float *vals;
+                cpu_topk_row_ptrs(c_out, m, is_topk64, &ids, &vals);
+                for (uint32_t v = 0u; v < V; ++v) {
+                    cpu_topk_buf_insert(ids, vals, k_top, (int32_t)v, row_buf[v]);
+                    if (lse_acc) cpu_lse_update(&lse_acc[m], row_buf[v]);
+                }
             }
             free(row_buf);
         } else if (w_f32) {
@@ -302,22 +363,40 @@ static int cpu_lm_head_topk(const float *x_f32, const void *w_ptr, void *c_out, 
                 const float *wrow = wf + (size_t)v * K;
                 for (uint32_t m = 0u; m < M; ++m) {
                     float acc = lb_dot_f32(x_f32 + (size_t)m * K, wrow, K);
-                    cpu_topk_insert(&topk_out[m], k_top, (int32_t)v, acc);
+                    int32_t *ids;
+                    float *vals;
+                    cpu_topk_row_ptrs(c_out, m, is_topk64, &ids, &vals);
+                    cpu_topk_buf_insert(ids, vals, k_top, (int32_t)v, acc);
+                    if (lse_acc) cpu_lse_update(&lse_acc[m], acc);
                 }
             }
         } else {
             const uint16_t *w16 = (const uint16_t *)w_ptr;
             float stack_w[4096];
             float *w_tmp = (K <= 4096u) ? stack_w : (float *)malloc((size_t)K * sizeof(float));
-            if (!w_tmp) return HEXREX_ERR_NOMEM;
+            if (!w_tmp) {
+                if (lse_acc && lse_acc != stack_lse) free(lse_acc);
+                return HEXREX_ERR_NOMEM;
+            }
             for (uint32_t v = 0u; v < V; ++v) {
                 lb_unpack_f16_row(w_tmp, w16 + (size_t)v * K, K);
                 for (uint32_t m = 0u; m < M; ++m) {
                     float acc = lb_dot_f32(x_f32 + (size_t)m * K, w_tmp, K);
-                    cpu_topk_insert(&topk_out[m], k_top, (int32_t)v, acc);
+                    int32_t *ids;
+                    float *vals;
+                    cpu_topk_row_ptrs(c_out, m, is_topk64, &ids, &vals);
+                    cpu_topk_buf_insert(ids, vals, k_top, (int32_t)v, acc);
+                    if (lse_acc) cpu_lse_update(&lse_acc[m], acc);
                 }
             }
             if (w_tmp != stack_w) free(w_tmp);
+        }
+        if (lse_out && lse_acc) {
+            for (uint32_t m = 0u; m < M; ++m) {
+                lse_out[m] =
+                    (lse_acc[m].sum_e > 0.0) ? (lse_acc[m].max_v + (float)log(lse_acc[m].sum_e)) : lse_acc[m].max_v;
+            }
+            if (lse_acc != stack_lse) free(lse_acc);
         }
         return HEXREX_OK;
     }
@@ -347,11 +426,22 @@ static int cpu_lm_head_topk(const float *x_f32, const void *w_ptr, void *c_out, 
         }
         if (w_tmp != stack_w) free(w_tmp);
     }
-    if (dual_out && d_topk_out) {
+    if (dual_out && d_out) {
         for (uint32_t m = 0u; m < M; ++m) {
-            cpu_topk_init(&d_topk_out[m]);
+            int32_t *ids;
+            float *vals;
+            cpu_topk_row_ptrs(d_out, m, is_topk64, &ids, &vals);
+            cpu_topk_buf_init(ids, vals, max_k);
             const float *lr = logits + (size_t)m * V;
-            for (uint32_t v = 0u; v < V; ++v) cpu_topk_insert(&d_topk_out[m], k_top, (int32_t)v, lr[v]);
+            for (uint32_t v = 0u; v < V; ++v) cpu_topk_buf_insert(ids, vals, k_top, (int32_t)v, lr[v]);
+        }
+    } else if (want_lse && d_out) {
+        float *lse_out = (float *)d_out;
+        for (uint32_t m = 0u; m < M; ++m) {
+            cpu_lse_acc_t acc = {-1e30f, 0.0};
+            const float *lr = logits + (size_t)m * V;
+            for (uint32_t v = 0u; v < V; ++v) cpu_lse_update(&acc, lr[v]);
+            lse_out[m] = (acc.sum_e > 0.0) ? (acc.max_v + (float)log(acc.sum_e)) : acc.max_v;
         }
     }
     return HEXREX_OK;
@@ -967,7 +1057,10 @@ static void *loopback_worker_fn(void *arg) {
                 break;
             case HEXREX_OP_MATMUL_HX4_HMX:
             case HEXREX_OP_GEMV_HX4_HVX:
-                cpu_matmul_hx4_generic(resolve_ro_va(a_base, cmd.a_va), (cmd.flags & HEXREX_FLAG_ACT_F32) != 0u,
+            case HEXREX_OP_MATMUL_W8A8_HMX:
+                cpu_matmul_hx4_generic(resolve_ro_va(a_base, cmd.a_va),
+                                       (cmd.opcode == HEXREX_OP_MATMUL_W8A8_HMX) ||
+                                           ((cmd.flags & HEXREX_FLAG_ACT_F32) != 0u),
                                        (const hx4_v81_tile_t *)resolve_ro_va(w_base, cmd.b_va),
                                        (float *)resolve_rw_va(a_base, cmd.c_va), cmd.m, cmd.n, cmd.k);
                 cpl.status = HEXREX_OK;
@@ -1105,11 +1198,12 @@ static void *loopback_worker_fn(void *arg) {
                 break;
             }
             case HEXREX_OP_LM_HEAD_TOPK_HVX: {
-                hexrex_topk_row_t *d_topk =
-                    (cmd.flags & HEXREX_FLAG_LM_DUAL_OUT) ? (hexrex_topk_row_t *)resolve_rw_va(a_base, cmd.d_va) : NULL;
+                void *d_out = (cmd.flags & (HEXREX_FLAG_LM_DUAL_OUT | HEXREX_FLAG_LM_OUT_LSE))
+                                  ? resolve_rw_va(a_base, cmd.d_va)
+                                  : NULL;
                 cpl.status =
                     cpu_lm_head_topk((const float *)resolve_ro_va(a_base, cmd.a_va), resolve_ro_va(w_base, cmd.b_va),
-                                     resolve_rw_va(a_base, cmd.c_va), d_topk, cmd.m, cmd.n, cmd.k, cmd.aux0, cmd.flags);
+                                     resolve_rw_va(a_base, cmd.c_va), d_out, cmd.m, cmd.n, cmd.k, cmd.aux0, cmd.flags);
                 break;
             }
             case HEXREX_OP_MATMUL_HX2_HMX:
@@ -1118,6 +1212,76 @@ static void *loopback_worker_fn(void *arg) {
                                        (float *)resolve_rw_va(a_base, cmd.c_va), cmd.m, cmd.n, cmd.k);
                 cpl.status = HEXREX_OK;
                 break;
+            case HEXREX_OP_MHC_HVX: {
+                float *streams = (float *)resolve_rw_va(a_base, cmd.a_va);
+                const float *coeffs = (const float *)resolve_ro_va(a_base, cmd.b_va);
+                float *oy = (float *)resolve_rw_va(a_base, cmd.c_va);
+                const uint32_t M = cmd.m, S = cmd.aux1, H = cmd.k;
+                if (cmd.aux0 == 0u) {
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        const float *sr = streams + (size_t)r * S * H;
+                        float *u = oy + (size_t)r * H;
+                        for (uint32_t d = 0u; d < H; ++d) {
+                            float acc = 0.0f;
+                            for (uint32_t s = 0u; s < S; ++s) acc += coeffs[s] * sr[(size_t)s * H + d];
+                            u[d] = acc;
+                        }
+                    }
+                } else {
+                    float *tmp = (float *)resolve_rw_va(a_base, cmd.d_va);
+                    const float *h_post = coeffs;
+                    const float *h_res = coeffs + S;
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        float *sr = streams + (size_t)r * S * H;
+                        const float *yr = oy + (size_t)r * H;
+                        for (uint32_t i = 0u; i < S; ++i) {
+                            float *dst = tmp + (size_t)i * H;
+                            for (uint32_t d = 0u; d < H; ++d) {
+                                float acc = h_post[i] * yr[d];
+                                for (uint32_t j = 0u; j < S; ++j) acc += h_res[i * S + j] * sr[(size_t)j * H + d];
+                                dst[d] = acc;
+                            }
+                        }
+                        memcpy(sr, tmp, (size_t)S * H * sizeof(float));
+                    }
+                }
+                cpl.status = HEXREX_OK;
+                break;
+            }
+            case HEXREX_OP_ENGRAM_GATE_HVX: {
+                const float *nr = (const float *)resolve_ro_va(a_base, cmd.a_va);
+                const float *kr = (const float *)resolve_ro_va(a_base, cmd.b_va);
+                const float *vr = (const float *)resolve_ro_va(a_base, cmd.d_va);
+                float *ur = (float *)resolve_rw_va(a_base, cmd.c_va);
+                const uint32_t M = cmd.m, H = cmd.k;
+                for (uint32_t r = 0u; r < M; ++r) {
+                    float dot = lb_dot_f32(nr + (size_t)r * H, kr + (size_t)r * H, H);
+                    float alpha = 1.0f / (1.0f + expf(-(dot * cmd.fparam0)));
+                    const float *vrow = vr + (size_t)r * H;
+                    float *urow = ur + (size_t)r * H;
+                    for (uint32_t d = 0u; d < H; ++d) urow[d] += alpha * vrow[d];
+                }
+                cpl.status = HEXREX_OK;
+                break;
+            }
+            case HEXREX_OP_MOE_BATCH_HMX: {
+                const hexrex_moe_batch_desc_t *desc = (const hexrex_moe_batch_desc_t *)resolve_ro_va(a_base, cmd.a_va);
+                const float *x_all = (const float *)resolve_ro_va(a_base, desc->x_all_off);
+                float *y_all = (float *)resolve_rw_va(a_base, desc->y_all_off);
+                const void *wg = resolve_ro_va(w_base, desc->w_gate_off);
+                const void *wu = resolve_ro_va(w_base, desc->w_up_off);
+                const void *wd = resolve_ro_va(w_base, desc->w_down_off);
+                int brc = HEXREX_OK;
+                for (uint32_t r = 0u; r < desc->count && brc == HEXREX_OK; ++r) {
+                    uint32_t rf = cmd.flags & ~HEXREX_FLAG_ZERO_ACCUM;
+                    if ((desc->zero_mask >> r) & 1u) rf |= HEXREX_FLAG_ZERO_ACCUM;
+                    brc = cpu_moe_fused_expert(x_all + (size_t)desc->tok_idx[r] * desc->h_dim, wg, wu, wd,
+                                               desc->weights[r], y_all + (size_t)desc->tok_idx[r] * desc->h_dim,
+                                               desc->h_dim, desc->i_dim, rf);
+                }
+                cpl.status = brc;
+                break;
+            }
             default:
                 cpl.status = HEXREX_ERR_UNSUPP;
                 break;
@@ -1299,7 +1463,7 @@ void hexrex_sess_unbind_arena(hexrex_dsp_session_t *sess, uint32_t slot) {
 
 int hexrex_sess_bind_arena(hexrex_dsp_session_t *sess, uint32_t slot, const void *weights_base, int weights_fd,
                            uint64_t weights_bytes, void *acts_base, int acts_fd, uint64_t acts_bytes) {
-    if (!sess || slot >= HEXREX_MAX_ARENAS || !weights_base || !acts_base) return HEXREX_ERR_INVALID;
+    if (!sess || slot >= HEXREX_MAX_ARENAS || (!weights_base && !acts_base)) return HEXREX_ERR_INVALID;
     hexrex_sess_unbind_arena(sess, slot);
 
     hexrex_arena_slot_t info;
@@ -1307,60 +1471,68 @@ int hexrex_sess_bind_arena(hexrex_dsp_session_t *sess, uint32_t slot, const void
     info.bound = true;
     info.weights_base = (const uint8_t *)weights_base;
     info.acts_base = (uint8_t *)acts_base;
-    info.weights_fd = weights_fd;
-    info.acts_fd = acts_fd;
-    info.weights_bytes = weights_bytes;
-    info.acts_bytes = acts_bytes;
+    info.weights_fd = weights_base ? weights_fd : -1;
+    info.acts_fd = acts_base ? acts_fd : -1;
+    info.weights_bytes = weights_base ? weights_bytes : 0u;
+    info.acts_bytes = acts_base ? acts_bytes : 0u;
 
 #if defined(__ANDROID__) || defined(HEXREX_ENABLE_FASTRPC)
     if (sess->use_cdsp) {
-        if (weights_fd < 0 || acts_fd < 0) return HEXREX_ERR_INVALID;
-        if (!cdsp_mmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes)) return HEXREX_ERR_DSP_RPC;
-        info.weights_mapped = true;
-        if (!cdsp_mmap_fd(acts_fd, acts_base, acts_bytes)) {
-            cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
-            return HEXREX_ERR_DSP_RPC;
+        if ((weights_base && weights_fd < 0) || (acts_base && acts_fd < 0)) return HEXREX_ERR_INVALID;
+        if (weights_base) {
+            hexrex_sess_sync_dmabuf(sess, weights_fd, true);
+            if (!cdsp_mmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes)) return HEXREX_ERR_DSP_RPC;
+            info.weights_mapped = true;
         }
-        info.acts_mapped = true;
+        if (acts_base) {
+            if (!cdsp_mmap_fd(acts_fd, acts_base, acts_bytes)) {
+                if (info.weights_mapped) cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
+                return HEXREX_ERR_DSP_RPC;
+            }
+            info.acts_mapped = true;
+        }
 
         bool started_now = false;
         if (!sess->cdsp_ring_running) {
             sess->ring_shm =
-                (hexrex_ring_shm_t *)hexrex_sess_alloc_shared(sess, sizeof(hexrex_ring_shm_t), &sess->ring_fd);
+                (hexrex_ring_shm_t *)hexrex_sess_alloc_uncached(sess, sizeof(hexrex_ring_shm_t), &sess->ring_fd);
             if (!sess->ring_shm || sess->ring_fd < 0) {
-                cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
-                cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
+                if (info.acts_mapped) cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
+                if (info.weights_mapped) cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
                 return HEXREX_ERR_NOMEM;
             }
             if (!cdsp_mmap_fd(sess->ring_fd, sess->ring_shm, sizeof(hexrex_ring_shm_t))) {
                 hexrex_sess_free_shared(sess, sess->ring_shm, sizeof(hexrex_ring_shm_t));
                 sess->ring_shm = NULL;
                 sess->ring_fd = -1;
-                cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
-                cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
+                if (info.acts_mapped) cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
+                if (info.weights_mapped) cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
                 return HEXREX_ERR_DSP_RPC;
             }
             sess->ring_mapped = true;
             hexrex_ring_init(sess->ring_shm);
-            sess->init_weights_fd = (slot == 0u) ? weights_fd : -1;
-            sess->init_weights_bytes = (slot == 0u) ? weights_bytes : 0u;
-            sess->init_acts_fd = (slot == 0u) ? acts_fd : -1;
-            sess->init_acts_bytes = (slot == 0u) ? acts_bytes : 0u;
+            sess->init_weights_fd = (slot == 0u) ? info.weights_fd : -1;
+            sess->init_weights_bytes = (slot == 0u) ? info.weights_bytes : 0u;
+            sess->init_acts_fd = (slot == 0u) ? info.acts_fd : -1;
+            sess->init_acts_bytes = (slot == 0u) ? info.acts_bytes : 0u;
             atomic_store_explicit(&sess->ring_worker_exited, 0, memory_order_release);
             atomic_store_explicit(&sess->cdsp_rpc_err, 0, memory_order_release);
             if (pthread_create(&sess->cdsp_ring_tid, NULL, cdsp_ring_host_thread, sess) != 0) {
                 cdsp_stop_ring_worker(sess);
-                cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
-                cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
+                if (info.acts_mapped) cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
+                if (info.weights_mapped) cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
                 return HEXREX_ERR_DSP_RPC;
             }
             sess->cdsp_ring_running = true;
+            const double t_boot = hexrex_now_sec();
+            const double boot_limit = (sess->ring_timeout_ms > 0u) ? ((double)sess->ring_timeout_ms * 1e-3) : 10.0;
             while (atomic_load_explicit(&sess->ring_shm->dsp_ready, memory_order_acquire) == 0u) {
-                if (atomic_load_explicit(&sess->ring_worker_exited, memory_order_acquire) != 0) {
+                if (atomic_load_explicit(&sess->ring_worker_exited, memory_order_acquire) != 0 ||
+                    (hexrex_now_sec() - t_boot) > boot_limit) {
                     cdsp_stop_ring_worker(sess);
-                    cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
-                    cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
-                    return HEXREX_ERR_DSP_RPC;
+                    if (info.acts_mapped) cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
+                    if (info.weights_mapped) cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
+                    return HEXREX_ERR_TIMEOUT;
                 }
                 struct timespec ts = {0, 100000};
                 nanosleep(&ts, NULL);
@@ -1375,14 +1547,14 @@ int hexrex_sess_bind_arena(hexrex_dsp_session_t *sess, uint32_t slot, const void
             memset(&cpl, 0, sizeof(cpl));
             cmd.opcode = HEXREX_OP_BIND_ARENA;
             cmd.aux0 = slot;
-            cmd.aux1 = (uint32_t)weights_fd;
-            cmd.m = (uint32_t)acts_fd;
-            cmd.b_va = weights_bytes;
-            cmd.c_va = acts_bytes;
+            cmd.aux1 = (uint32_t)info.weights_fd;
+            cmd.m = (uint32_t)info.acts_fd;
+            cmd.b_va = info.weights_bytes;
+            cmd.c_va = info.acts_bytes;
             int rc = hexrex_sess_ring_exec(sess, &cmd, &cpl);
             if (rc != HEXREX_OK) {
-                cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
-                cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
+                if (info.acts_mapped) cdsp_munmap_fd(acts_fd, acts_base, acts_bytes);
+                if (info.weights_mapped) cdsp_munmap_fd(weights_fd, (void *)(uintptr_t)weights_base, weights_bytes);
                 if (started_now) cdsp_stop_ring_worker(sess);
                 return rc;
             }
@@ -1469,8 +1641,8 @@ int hexrex_sess_query_hw(hexrex_dsp_session_t *sess, hexrex_hw_info_t *info) {
     return HEXREX_OK;
 }
 
-void *hexrex_sess_alloc_shared(hexrex_dsp_session_t *sess, size_t bytes, int *out_fd) {
-    if (!sess || bytes == 0) return NULL;
+static void *alloc_shared_impl(hexrex_dsp_session_t *sess, size_t bytes, bool uncached, int *out_fd) {
+    if (!sess || bytes == 0u) return NULL;
     if (sess->dmabuf_allocated + bytes > HEXREX_DMABUF_CEILING) {
         fprintf(stderr, "[HEXREX] Refusing shared alloc of %zu B: exceeds Unsigned PD DMA-BUF ceiling (%.2f GiB)\n",
                 bytes, (double)HEXREX_DMABUF_CEILING / (1024.0 * 1024.0 * 1024.0));
@@ -1478,12 +1650,15 @@ void *hexrex_sess_alloc_shared(hexrex_dsp_session_t *sess, size_t bytes, int *ou
     }
 #if defined(__ANDROID__) || defined(HEXREX_ENABLE_FASTRPC)
     if (sess->use_cdsp) {
-        void *p = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)bytes);
+        uint32_t flags = uncached ? (uint32_t)RPCMEM_FLAG_UNCACHED : (uint32_t)RPCMEM_FLAG_CACHED;
+        void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, flags, bytes);
         if (!p) return NULL;
         if (out_fd) *out_fd = rpcmem_to_fd(p);
         sess->dmabuf_allocated += bytes;
         return p;
     }
+#else
+    (void)uncached;
 #endif
     void *p = NULL;
     if (posix_memalign(&p, 4096, bytes) != 0) return NULL;
@@ -1491,6 +1666,27 @@ void *hexrex_sess_alloc_shared(hexrex_dsp_session_t *sess, size_t bytes, int *ou
     if (out_fd) *out_fd = -1;
     sess->dmabuf_allocated += bytes;
     return p;
+}
+
+void *hexrex_sess_alloc_shared(hexrex_dsp_session_t *sess, size_t bytes, int *out_fd) {
+    return alloc_shared_impl(sess, bytes, false, out_fd);
+}
+
+void *hexrex_sess_alloc_uncached(hexrex_dsp_session_t *sess, size_t bytes, int *out_fd) {
+    return alloc_shared_impl(sess, bytes, true, out_fd);
+}
+
+void hexrex_sess_sync_dmabuf(hexrex_dsp_session_t *sess, int fd, bool to_device) {
+    if (!sess || !sess->use_cdsp || fd < 0) return;
+#if defined(__linux__)
+    struct dma_buf_sync sync;
+    sync.flags = to_device ? (DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) : (DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+    while (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) != 0) {
+        if (errno != EINTR) break;
+    }
+#else
+    (void)to_device;
+#endif
 }
 
 void hexrex_sess_free_shared(hexrex_dsp_session_t *sess, void *ptr, size_t bytes) {
@@ -1567,8 +1763,31 @@ static inline bool is_ctrl_opcode(uint16_t op) {
     return op == HEXREX_OP_BIND_ARENA || op == HEXREX_OP_UNBIND_ARENA || op == HEXREX_OP_SHUTDOWN;
 }
 
+void hexrex_sess_set_timeout_ms(hexrex_dsp_session_t *sess, uint32_t timeout_ms) {
+    if (sess) sess->ring_timeout_ms = timeout_ms;
+}
+
+uint32_t hexrex_sess_get_watchdog_timeouts(const hexrex_dsp_session_t *sess) {
+    return sess ? sess->watchdog_timeouts : 0u;
+}
+
 uint32_t hexrex_sess_get_ssr_recoveries(const hexrex_dsp_session_t *sess) {
     return sess ? sess->ssr_recoveries : 0u;
+}
+
+static inline double sess_effective_timeout_sec(const hexrex_dsp_session_t *sess) {
+    if (!sess) return 0.0;
+    if (sess->ring_timeout_ms > 0u) return (double)sess->ring_timeout_ms * 1e-3;
+    return sess->use_cdsp ? 15.0 : 0.0; /* 15s default CDSP watchdog; 0 disables in loopback unless set */
+}
+
+static void sync_arena_mask(hexrex_dsp_session_t *sess, uint32_t slot_mask, bool to_device) {
+    if (!sess || !sess->use_cdsp || slot_mask == 0u) return;
+    for (uint32_t s = 0u; s < HEXREX_MAX_ARENAS; ++s) {
+        if ((slot_mask & (1u << s)) != 0u && sess->arenas[s].bound && sess->arenas[s].acts_fd >= 0) {
+            hexrex_sess_sync_dmabuf(sess, sess->arenas[s].acts_fd, to_device);
+        }
+    }
 }
 
 int hexrex_sess_recover_ssr(hexrex_dsp_session_t *sess) {
@@ -1671,11 +1890,29 @@ int hexrex_sess_ring_exec(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmd_in
     if (!sess || !sess->ring_shm || !cmd_in || !cpl_out) return HEXREX_ERR_INVALID;
     hexrex_cmd_t cmd = *cmd_in;
     cmd.seq = ++sess->next_seq;
-    if (!is_ctrl_opcode(cmd.opcode)) sess->compute_ops++;
+    const bool ctrl = is_ctrl_opcode((uint16_t)cmd.opcode);
+    const uint32_t a_slot = HEXREX_CMD_ACTS_SLOT(cmd.flags);
+    if (!ctrl) {
+        sess->compute_ops++;
+        if (!(cmd.flags & HEXREX_FLAG_SKIP_CACHE_INVAL)) {
+            sync_arena_mask(sess, 1u << a_slot, true);
+        }
+    }
+
+    const double timeout_s = sess_effective_timeout_sec(sess);
+    const double t0 = (timeout_s > 0.0) ? hexrex_now_sec() : 0.0;
+    uint32_t spins = 0u;
+
     while (!hexrex_ring_sq_push(sess->ring_shm, &cmd)) {
         if (sess->use_cdsp && atomic_load_explicit(&sess->ring_worker_exited, memory_order_acquire) != 0) {
             (void)hexrex_sess_recover_ssr(sess);
             return HEXREX_ERR_DSP_RPC;
+        }
+        if (timeout_s > 0.0 && (++spins & 4095u) == 0u && (hexrex_now_sec() - t0) > timeout_s) {
+            sess->watchdog_timeouts++;
+            fprintf(stderr, "[FASTRPC] Ring watchdog timeout pushing op=%u after %.2fs\n", cmd.opcode, timeout_s);
+            (void)hexrex_sess_recover_ssr(sess);
+            return HEXREX_ERR_TIMEOUT;
         }
         if (!sess->use_cdsp) sched_yield();
     }
@@ -1684,7 +1921,16 @@ int hexrex_sess_ring_exec(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmd_in
             (void)hexrex_sess_recover_ssr(sess);
             return HEXREX_ERR_DSP_RPC;
         }
+        if (timeout_s > 0.0 && (++spins & 4095u) == 0u && (hexrex_now_sec() - t0) > timeout_s) {
+            sess->watchdog_timeouts++;
+            fprintf(stderr, "[FASTRPC] Ring watchdog timeout awaiting op=%u after %.2fs\n", cmd.opcode, timeout_s);
+            (void)hexrex_sess_recover_ssr(sess);
+            return HEXREX_ERR_TIMEOUT;
+        }
         if (!sess->use_cdsp) sched_yield();
+    }
+    if (!ctrl && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_FLUSH)) {
+        sync_arena_mask(sess, 1u << a_slot, false);
     }
     return cpl_out->status;
 }
@@ -1692,6 +1938,23 @@ int hexrex_sess_ring_exec(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmd_in
 int hexrex_sess_ring_exec_batch(hexrex_dsp_session_t *sess, const hexrex_cmd_t *cmds, hexrex_cpl_t *cpls,
                                 uint32_t count) {
     if (!sess || !sess->ring_shm || !cmds || count == 0u) return HEXREX_ERR_INVALID;
+
+    /* Host-side DMA-BUF cache sync for all touched arenas across the batch (1 ioctl per arena!) */
+    uint32_t in_mask = 0u, out_mask = 0u;
+    if (sess->use_cdsp) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (is_ctrl_opcode((uint16_t)cmds[i].opcode)) continue;
+            uint32_t bit = 1u << HEXREX_CMD_ACTS_SLOT(cmds[i].flags);
+            if (!(cmds[i].flags & HEXREX_FLAG_SKIP_CACHE_INVAL)) in_mask |= bit;
+            if (!(cmds[i].flags & HEXREX_FLAG_SKIP_CACHE_FLUSH)) out_mask |= bit;
+        }
+        sync_arena_mask(sess, in_mask, true);
+    }
+
+    const double timeout_s = sess_effective_timeout_sec(sess);
+    double last_prog_t = (timeout_s > 0.0) ? hexrex_now_sec() : 0.0;
+    uint32_t idle_spins = 0u;
+
     uint32_t sent = 0u, recvd = 0u;
     int first_err = HEXREX_OK;
     while (recvd < count) {
@@ -1707,7 +1970,7 @@ int hexrex_sess_ring_exec_batch(hexrex_dsp_session_t *sess, const hexrex_cmd_t *
                 sess->next_seq--;
                 break;
             }
-            if (!is_ctrl_opcode(cmd.opcode)) sess->compute_ops++;
+            if (!is_ctrl_opcode((uint16_t)cmd.opcode)) sess->compute_ops++;
             sent++;
             progressed = true;
         }
@@ -1718,7 +1981,22 @@ int hexrex_sess_ring_exec_batch(hexrex_dsp_session_t *sess, const hexrex_cmd_t *
             recvd++;
             progressed = true;
         }
-        if (!progressed && !sess->use_cdsp) sched_yield();
+        if (progressed) {
+            idle_spins = 0u;
+            if (timeout_s > 0.0) last_prog_t = hexrex_now_sec();
+        } else {
+            if (timeout_s > 0.0 && (++idle_spins & 4095u) == 0u && (hexrex_now_sec() - last_prog_t) > timeout_s) {
+                sess->watchdog_timeouts++;
+                fprintf(stderr, "[FASTRPC] Ring batch watchdog timeout (%u/%u done) after %.2fs\n", recvd, count,
+                        timeout_s);
+                (void)hexrex_sess_recover_ssr(sess);
+                return HEXREX_ERR_TIMEOUT;
+            }
+            if (!sess->use_cdsp) sched_yield();
+        }
+    }
+    if (out_mask != 0u) {
+        sync_arena_mask(sess, out_mask, false);
     }
     return first_err;
 }

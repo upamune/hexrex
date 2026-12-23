@@ -115,6 +115,7 @@ typedef struct {
     uint64_t off_tap_hidden;
     uint64_t off_commit_desc;
     uint64_t off_topk;
+    uint64_t off_topk64;
     uint64_t off_logits;
     uint64_t off_gqa_desc[LFM3_NUM_LAYERS];
     uint64_t off_conv_state[LFM3_NUM_LAYERS];
@@ -148,28 +149,31 @@ typedef struct {
     float *tap_hidden;
 
     /* Reusable forward scratch buffers (all carved from acts_arena for 100% NPU execution!) */
-    float *buf_h;                /* [max_batch, 2048] */
-    float *buf_norm;             /* [max_batch, 2048] */
-    float *buf_op;               /* [max_batch, 2048] */
-    float *buf_bcx;              /* [max_batch, 6144] */
-    float *buf_q;                /* [max_batch, 2048] */
-    float *buf_k;                /* [max_batch, 512] */
-    float *buf_v;                /* [max_batch, 512] */
-    float *buf_gate;             /* [max_batch, 16] */
-    float *buf_ffn1;             /* [max_batch, 7680] */
-    float *buf_ffn3;             /* [max_batch, 7680] */
-    hexrex_topk_row_t *buf_topk; /* [max_batch] zero-logits-DRAM NPU Top-K output */
-    float *buf_logits;           /* [max_batch, 128000] NPU full-logits output */
+    float *buf_h;                    /* [max_batch, 2048] */
+    float *buf_norm;                 /* [max_batch, 2048] */
+    float *buf_op;                   /* [max_batch, 2048] */
+    float *buf_bcx;                  /* [max_batch, 6144] */
+    float *buf_q;                    /* [max_batch, 2048] */
+    float *buf_k;                    /* [max_batch, 512] */
+    float *buf_v;                    /* [max_batch, 512] */
+    float *buf_gate;                 /* [max_batch, 16] */
+    float *buf_ffn1;                 /* [max_batch, 7680] */
+    float *buf_ffn3;                 /* [max_batch, 7680] */
+    hexrex_topk_row_t *buf_topk;     /* [max_batch] zero-logits-DRAM NPU Top-16 output */
+    hexrex_topk64_row_t *buf_topk64; /* [max_batch] zero-logits-DRAM NPU Top-64 sampling output */
+    float *buf_logits;               /* [max_batch, 128000] NPU full-logits output */
 } lfm3_state_t;
 
-/* Sampling parameters (OpenAI-compatible: temperature, top_k, top_p, min_p, repeat_penalty, seed) */
+/* Sampling parameters (OpenAI-compatible: temperature, top_k, top_p, min_p, repeat/presence/frequency penalty, seed) */
 typedef struct {
-    float temperature;    /* <= 0.0f => greedy argmax */
-    float top_p;          /* (0, 1], default 1.0f */
-    uint32_t top_k;       /* 0 => disabled */
-    float min_p;          /* [0, 1), default 0.0f */
+    float temperature; /* <= 0.0f => greedy argmax */
+    float top_p; /* (0, 1], default 1.0f */
+    uint32_t top_k; /* 0 => disabled */
+    float min_p; /* [0, 1), default 0.0f */
     float repeat_penalty; /* <= 1.0f => disabled */
-    uint64_t rng_state;   /* SplitMix64 PRNG state */
+    float presence_penalty; /* OpenAI additive presence penalty (0.0f => disabled) */
+    float frequency_penalty; /* OpenAI additive frequency penalty (0.0f => disabled) */
+    uint64_t rng_state; /* SplitMix64 PRNG state */
 } hexrex_sampler_cfg_t;
 
 /* Lightweight multi-turn prefix snapshot (~624 KiB ShortConv-7 states + token IDs;
@@ -180,9 +184,9 @@ typedef struct {
     bool valid;
     uint32_t cur_pos;
     uint32_t max_tokens;
-    int32_t *tokens;   /* [cur_pos] exact prefix token IDs */
-    float *conv_snap;  /* [13 * 6 * 2048] FP32 (624 KiB) */
-    float *last_logits;/* [LFM3_VOCAB] FP32 optional cached logits at cur_pos-1 */
+    int32_t *tokens; /* [cur_pos] exact prefix token IDs */
+    float *conv_snap; /* [13 * 6 * 2048] FP32 (624 KiB) */
+    float *last_logits; /* [LFM3_VOCAB] FP32 optional cached logits at cur_pos-1 */
     bool has_last_logits;
 } lfm3_prefix_snap_t;
 
@@ -222,9 +226,13 @@ int lfm3_forward_tree(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *to
                       const int32_t *parent_idx, uint32_t M, float *out_logits /* [M * 128000] */
 );
 
-/* Zero-logits-DRAM NPU Top-K tree verification (flushes only M * 128 B instead of M * 512 KiB!). */
+/* Zero-logits-DRAM NPU Top-16 tree verification (flushes only M * 128 B instead of M * 512 KiB!). */
 int lfm3_forward_tree_topk(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, const uint32_t *pos_ids,
                            const int32_t *parent_idx, uint32_t M, uint32_t k_top, hexrex_topk_row_t *out_topk);
+
+/* Zero-logits-DRAM NPU Top-64 tree verification for fast sampled decoding (flushes only M * 512 B = 17 KiB!). */
+int lfm3_forward_tree_topk64(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, const uint32_t *pos_ids,
+                             const int32_t *parent_idx, uint32_t M, uint32_t k_top, hexrex_topk64_row_t *out_topk64);
 
 /* Commit the accepted node path `accepted_nodes[0..num_accept-1]` from the last lfm3_forward_tree()
  * into the persistent Conv-7 state and KV caches, advancing st->cur_pos by num_accept! */
@@ -239,6 +247,7 @@ void hexrex_logits_to_probs(const float *logits, uint32_t vocab_size, const hexr
                             const int32_t *history, uint32_t hist_len, float *out_probs);
 int32_t hexrex_sample_logits(const float *logits, uint32_t vocab_size, hexrex_sampler_cfg_t *cfg,
                              const int32_t *history, uint32_t hist_len);
+int32_t hexrex_sample_topk64_row(const hexrex_topk64_row_t *row, uint32_t k_cnt, hexrex_sampler_cfg_t *cfg);
 
 /* Compute logits for a single normalized hidden vector using tied embed_tokens */
 int lfm3_lm_head(const lfm3_model_t *m, const float *h_norm_mk, float *out_logits_mv, uint32_t M);

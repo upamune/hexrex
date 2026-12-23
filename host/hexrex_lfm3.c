@@ -284,6 +284,8 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
     cur = lfm3_align128(cur + sizeof(hexrex_commit_tree_desc_t));
     st->off_topk = cur;
     cur = lfm3_align128(cur + (uint64_t)max_batch * sizeof(hexrex_topk_row_t));
+    st->off_topk64 = cur;
+    cur = lfm3_align128(cur + (uint64_t)max_batch * sizeof(hexrex_topk64_row_t));
     st->off_logits = cur;
     cur = lfm3_align128(cur + (uint64_t)max_batch * LFM3_VOCAB * sizeof(float));
 
@@ -334,6 +336,7 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
     st->buf_ffn3 = (float *)lfm3_arena_ptr(st->acts_arena, st->off_ffn3);
     st->tap_hidden = (float *)lfm3_arena_ptr(st->acts_arena, st->off_tap_hidden);
     st->buf_topk = (hexrex_topk_row_t *)lfm3_arena_ptr(st->acts_arena, st->off_topk);
+    st->buf_topk64 = (hexrex_topk64_row_t *)lfm3_arena_ptr(st->acts_arena, st->off_topk64);
     st->buf_logits = (float *)lfm3_arena_ptr(st->acts_arena, st->off_logits);
 
     uint32_t c_idx = 0u, a_idx = 0u;
@@ -659,7 +662,8 @@ static int tap_slot_for_layer(uint32_t l) {
 
 static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st, const uint32_t *pos_ids,
                                         const int32_t *parent_idx, uint32_t M, bool tree_mode, bool compute_all_logits,
-                                        bool capture_taps, bool need_lm_head, bool topk_only, uint32_t topk_k) {
+                                        bool capture_taps, bool need_lm_head, bool topk_only, bool topk64,
+                                        uint32_t topk_k) {
     /* All 24 layers + optional 5 tap copies + optional final norm + NPU lm_head <= 324 ops */
     hexrex_cmd_t cmds[328];
     uint32_t nc = 0u;
@@ -802,7 +806,12 @@ static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st,
         cmds[nc].a_va = st->off_norm;
         cmds[nc].b_va = m->embed_tokens.desc->offset;
         cmds[nc].aux0 = (topk_k > 0u) ? topk_k : 1u;
-        if (topk_only) {
+        if (topk_only && topk64) {
+            cmds[nc].flags = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_LM_TOPK64 |
+                             lfm3_lm_wgt_flag(&m->embed_tokens);
+            cmds[nc].c_va = st->off_topk64;
+            cmds[nc].sync_out_bytes = out_rows * (uint32_t)sizeof(hexrex_topk64_row_t);
+        } else if (topk_only) {
             cmds[nc].flags =
                 HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_LM_TOPK_ONLY | lfm3_lm_wgt_flag(&m->embed_tokens);
             cmds[nc].c_va = st->off_topk;
@@ -818,38 +827,52 @@ static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st,
     return hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, nc);
 }
 
-static void lfm3_extract_topk_rows(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k_top,
-                                   hexrex_topk_row_t *out_topk) {
+static void lfm3_extract_topk_generic(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k_top,
+                                      uint32_t max_k, int32_t *ids_base, float *vals_base, size_t row_stride_bytes) {
     if (k_top == 0u) k_top = 1u;
-    if (k_top > HEXREX_LM_TOPK_MAX) k_top = HEXREX_LM_TOPK_MAX;
+    if (k_top > max_k) k_top = max_k;
+    const size_t stride_elems = row_stride_bytes / sizeof(float);
     for (uint32_t r = 0u; r < rows; ++r) {
-        hexrex_topk_row_t *dst = &out_topk[r];
-        for (uint32_t i = 0u; i < HEXREX_LM_TOPK_MAX; ++i) {
-            dst->ids[i] = -1;
-            dst->vals[i] = -1e30f;
+        int32_t *dst_ids = ids_base + (size_t)r * stride_elems;
+        float *dst_vals = vals_base + (size_t)r * stride_elems;
+        for (uint32_t i = 0u; i < max_k; ++i) {
+            dst_ids[i] = -1;
+            dst_vals[i] = -1e30f;
         }
         const float *lr = logits + (size_t)r * vocab;
         for (uint32_t v = 0u; v < vocab; ++v) {
             float val = lr[v];
             uint32_t last = k_top - 1u;
-            if (val < dst->vals[last] || (val == dst->vals[last] && dst->ids[last] >= 0 && (int32_t)v > dst->ids[last]))
+            if (val < dst_vals[last] || (val == dst_vals[last] && dst_ids[last] >= 0 && (int32_t)v > dst_ids[last]))
                 continue;
             uint32_t pos = last;
             while (pos > 0u) {
-                float pv = dst->vals[pos - 1u];
-                int32_t pid = dst->ids[pos - 1u];
+                float pv = dst_vals[pos - 1u];
+                int32_t pid = dst_ids[pos - 1u];
                 if (val > pv || (val == pv && (pid < 0 || (int32_t)v < pid))) {
-                    dst->vals[pos] = pv;
-                    dst->ids[pos] = pid;
+                    dst_vals[pos] = pv;
+                    dst_ids[pos] = pid;
                     pos--;
                 } else {
                     break;
                 }
             }
-            dst->vals[pos] = val;
-            dst->ids[pos] = (int32_t)v;
+            dst_vals[pos] = val;
+            dst_ids[pos] = (int32_t)v;
         }
     }
+}
+
+static void lfm3_extract_topk_rows(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k_top,
+                                   hexrex_topk_row_t *out_topk) {
+    lfm3_extract_topk_generic(logits, rows, vocab, k_top, HEXREX_LM_TOPK_MAX, out_topk[0].ids, out_topk[0].vals,
+                              sizeof(hexrex_topk_row_t));
+}
+
+static void lfm3_extract_topk64_rows(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k_top,
+                                     hexrex_topk64_row_t *out_topk64) {
+    lfm3_extract_topk_generic(logits, rows, vocab, k_top, HEXREX_LM_TOPK64_MAX, out_topk64[0].ids, out_topk64[0].vals,
+                              sizeof(hexrex_topk64_row_t));
 }
 
 /* Unified core forward kernel for both sequential (tree_mode=false) and DFlash2 tree (tree_mode=true) */
@@ -857,7 +880,7 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
                              const uint32_t *pos_ids,    /* length M */
                              const int32_t *parent_idx, /* NULL for sequential; length M for tree mode */
                              uint32_t M, bool tree_mode, bool compute_all_logits, bool capture_taps, float *out_logits,
-                             hexrex_topk_row_t *out_topk, uint32_t k_top) {
+                             hexrex_topk_row_t *out_topk, hexrex_topk64_row_t *out_topk64, uint32_t k_top) {
     if (!m || !st || !tokens || M == 0 || M > st->max_batch) return HEXREX_ERR_INVALID;
     if (!tree_mode && st->cur_pos + M > st->max_seq) return HEXREX_ERR_INVALID;
 
@@ -875,10 +898,11 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
 
     /* 2A. Fast Path: 100% 24-layer + NPU LM-head uninterrupted SPSC ring pipeline (0 CPU matrix fallback!) */
     if (st->dsp_ring_active && m->all_layers_ring_ready) {
-        const bool need_lm = (out_logits != NULL || out_topk != NULL);
-        const bool topk_only = (out_logits == NULL && out_topk != NULL);
+        const bool need_lm = (out_logits != NULL || out_topk != NULL || out_topk64 != NULL);
+        const bool topk64 = (out_logits == NULL && out_topk == NULL && out_topk64 != NULL);
+        const bool topk_only = (out_logits == NULL && (out_topk != NULL || out_topk64 != NULL));
         int rc = lfm3_ring_forward_all_layers(m, st, pos_ids, parent_idx, M, tree_mode, compute_all_logits,
-                                              capture_taps, need_lm, topk_only, k_top);
+                                              capture_taps, need_lm, topk_only, topk64, k_top);
         if (rc != HEXREX_OK) return rc;
         if (!tree_mode) st->cur_pos += M;
         const uint32_t out_rows = compute_all_logits ? M : 1u;
@@ -886,10 +910,17 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
             memcpy(out_logits, st->buf_logits, (size_t)out_rows * LFM3_VOCAB * sizeof(float));
         }
         if (out_topk) {
-            if (topk_only) {
+            if (topk_only && !topk64) {
                 memcpy(out_topk, st->buf_topk, (size_t)out_rows * sizeof(hexrex_topk_row_t));
             } else {
                 lfm3_extract_topk_rows(st->buf_logits, out_rows, LFM3_VOCAB, k_top, out_topk);
+            }
+        }
+        if (out_topk64) {
+            if (topk64) {
+                memcpy(out_topk64, st->buf_topk64, (size_t)out_rows * sizeof(hexrex_topk64_row_t));
+            } else {
+                lfm3_extract_topk64_rows(st->buf_logits, out_rows, LFM3_VOCAB, k_top, out_topk64);
             }
         }
         return HEXREX_OK;
@@ -1082,7 +1113,7 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
     }
 
     /* 3. Final embedding_norm + Tied LM Head */
-    if (out_logits || out_topk) {
+    if (out_logits || out_topk || out_topk64) {
         const uint32_t out_rows = compute_all_logits ? M : 1u;
         float *dst_logits = out_logits ? out_logits : st->buf_logits;
         if (compute_all_logits) {
@@ -1098,6 +1129,9 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
         }
         if (out_topk) {
             lfm3_extract_topk_rows(dst_logits, out_rows, LFM3_VOCAB, k_top, out_topk);
+        }
+        if (out_topk64) {
+            lfm3_extract_topk64_rows(dst_logits, out_rows, LFM3_VOCAB, k_top, out_topk64);
         }
     }
     return HEXREX_OK;
@@ -1123,7 +1157,7 @@ int lfm3_forward_seq(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tok
                 chunk_logits = out_logits;
         }
         int rc = lfm3_forward_core(m, st, tokens + pos, pos_ids, NULL, chunk, false, compute_all_logits, capture_taps,
-                                   chunk_logits, NULL, 1u);
+                                   chunk_logits, NULL, NULL, 1u);
         if (rc != HEXREX_OK) return rc;
         pos += chunk;
     }
@@ -1142,7 +1176,7 @@ int lfm3_forward_seq_topk(const lfm3_model_t *m, lfm3_state_t *st, const int32_t
         for (uint32_t i = 0u; i < chunk; ++i) pos_ids[i] = st->cur_pos + i;
         bool is_last_chunk = (pos + chunk == M);
         int rc = lfm3_forward_core(m, st, tokens + pos, pos_ids, NULL, chunk, false, false, capture_taps, NULL,
-                                   is_last_chunk ? out_topk : NULL, k_top);
+                                   is_last_chunk ? out_topk : NULL, NULL, k_top);
         if (rc != HEXREX_OK) return rc;
         pos += chunk;
     }
@@ -1151,12 +1185,17 @@ int lfm3_forward_seq_topk(const lfm3_model_t *m, lfm3_state_t *st, const int32_t
 
 int lfm3_forward_tree(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, const uint32_t *pos_ids,
                       const int32_t *parent_idx, uint32_t M, float *out_logits) {
-    return lfm3_forward_core(m, st, tokens, pos_ids, parent_idx, M, true, true, true, out_logits, NULL, 1u);
+    return lfm3_forward_core(m, st, tokens, pos_ids, parent_idx, M, true, true, true, out_logits, NULL, NULL, 1u);
 }
 
 int lfm3_forward_tree_topk(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, const uint32_t *pos_ids,
                            const int32_t *parent_idx, uint32_t M, uint32_t k_top, hexrex_topk_row_t *out_topk) {
-    return lfm3_forward_core(m, st, tokens, pos_ids, parent_idx, M, true, true, true, NULL, out_topk, k_top);
+    return lfm3_forward_core(m, st, tokens, pos_ids, parent_idx, M, true, true, true, NULL, out_topk, NULL, k_top);
+}
+
+int lfm3_forward_tree_topk64(const lfm3_model_t *m, lfm3_state_t *st, const int32_t *tokens, const uint32_t *pos_ids,
+                             const int32_t *parent_idx, uint32_t M, uint32_t k_top, hexrex_topk64_row_t *out_topk64) {
+    return lfm3_forward_core(m, st, tokens, pos_ids, parent_idx, M, true, true, true, NULL, NULL, out_topk64, k_top);
 }
 
 int lfm3_commit_tree_path(const lfm3_model_t *m, lfm3_state_t *st, const uint32_t *accepted_nodes,
@@ -1225,6 +1264,8 @@ void hexrex_sampler_init(hexrex_sampler_cfg_t *cfg, float temperature, uint32_t 
     cfg->top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 1.0f;
     cfg->min_p = (min_p > 0.0f && min_p < 1.0f) ? min_p : 0.0f;
     cfg->repeat_penalty = (repeat_penalty > 1.0f) ? repeat_penalty : 1.0f;
+    cfg->presence_penalty = 0.0f;
+    cfg->frequency_penalty = 0.0f;
     cfg->rng_state = seed ? seed : 0x9E3779B97F4A7C15ull;
 }
 
@@ -1254,24 +1295,36 @@ void hexrex_logits_to_probs(const float *logits, uint32_t vocab_size, const hexr
     if (!logits || !out_probs || vocab_size == 0u) return;
     const float temp = (cfg && cfg->temperature > 0.0f) ? cfg->temperature : 0.0f;
     const float rep = (cfg && cfg->repeat_penalty > 1.0f) ? cfg->repeat_penalty : 1.0f;
+    const float pres = cfg ? cfg->presence_penalty : 0.0f;
+    const float freq = cfg ? cfg->frequency_penalty : 0.0f;
     const uint32_t top_k = cfg ? cfg->top_k : 0u;
     const float top_p = (cfg && cfg->top_p > 0.0f && cfg->top_p < 1.0f) ? cfg->top_p : 1.0f;
     const float min_p = (cfg && cfg->min_p > 0.0f && cfg->min_p < 1.0f) ? cfg->min_p : 0.0f;
 
-    /* Copy logits and apply repeat_penalty to seen tokens (at most once per unique ID) */
+    /* Copy logits and apply repeat / presence / frequency penalties to history tokens */
     memcpy(out_probs, logits, (size_t)vocab_size * sizeof(float));
-    if (rep > 1.0f && history && hist_len > 0u) {
-        uint8_t *seen = (uint8_t *)calloc(vocab_size, 1u);
-        if (seen) {
+    if ((rep > 1.0f || pres != 0.0f || freq != 0.0f) && history && hist_len > 0u) {
+        uint32_t *counts = (uint32_t *)calloc(vocab_size, sizeof(uint32_t));
+        if (counts) {
             for (uint32_t i = 0u; i < hist_len; ++i) {
                 int32_t tid = history[i];
-                if (tid >= 0 && (uint32_t)tid < vocab_size && !seen[tid]) {
-                    seen[tid] = 1u;
-                    float v = out_probs[tid];
-                    out_probs[tid] = (v > 0.0f) ? (v / rep) : (v * rep);
+                if (tid >= 0 && (uint32_t)tid < vocab_size) {
+                    counts[tid]++;
                 }
             }
-            free(seen);
+            for (uint32_t i = 0u; i < hist_len; ++i) {
+                int32_t tid = history[i];
+                if (tid >= 0 && (uint32_t)tid < vocab_size && counts[tid] > 0u) {
+                    uint32_t c = counts[tid];
+                    counts[tid] = 0u; /* apply once per unique history token */
+                    float v = out_probs[tid];
+                    if (rep > 1.0f) v = (v > 0.0f) ? (v / rep) : (v * rep);
+                    if (pres != 0.0f) v -= pres;
+                    if (freq != 0.0f) v -= freq * (float)c;
+                    out_probs[tid] = v;
+                }
+            }
+            free(counts);
         }
     }
 
@@ -1337,12 +1390,20 @@ void hexrex_logits_to_probs(const float *logits, uint32_t vocab_size, const hexr
 
             uint32_t keep = (top_k > 0u && top_k < n_cand) ? top_k : n_cand;
             if (top_p < 1.0f) {
+                /* Standard Top-K -> renormalize -> Top-P (matches HF/vLLM/llama.cpp and zero-DRAM Top-64 sampler!) */
+                double k_sum = 0.0;
+                if (top_k > 0u) {
+                    for (uint32_t i = 0u; i < keep; ++i) k_sum += (double)cands[i].prob;
+                } else {
+                    k_sum = 1.0;
+                }
+                const double top_p_thresh = (double)top_p * k_sum;
                 double cum = 0.0;
                 uint32_t p_keep = 0u;
                 for (uint32_t i = 0u; i < keep; ++i) {
                     cum += (double)cands[i].prob;
                     p_keep = i + 1u;
-                    if (cum >= (double)top_p) break;
+                    if (cum >= top_p_thresh) break;
                 }
                 keep = (p_keep > 0u) ? p_keep : 1u;
             }
@@ -1368,7 +1429,8 @@ void hexrex_logits_to_probs(const float *logits, uint32_t vocab_size, const hexr
 int32_t hexrex_sample_logits(const float *logits, uint32_t vocab_size, hexrex_sampler_cfg_t *cfg,
                              const int32_t *history, uint32_t hist_len) {
     if (!logits || vocab_size == 0u) return 0;
-    if (!cfg || (cfg->temperature <= 0.0f && cfg->repeat_penalty <= 1.0f)) {
+    if (!cfg || (cfg->temperature <= 0.0f && cfg->repeat_penalty <= 1.0f && cfg->presence_penalty == 0.0f &&
+                 cfg->frequency_penalty == 0.0f)) {
         return lfm3_argmax(logits, vocab_size);
     }
     float *probs = (float *)malloc((size_t)vocab_size * sizeof(float));
@@ -1385,6 +1447,78 @@ int32_t hexrex_sample_logits(const float *logits, uint32_t vocab_size, hexrex_sa
         if (u < cum) break;
     }
     free(probs);
+    return chosen;
+}
+
+int32_t hexrex_sample_topk64_row(const hexrex_topk64_row_t *row, uint32_t k_cnt, hexrex_sampler_cfg_t *cfg) {
+    if (!row || row->ids[0] < 0) return 0;
+    if (!cfg || cfg->temperature <= 0.0f) return row->ids[0];
+    if (k_cnt == 0u || k_cnt > HEXREX_LM_TOPK64_MAX) k_cnt = HEXREX_LM_TOPK64_MAX;
+    if (cfg->top_k > 0u && cfg->top_k < k_cnt) k_cnt = cfg->top_k;
+
+    const float inv_t = 1.0f / cfg->temperature;
+    const float top_p = (cfg->top_p > 0.0f && cfg->top_p < 1.0f) ? cfg->top_p : 1.0f;
+    const float min_p = (cfg->min_p > 0.0f && cfg->min_p < 1.0f) ? cfg->min_p : 0.0f;
+
+    /* Row is already sorted descending by logit (ties broken by ascending id). */
+    const float max_l = row->vals[0] * inv_t;
+    const float cutoff = max_l - 22.0f;
+
+    samp_cand_t cands[HEXREX_LM_TOPK64_MAX];
+    uint32_t keep = 0u;
+    double k_sum = 0.0;
+    for (uint32_t i = 0u; i < k_cnt; ++i) {
+        if (row->ids[i] < 0) break;
+        float scaled = row->vals[i] * inv_t;
+        if (scaled <= cutoff) break;
+        float e = expf(scaled - max_l);
+        if (min_p > 0.0f && e < min_p) break; /* e / sum_e < min_p * (1.0 / sum_e) <=> e < min_p */
+        cands[keep].id = (uint32_t)row->ids[i];
+        cands[keep].prob = e;
+        k_sum += (double)e;
+        keep++;
+    }
+    if (keep == 0u || k_sum <= 0.0) {
+        (void)hexrex_rng_uniform(&cfg->rng_state);
+        return row->ids[0];
+    }
+
+    if (top_p < 1.0f) {
+        const double top_p_thresh = (double)top_p * k_sum;
+        double cum = 0.0;
+        uint32_t p_keep = 0u;
+        for (uint32_t i = 0u; i < keep; ++i) {
+            cum += (double)cands[i].prob;
+            p_keep = i + 1u;
+            if (cum >= top_p_thresh) break;
+        }
+        keep = (p_keep > 0u) ? p_keep : 1u;
+    }
+
+    double new_sum = 0.0;
+    for (uint32_t i = 0u; i < keep; ++i) new_sum += (double)cands[i].prob;
+    const float renorm = (new_sum > 0.0) ? (float)(1.0 / new_sum) : 1.0f;
+    for (uint32_t i = 0u; i < keep; ++i) cands[i].prob *= renorm;
+
+    /* Sort surviving <= 64 candidates by ascending token ID so CDF walk is bit-exact with hexrex_sample_logits! */
+    for (uint32_t i = 1u; i < keep; ++i) {
+        samp_cand_t key = cands[i];
+        uint32_t j = i;
+        while (j > 0u && cands[j - 1u].id > key.id) {
+            cands[j] = cands[j - 1u];
+            j--;
+        }
+        cands[j] = key;
+    }
+
+    double u = hexrex_rng_uniform(&cfg->rng_state);
+    double cum = 0.0;
+    int32_t chosen = (int32_t)cands[0].id;
+    for (uint32_t i = 0u; i < keep; ++i) {
+        chosen = (int32_t)cands[i].id;
+        cum += (double)cands[i].prob;
+        if (u < cum) break;
+    }
     return chosen;
 }
 
