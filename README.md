@@ -1,4 +1,11 @@
-# HEXREX — Bare-Metal Hexagon v81 NPU LLM Inference Engine (C11)
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/hexrex-dark.svg">
+    <img src="docs/brand/hexrex.svg" alt="HEXREX" width="320">
+  </picture>
+</h1>
+
+Bare-metal LLM inference on the Hexagon v81 NPU, written in C11.
 
 **Target Hardware**: Samsung Galaxy Z Fold8 Ultra (12 GB LPDDR5X, Snapdragon 8 Elite Gen 5 for Galaxy, Qualcomm Hexagon v81 CDSP: HMX 32×32 systolic engine, 6× HVX-128B vector units, 8 MiB VTCM, UFS 4.0).
 
@@ -41,6 +48,7 @@
 | `scripts/fold8_loop.sh` | Automated Galaxy Z Fold8 Ultra build → ADB push → CDSP Unsigned PD run & measure loop |
 | `docs/PHASE0_HARDWARE_REPORT.md` | Primary-source CDSP Unsigned PD, HMX/HVX ISA & `hexagon-sim` verification report |
 | `docs/HX4_V81_FORMAT.md` | Exact 576 B `HX4_V81` / 384 B `HX2_V81` & `.hxr` binary specification |
+| [`docs/brand/`](docs/brand/) | Logos and design tokens ([JSON](docs/brand/tokens.json) · [CSS](docs/brand/tokens.css)) |
 
 ---
 

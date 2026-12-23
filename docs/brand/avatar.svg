@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="HEXREX">
+  <title>HEXREX</title>
+  <rect x="0" y="0" width="512" height="512" fill="#34D399" />
+  <g transform="translate(111.451 104) scale(2.980392)">
+    <g transform="translate(21.681 0) skewX(-12)">
+      <path d="M0 102V0H58L80 22V43H63L55 53L48 43H32L50 64H66L86 102H55L24 49V102ZM24 15L49 20L44 30H33Z" fill="#0B0F17" fill-rule="evenodd" />
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="522" height="120" viewBox="0 0 522 120" role="img" aria-label="HEXREX">
+  <title>HEXREX</title>
+  <g transform="translate(3 9)">
+    <g transform="translate(21.681 0) skewX(-12)">
+      <path d="M0 0H24V39H52V0H76V102H52V61H24V102H0Z" fill="#101419" fill-rule="evenodd" />
+      <g transform="translate(86)">
+        <path d="M0 0H65V21H24V40H60V60H24V81H65V102H0Z" fill="#101419" fill-rule="evenodd" />
+      </g>
+      <g transform="translate(156)">
+        <path d="M1 0H29L42 30L56 0H82L56 49L83 102H54L40.5 70L26 102H0L27 51Z" fill="#101419" fill-rule="evenodd" />
+      </g>
+      <g transform="translate(248)">
+        <path d="M0 102V0H58L80 22V43H63L55 53L48 43H32L50 64H66L86 102H55L24 49V102ZM24 15L49 20L44 30H33Z" fill="#101419" fill-rule="evenodd" />
+      </g>
+      <g transform="translate(341)">
+        <path d="M0 0H65V21H24V40H60V60H24V81H65V102H0Z" fill="#101419" fill-rule="evenodd" />
+      </g>
+      <g transform="translate(411)">
+        <path d="M1 0H29L42 30L56 0H82L56 49L83 102H54L40.5 70L26 102H0L27 51Z" fill="#101419" fill-rule="evenodd" />
+      </g>
+    </g>
+  </g>
+</svg>
