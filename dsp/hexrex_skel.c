@@ -83,8 +83,8 @@ extern int hexrex_v81_gdn_hmx_chunk32(const hexrex_vtcm_t *vtcm, const uint16_t 
                                       const uint16_t *v_fp16, const float *decay_g, const float *beta, float *state_f32,
                                       float *out_f32);
 
-extern int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M,
-                                   uint32_t cur_pos, uint32_t pos0, uint32_t flags);
+extern int hexrex_v81_gqa_attn_hvx(const hexrex_vtcm_t *vtcm, const hexrex_gqa_desc_t *desc, const uint8_t *w_base,
+                                   uint8_t *a_base, uint32_t M, uint32_t cur_pos, uint32_t pos0, uint32_t flags);
 
 extern int hexrex_v81_gdn_step_hvx_vtcm(const hexrex_vtcm_t *vtcm, const hexrex_gdn_desc_t *desc, const uint8_t *w_base,
                                         uint8_t *a_base, uint32_t M);
@@ -645,8 +645,8 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
                                            (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
         break;
     case HEXREX_OP_GQA_ATTN_HVX:
-        rc = hexrex_v81_gqa_attn_hvx((const hexrex_gqa_desc_t *)(acts_base + cmd->a_va), w_eff, acts_base, cmd->m,
-                                     cmd->aux0, cmd->aux1, cmd->flags);
+        rc = hexrex_v81_gqa_attn_hvx(&ctx->vtcm, (const hexrex_gqa_desc_t *)(acts_base + cmd->a_va), w_eff, acts_base,
+                                     cmd->m, cmd->aux0, cmd->aux1, cmd->flags);
         break;
     case HEXREX_OP_DCONV2_HVX:
         if (cmd->m > 1u && !(cmd->k & 31u) && (!cmd->aux0 || cmd->aux0 == 16u)) {

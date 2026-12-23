@@ -66,8 +66,8 @@ extern int hexrex_v81_moe_vtcm_fused_expert_f32(const hexrex_vtcm_t *vtcm, const
                                                 const float *w_gate_f32, const float *w_up_f32, const float *w_down_f32,
                                                 float router_weight, float *y_accum_f32, uint32_t H, uint32_t I);
 
-extern int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M,
-                                   uint32_t cur_pos, uint32_t pos0, uint32_t flags);
+extern int hexrex_v81_gqa_attn_hvx(const hexrex_vtcm_t *vtcm, const hexrex_gqa_desc_t *desc, const uint8_t *w_base,
+                                   uint8_t *a_base, uint32_t M, uint32_t cur_pos, uint32_t pos0, uint32_t flags);
 
 extern int hexrex_v81_matmul_hx4_f32_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
                                          float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
@@ -712,7 +712,7 @@ int main(void) {
                 memcpy(s_a + a_vc, vc_init, cur_pos * KVH * D * sizeof(uint16_t));
                 hexrex_v81_set_active_pool(NULL);
                 uint64_t g1_0 = qurt_get_core_pcycles();
-                rc |= hexrex_v81_gqa_attn_hvx(&gd, s_w, s_a, M, cur_pos, cur_pos, HEXREX_FLAG_ATTN_HAS_GATE);
+                rc |= hexrex_v81_gqa_attn_hvx(&vtcm, &gd, s_w, s_a, M, cur_pos, cur_pos, HEXREX_FLAG_ATTN_HAS_GATE);
                 uint64_t g1_1 = qurt_get_core_pcycles();
                 memcpy(out_1t, s_a + a_out, sizeof(out_1t));
 
@@ -725,7 +725,7 @@ int main(void) {
                 memcpy(s_a + a_vc, vc_init, cur_pos * KVH * D * sizeof(uint16_t));
                 hexrex_v81_set_active_pool(&pool);
                 uint64_t gm_0 = qurt_get_core_pcycles();
-                rc |= hexrex_v81_gqa_attn_hvx(&gd, s_w, s_a, M, cur_pos, cur_pos, HEXREX_FLAG_ATTN_HAS_GATE);
+                rc |= hexrex_v81_gqa_attn_hvx(&vtcm, &gd, s_w, s_a, M, cur_pos, cur_pos, HEXREX_FLAG_ATTN_HAS_GATE);
                 uint64_t gm_1 = qurt_get_core_pcycles();
                 memcpy(out_mt, s_a + a_out, sizeof(out_mt));
 
@@ -822,7 +822,7 @@ int main(void) {
                 memcpy(s_a + a_v, v_orig, sizeof(v_orig));
                 memcpy(s_a + a_kc, kc_init, cur_pos * KVH * D * sizeof(uint16_t));
                 memcpy(s_a + a_vc, vc_init, cur_pos * KVH * D * sizeof(uint16_t));
-                rc |= hexrex_v81_gqa_attn_hvx(&gd, s_w, s_a, M, cur_pos, cur_pos,
+                rc |= hexrex_v81_gqa_attn_hvx(&vtcm, &gd, s_w, s_a, M, cur_pos, cur_pos,
                                               HEXREX_FLAG_ATTN_BIDIR | HEXREX_FLAG_ROPE_INTERLEAVED);
                 memcpy(out_mt, s_a + a_out, sizeof(out_mt));
 

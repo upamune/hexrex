@@ -35,6 +35,7 @@ extern "C" {
 #define DF2_HEAD_DIM       128u
 #define DF2_BLOCK          16u
 #define DF2_MASK_TOKEN     124893
+#define DF2_THINK_OPEN     124901
 #define DF2_CONV_GROUP     16u
 #define DF2_CONV_NG        (DF2_HIDDEN / DF2_CONV_GROUP) /* 128 */
 #define DF2_SEL_RANK       256u
@@ -212,6 +213,14 @@ void dflash2_build_fold8_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t 
  * Guaranteed mathematically identical to greedy target-only decoding! */
 int dflash2_step_greedy(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
                         int32_t anchor_tok, uint32_t tree_nodes, int32_t *out_tokens, uint32_t *out_num_tokens);
+
+/* Limit a best-first tree to rows that can contribute to the next budget outputs. */
+void dflash2_limit_tree(dflash2_tree_t *tree, uint32_t budget);
+
+/* As above, but emit and commit at most remaining tokens (must be positive). */
+int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm,
+                                dflash2_state_t *ds, int32_t anchor_tok, uint32_t tree_nodes, uint32_t remaining,
+                                int32_t *out_tokens, uint32_t *out_num_tokens);
 
 /* Execute one full DFlash2 speculative cycle with temperature / top_k / top_p / min_p / repeat_penalty sampling:
  *   - Uses deterministic best-first tree + coupled exact target sampling at each tree node

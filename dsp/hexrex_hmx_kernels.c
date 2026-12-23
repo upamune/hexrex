@@ -1260,7 +1260,39 @@ typedef struct {
     uint32_t cur_pos;
     uint32_t pos0;
     uint32_t flags;
+    float *expanded; /* [K/V][4 heads][expanded_len][128] in VTCM */
+    uint32_t expanded_len;
 } dsp_gqa_job_t;
+
+/* Expand committed KV once, retaining the conversion used for each dot
+ * and each value. A KV head then serves every row and four query heads. */
+static void fold8_unpack_kv(uint32_t begin, uint32_t end, void *arg) {
+    const dsp_gqa_job_t *j = arg;
+    const hexrex_gqa_desc_t *desc = j->desc;
+    const uint16_t *k = (const uint16_t *)(j->a_base + desc->k_cache_off);
+    const uint16_t *v = (const uint16_t *)(j->a_base + desc->v_cache_off);
+    uint32_t len = j->expanded_len;
+    for (uint32_t p = begin; p < end; ++p) {
+        for (uint32_t h = 0; h < 4u; ++h) {
+            const uint32_t from = (p * 4u + h) * 128u;
+            const uint32_t to = (h * len + p) * 128u;
+#pragma unroll
+            for (uint32_t which = 0; which < 2u; ++which) {
+                const uint16_t *src = which ? v : k;
+                float *dst = j->expanded + to + which * (4u * 128u) * len;
+#pragma unroll
+                for (uint32_t part = 0; part < 2u; ++part) {
+                    HVX_Vector f = hexrex_vloadu(src + from + 64 * part);
+                    HVX_VectorPair z = Q6_Wqf32_vmpy_VhfVhf(f, Q6_V_vsplat_R(0x3c003c00));
+                    HVX_VectorPair seq =
+                        Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(z)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(z)), -4);
+                    *(HVX_Vector *)(dst + 64 * part) = Q6_V_lo_W(seq);
+                    *(HVX_Vector *)(dst + 64 * part + 32) = Q6_V_hi_W(seq);
+                }
+            }
+        }
+    }
+}
 
 /* Same Cody-Waite reduction as hexrex_dsp_expf, specialized for
  * x = logit - max_logit <= 0. Attention uses the full range, top-k LSE uses its -20 cutoff. */
@@ -1303,19 +1335,29 @@ static inline HVX_Vector fold8_pair_reduce(HVX_Vector a, HVX_Vector b, int step)
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(v), Q6_V_hi_W(v)));
 }
 
-static inline void fold8_dots(float *out, const float *q, const uint16_t *k, uint32_t stride, float scale) {
+static inline __attribute__((always_inline)) void fold8_dots(float *out, const float *q, const void *keys,
+                                                             uint32_t stride, float scale, bool fp32) {
     HVX_Vector dot[8] = {0};
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
         HVX_Vector q0 = hexrex_vloadu(q + 64 * t), q1 = hexrex_vloadu(q + 64 * t + 32);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            HVX_Vector f = hexrex_vloadu(k + stride * i + 64 * t);
-            HVX_VectorPair v = Q6_Wqf32_vmpy_VhfVhf(f, Q6_V_vsplat_R(0x3c003c00));
-            HVX_VectorPair seq =
-                Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(v)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(v)), -4);
-            HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(seq), q0);
-            HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(seq), q1);
+            HVX_Vector k0, k1;
+            if (fp32) {
+                const HVX_Vector *data = (const HVX_Vector *)((const float *)keys + stride * i + 64 * t);
+                k0 = data[0];
+                k1 = data[1];
+            } else {
+                HVX_Vector f = hexrex_vloadu((const uint16_t *)keys + stride * i + 64 * t);
+                HVX_VectorPair v = Q6_Wqf32_vmpy_VhfVhf(f, Q6_V_vsplat_R(0x3c003c00));
+                HVX_VectorPair seq =
+                    Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(v)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(v)), -4);
+                k0 = Q6_V_lo_W(seq);
+                k1 = Q6_V_hi_W(seq);
+            }
+            HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(k0, q0);
+            HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(k1, q1);
             dot[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p0, dot[i]));
             dot[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p1, dot[i]));
         }
@@ -1335,6 +1377,8 @@ static inline void fold8_dots(float *out, const float *q, const uint16_t *k, uin
 
 static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_start, uint32_t idx_end, void *arg,
                                                                 int fold8) {
+ /* Specialize the generic, FP16 and expanded FP32 cache paths at compile time. */
+    const int expanded = fold8 == 2;
     const dsp_gqa_job_t *j = (const dsp_gqa_job_t *)arg;
     const hexrex_gqa_desc_t *desc = j->desc;
     const uint32_t H = desc->num_heads;
@@ -1384,9 +1428,18 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                 const uint16_t *val = vc16 + (size_t)p * kv_dim + kvh * 128u;
                 float scores[32] __attribute__((aligned(128))) = {0};
                 uint32_t h0 = 0u;
-                for (; h0 + 8u <= n; h0 += 8u) fold8_dots(scores + h0, qh, key + h0 * kv_dim, kv_dim, attn_scale);
-                for (uint32_t i = h0; i < n; ++i)
-                    scores[i] = hexrex_hvx_dot_f32_f16(qh, key + i * kv_dim, 128u) * attn_scale;
+                const float *ek = NULL;
+                if (expanded) {
+                    ek = j->expanded + 128u * (kvh * j->expanded_len + p);
+                    for (; h0 + 8u <= n; h0 += 8u) fold8_dots(scores + h0, qh, ek + h0 * 128u, 128u, attn_scale, true);
+                    for (uint32_t i = h0; i < n; ++i)
+                        scores[i] = hexrex_hvx_dot_f32_f32(qh, ek + i * 128u, 128u) * attn_scale;
+                } else {
+                    for (; h0 + 8u <= n; h0 += 8u)
+                        fold8_dots(scores + h0, qh, key + h0 * kv_dim, kv_dim, attn_scale, false);
+                    for (uint32_t i = h0; i < n; ++i)
+                        scores[i] = hexrex_hvx_dot_f32_f16(qh, key + i * kv_dim, 128u) * attn_scale;
+                }
                 /* Save the online rescale decisions before batching the exponentials.
                  * Apply the weights in their original order. */
                 uint32_t rescale = 0u;
@@ -1404,16 +1457,44 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                     *(HVX_Vector *)scores = hvx_exp_neg(*(HVX_Vector *)scores, -87.0f);
                 else
                     target_weights(scores, n);
-                for (uint32_t i = 0; i < n; ++i) {
-                    float w = scores[i];
-                    if (rescale & (1u << i)) {
-                        sum_e = sum_e * w + 1.0f;
-                        hexrex_hvx_scale_f32(oh, w, 128u);
-                        w = 1.0f;
-                    } else {
-                        sum_e += w;
+                if (expanded) {
+                    /* Four vectors hold all 128 channels across this block of values. */
+                    HVX_Vector acc[4];
+#pragma unroll
+                    for (uint32_t l = 0; l < 4u; ++l) acc[l] = *(const HVX_Vector *)(local + l * 32u);
+                    const HVX_Vector *values = (const HVX_Vector *)(ek + 512u * j->expanded_len);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        float w = scores[i];
+                        if (rescale & (1u << i)) {
+                            sum_e = sum_e * w + 1.0f;
+                            HVX_Vector vs = hexrex_hvx_splat_f32(w);
+#pragma unroll
+                            for (uint32_t l = 0; l < 4; ++l)
+                                acc[l] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(acc[l], vs));
+                            w = 1.f;
+                        } else
+                            sum_e += w;
+                        HVX_Vector vw = hexrex_hvx_splat_f32(w);
+#pragma unroll
+                        for (uint32_t l = 0; l < 4; ++l) {
+                            HVX_Vector part = Q6_Vqf32_vmpy_VsfVsf(vw, values[4u * i + l]);
+                            acc[l] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(part, acc[l]));
+                        }
                     }
-                    hexrex_hvx_axpy_f32_f16(oh, w, val + i * kv_dim, 128u);
+#pragma unroll
+                    for (uint32_t l = 0; l < 4u; ++l) *(HVX_Vector *)(local + l * 32u) = acc[l];
+                } else {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        float w = scores[i];
+                        if (rescale & (1u << i)) {
+                            sum_e = sum_e * w + 1.0f;
+                            hexrex_hvx_scale_f32(oh, w, 128u);
+                            w = 1.0f;
+                        } else {
+                            sum_e += w;
+                        }
+                        hexrex_hvx_axpy_f32_f16(oh, w, val + i * kv_dim, 128u);
+                    }
                 }
                 n_seen += n;
             }
@@ -1506,7 +1587,9 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
 
 static void dsp_gqa_head_worker(uint32_t begin, uint32_t end, void *arg) {
     const dsp_gqa_job_t *j = arg;
-    if (j->desc->head_dim == 128u && !(j->flags & HEXREX_FLAG_KV_F32))
+    if (j->expanded)
+        dsp_gqa_heads(begin, end, arg, 2);
+    else if (j->desc->head_dim == 128u && !(j->flags & HEXREX_FLAG_KV_F32))
         dsp_gqa_heads(begin, end, arg, 1);
     else
         dsp_gqa_heads(begin, end, arg, 0);
@@ -1633,8 +1716,8 @@ static void dsp_gqa_prep_m1_worker(uint32_t h_start, uint32_t h_end, void *arg) 
     }
 }
 
-int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M,
-                            uint32_t cur_pos, uint32_t pos0, uint32_t flags) {
+int hexrex_v81_gqa_attn_hvx(const hexrex_vtcm_t *vtcm, const hexrex_gqa_desc_t *desc, const uint8_t *w_base,
+                            uint8_t *a_base, uint32_t M, uint32_t cur_pos, uint32_t pos0, uint32_t flags) {
     if (!desc || !w_base || !a_base || M == 0u || desc->num_heads == 0u || desc->num_kv_heads == 0u ||
         desc->head_dim == 0u || desc->head_dim > 256u || (desc->head_dim & 31u) != 0u) {
         return HEXREX_ERR_INVALID;
@@ -1684,7 +1767,18 @@ int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t *w_base
     if (kv_only) return HEXREX_OK;
 
     /* Stage 2: 6x HVX parallel Online FlashAttention */
-    dsp_gqa_job_t job = {desc, a_base, q_all, out_all, gate_all, tmeta, M, cur_pos, pos0, flags};
+    dsp_gqa_job_t job = {desc, a_base, q_all, out_all, gate_all, tmeta, M, cur_pos, pos0, flags, NULL, 0};
+    if (vtcm && vtcm->base && vtcm->size >= VTCM_OFF_STATE && M >= 5u && KVH == 4u && H == 16u && D == 128u &&
+        !(flags & HEXREX_FLAG_KV_F32)) {
+        /* Stage 1 has published new KV entries. Tree rows live in
+         * separate buffers and must still be walked in ancestor order. */
+        const uint64_t len = tree_mode ? cur_pos : (uint64_t)pos0 + M;
+        if (len >= 16u && len <= VTCM_SIZE_MOE / (2u * 4u * 128u * sizeof(float))) {
+            job.expanded = (float *)hexrex_vtcm_moe_ptr(vtcm);
+            job.expanded_len = (uint32_t)len;
+            hexrex_dsp_pool_parallel_for(g_active_hvx_pool, job.expanded_len, 4u, fold8_unpack_kv, &job);
+        }
+    }
     hexrex_dsp_pool_parallel_for(g_active_hvx_pool, M * H, 2u, dsp_gqa_head_worker, &job);
     return HEXREX_OK;
 }

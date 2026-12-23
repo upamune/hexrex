@@ -998,7 +998,18 @@ static void df2_lattice_worker(uint32_t idx_start, uint32_t idx_end, void *arg) 
             for (uint32_t ci = 0; ci < DF2_SEL_TOPK; ++ci) {
                 float dot = 0.0f;
                 const float *sr = succ_rows[ci];
+#if defined(__aarch64__)
+                float32x4_t s0 = vdupq_n_f32(0), s1 = s0, s2 = s0, s3 = s0;
+                for (uint32_t r = 0; r < DF2_SEL_RANK; r += 16u) {
+                    s0 = vfmaq_f32(s0, vld1q_f32(ph + r), vld1q_f32(sr + r));
+                    s1 = vfmaq_f32(s1, vld1q_f32(ph + r + 4u), vld1q_f32(sr + r + 4u));
+                    s2 = vfmaq_f32(s2, vld1q_f32(ph + r + 8u), vld1q_f32(sr + r + 8u));
+                    s3 = vfmaq_f32(s3, vld1q_f32(ph + r + 12u), vld1q_f32(sr + r + 12u));
+                }
+                dot = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+#else
                 for (uint32_t r = 0; r < DF2_SEL_RANK; ++r) dot += ph[r] * sr[r];
+#endif
                 sc[ci] = j->cu[k][ci] + dot;
                 if (sc[ci] > m_sc) m_sc = sc[ci];
             }
@@ -1356,15 +1367,64 @@ static int dflash2_commit_dual(const lfm3_model_t *tm, lfm3_state_t *ts, const d
     return dflash2_append_context(dm, ds, ds->buf_tap_pack, num_accept);
 }
 
+/* A node at depth d already yields the (d+1)th output as a bonus.
+ * Best-first order can interleave a deep chain with shallower siblings.
+ * Parents always precede children, so one forward pass suffices. */
+void dflash2_limit_tree(dflash2_tree_t *tree, uint32_t budget) {
+    if (!tree || !tree->num_rows || budget >= DF2_BLOCK) return;
+    if (!budget) {
+        tree->num_rows = 0u;
+        return;
+    }
+    uint32_t count = 1u;
+    int32_t remap[DF2_MAX_TREE_NODES + 1u] = {0};
+    for (uint32_t r = 1u; r < tree->num_rows; ++r) {
+        if (tree->depth[r] >= budget) continue;
+        remap[r] = (int32_t)count;
+        tree->tokens[count] = tree->tokens[r];
+        tree->depth[count] = tree->depth[r];
+        tree->pos_ids[count] = tree->pos_ids[r];
+        tree->parent_idx[count] = remap[tree->parent_idx[r]];
+        ++count;
+    }
+    tree->num_rows = count;
+}
+
 int dflash2_step_greedy(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
                         int32_t anchor_tok, uint32_t tree_nodes, int32_t *out_tokens, uint32_t *out_num_tokens) {
+    return dflash2_step_greedy_bounded(tm, ts, dm, ds, anchor_tok, tree_nodes, DF2_BLOCK, out_tokens, out_num_tokens);
+}
+
+int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm,
+                                dflash2_state_t *ds, int32_t anchor_tok, uint32_t tree_nodes, uint32_t remaining,
+                                int32_t *out_tokens, uint32_t *out_num_tokens) {
     if (!tm || !ts || !dm || !ds || !out_tokens || !out_num_tokens) return HEXREX_ERR_INVALID;
     if (ts->cur_pos != ds->ctx_len) return HEXREX_ERR_INVALID;
     if (ts->cur_pos >= ts->max_seq) return HEXREX_ERR_INVALID;
 
-    /* Clamp tree_nodes to remaining sequence budget */
-    uint32_t avail = (ts->max_seq > ts->cur_pos + 1u) ? (ts->max_seq - ts->cur_pos - 1u) : 1u;
-    if (tree_nodes > avail) tree_nodes = avail;
+    if (!remaining || ds->ctx_len >= ds->max_seq) return HEXREX_ERR_INVALID;
+    if (remaining > ts->max_seq - ts->cur_pos) remaining = ts->max_seq - ts->cur_pos;
+    if (remaining > ds->max_seq - ds->ctx_len) remaining = ds->max_seq - ds->ctx_len;
+
+    /* The first token after LFM3's <think> is a poor speculation point
+     * on Fold8. Feed the anchor through the target, including its taps.
+     * A single remaining output always needs just this one forward pass. */
+    if (remaining == 1u || ts->max_batch == 1u || (ds->adaptive_tree && anchor_tok == DF2_THINK_OPEN)) {
+        hexrex_topk_row_t next;
+        int rc = lfm3_forward_seq_topk(tm, ts, &anchor_tok, 1u, true, 1u, &next);
+        if (rc != HEXREX_OK) return rc;
+        rc = dflash2_append_context(dm, ds, ts->tap_hidden, 1u);
+        if (rc != HEXREX_OK) return rc;
+        ds->last_tree_nodes = 0u;
+        out_tokens[0] = next.ids[0];
+        *out_num_tokens = 1u;
+        return HEXREX_OK;
+    }
+
+    /* Siblings share a position. Limit rows by the verifier's batch
+     * capacity here and limit depth by the sequence budget below. */
+    if (ts->max_batch < 2u) return HEXREX_ERR_INVALID;
+    if (tree_nodes >= ts->max_batch) tree_nodes = ts->max_batch - 1u;
     if (tree_nodes > DF2_MAX_TREE_NODES) tree_nodes = DF2_MAX_TREE_NODES;
     if (tree_nodes < 1u) tree_nodes = 1u;
 
@@ -1372,6 +1432,9 @@ int dflash2_step_greedy(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_
     dflash2_tree_t tree;
     int rc = dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, &tree);
     if (rc != HEXREX_OK) return rc;
+
+    dflash2_limit_tree(&tree, remaining);
+    ds->last_tree_nodes = tree.num_rows - 1u;
 
     /* 2. Single-pass target tree verification: zero-logits-DRAM Top-1 on NPU when ring-bound! */
     hexrex_topk_row_t vtopk[DF2_MAX_TREE_NODES + 1u];

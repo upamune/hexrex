@@ -89,6 +89,28 @@ static int test_best_first_tree(void) {
             adaptive.parent_idx[r] != fixed.parent_idx[r] || adaptive.pos_ids[r] != fixed.pos_ids[r])
             return 1;
     }
+    /* Exercise every output limit and verify that all retained branches
+     * still lead to the same parent, including siblings after removed rows. */
+    for (uint32_t budget = 0u; budget <= DF2_BLOCK + 1u; ++budget) {
+        dflash2_tree_t short_tree = adaptive;
+        dflash2_limit_tree(&short_tree, budget);
+        uint32_t n = 0u;
+        uint32_t original[DF2_MAX_TREE_NODES + 1u];
+        for (uint32_t r = 0; r < adaptive.num_rows; ++r) {
+            if (adaptive.depth[r] >= budget) continue;
+            if (n >= short_tree.num_rows || short_tree.tokens[n] != adaptive.tokens[r] ||
+                short_tree.depth[n] != adaptive.depth[r] || short_tree.pos_ids[n] != adaptive.pos_ids[r])
+                return 1;
+            int32_t parent = short_tree.parent_idx[n];
+            if (n == 0u) {
+                if (parent != -1) return 1;
+            } else if (parent < 0 || (uint32_t)parent >= n || original[parent] != (uint32_t)adaptive.parent_idx[r])
+                return 1;
+            original[n++] = r;
+        }
+        if (short_tree.num_rows != n) return 1;
+    }
+    printf("[TEST_DFLASH2] All output budgets preserve eligible branches: PASS\n");
     /* Uniform transitions keep the 16 children of the root. The next
      * node has probability 1/256 and does not justify another row. */
     for (uint32_t k = 0u; k < DF2_BLOCK - 1u; ++k)

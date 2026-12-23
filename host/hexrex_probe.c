@@ -315,6 +315,92 @@ done:
     return passed == 16u;
 }
 
+/* Tree rows 4..7 are descendants, so they cannot affect the first four
+ * queries. Four rows use the direct FP16 path, eight can share VTCM. */
+typedef struct __attribute__((aligned(128))) {
+    hexrex_gqa_desc_t desc;
+    hexrex_tree_meta_t meta;
+    _Alignas(128) float q[8][2048], k[8][512], v[8][512], gates[8][16], out[8][2048];
+    uint16_t tk[8][512], tv[8][512], kc[513][512], vc[513][512];
+} gqa_test_t;
+
+static int check_gqa(hexrex_dsp_session_t *sess) {
+    static const uint32_t lengths[] = {16u, 31u, 33u, 145u, 511u, 512u, 513u};
+    const uint32_t count = sizeof(lengths) / sizeof(lengths[0]);
+    int wfd = -1, afd = -1, rc = HEXREX_ERR_NOMEM;
+    uint32_t passed = 0;
+    float *w = hexrex_sess_alloc_shared(sess, 4096u, &wfd);
+    gqa_test_t *a = hexrex_sess_alloc_shared(sess, sizeof(*a), &afd);
+    float *reference = malloc(4u * sizeof(a->out[0]));
+    if (!w || !a || !reference) goto done;
+    for (uint32_t i = 0; i < 256u; ++i) w[i] = 1.0f + frand(.1f);
+    for (uint32_t i = 0; i < 64u; ++i) w[256u + i] = powf(10000.0f, -(float)i / 64.f);
+    rc = hexrex_sess_bind_ring(sess, w, wfd, 4096u, a, afd, sizeof(*a));
+    if (rc != HEXREX_OK) goto done;
+    memset(a, 0, sizeof(*a));
+    a->desc = (hexrex_gqa_desc_t){.q_off = offsetof(gqa_test_t, q),
+                                  .k_off = offsetof(gqa_test_t, k),
+                                  .v_off = offsetof(gqa_test_t, v),
+                                  .gate_off = offsetof(gqa_test_t, gates),
+                                  .out_off = offsetof(gqa_test_t, out),
+                                  .k_cache_off = offsetof(gqa_test_t, kc),
+                                  .v_cache_off = offsetof(gqa_test_t, vc),
+                                  .tree_k_off = offsetof(gqa_test_t, tk),
+                                  .tree_v_off = offsetof(gqa_test_t, tv),
+                                  .tree_meta_off = offsetof(gqa_test_t, meta),
+                                  .k_norm_w_off = 512u,
+                                  .inv_freq_w_off = 1024u,
+                                  .num_heads = 16u,
+                                  .num_kv_heads = 4u,
+                                  .head_dim = 128u,
+                                  .norm_eps = 1e-5f,
+                                  .attn_scale = 1.f / sqrtf(128.f)};
+    for (uint32_t p = 0; p < 513u; ++p)
+        for (uint32_t i = 0; i < 512u; ++i) {
+            a->kc[p][i] = hexrex_f32_to_fp16(frand(1.f));
+            a->vc[p][i] = hexrex_f32_to_fp16(frand(1.f));
+        }
+    for (uint32_t l = 0; l < count; ++l) {
+        const uint32_t pos = lengths[l];
+        a->desc.sliding_win = (l & 1u) ? 256u : 0u;
+        uint32_t seed = g_rng;
+        for (uint32_t m = 4u; m <= 8u; m += 4u) {
+            g_rng = seed;
+            for (uint32_t r = 0; r < 8u; ++r) {
+                a->meta.parent_idx[r] = r ? (int32_t)((r - 1u) / 2u) : -1;
+                a->meta.pos_ids[r] = r ? a->meta.pos_ids[(r - 1u) / 2u] + 1u : pos;
+                for (uint32_t i = 0; i < 2048u; ++i) a->q[r][i] = frand(1.f);
+                for (uint32_t i = 0; i < 512u; ++i) {
+                    a->k[r][i] = frand(1.f);
+                    a->v[r][i] = frand(1.f);
+                }
+                for (uint32_t i = 0; i < 16u; ++i) a->gates[r][i] = frand(1.f);
+            }
+            memset(a->out, m == 4u ? 0 : 0xff, sizeof(a->out));
+            hexrex_cmd_t cmd = {.opcode = HEXREX_OP_GQA_ATTN_HVX,
+                                .flags = HEXREX_FLAG_TREE_VERIFY | HEXREX_FLAG_ATTN_HAS_GATE,
+                                .m = m,
+                                .aux0 = pos,
+                                .aux1 = pos,
+                                .sync_in_bytes = sizeof(*a),
+                                .sync_out_bytes = sizeof(*a)};
+            rc = hexrex_sess_ring_exec_batch(sess, &cmd, NULL, 1u);
+            if (rc != HEXREX_OK) break;
+            if (m == 4u) memcpy(reference, a->out, 4u * sizeof(a->out[0]));
+        }
+        if (rc != HEXREX_OK || !isfinite(a->out[0][0]) || memcmp(reference, a->out, 4u * sizeof(a->out[0]))) break;
+        ++passed;
+    }
+    hexrex_sess_unbind_ring(sess);
+done:
+    free(reference);
+    if (a) hexrex_sess_free_shared(sess, a, sizeof(*a));
+    if (w) hexrex_sess_free_shared(sess, w, 4096u);
+    printf("[PROBE GQA] tree prefix 4 vs 8 rows, KV=16..513 exact=%u/%u rc=%d %s\n", passed, count, rc,
+           passed == count ? "PASS" : "FAIL");
+    return passed == count;
+}
+
 int main(int argc, char **argv) {
     bool force_cpu = false;
     bool require_dsp = false;
@@ -441,6 +527,7 @@ int main(int argc, char **argv) {
         ok &= check_ffn(sess, 6144u);
         ok &= check_ffn(sess, 7680u);
         ok &= check_commit(sess);
+        ok &= check_gqa(sess);
     }
     printf("[MEM] Peak RSS (VmHWM): %.2f MiB | Final Temp: %.1f C\n", hexrex_get_peak_rss_bytes() / 1048576.0,
            hexrex_get_soc_temp_c());
