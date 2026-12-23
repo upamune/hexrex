@@ -135,14 +135,16 @@ At the start of a new sequence, the CDSP clears the six Conv-7 history rows befo
 
 ### Single-stream decode on the Fold8
 
-The binaries at commit `37f8499` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
+Commit `48c7510` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
 
 | Prompt | Tokens per verification cycle | Cycles per run | First three runs (tok/s) | Repeat (tok/s) | Six-run tok/s |
 |---|---:|---:|---|---|---:|
-| C dot product | 3.63 | 35 | 135.23, 136.03, 135.41 | 136.65, 137.78, 137.32 | 136.40 |
-| Train journey | 7.47 | 17 | 266.29, 265.12, 266.72 | 260.83, 262.73, 262.84 | 264.07 |
+| C dot product | 3.63 | 35 | 130.65, 130.40, 132.49 | 132.46, 132.19, 132.37 | 131.75 |
+| Train journey | 7.47 | 17 | 252.70, 258.95, 251.79 | 258.66, 258.98, 257.54 | 256.40 |
 
-The train response quotes the problem statement, which helps the drafter predict longer spans. Only the train prompt exceeded 250 tok/s. Both first batches and the train repeat started and ended at Android thermal status 1. The C repeat started and ended at 0. When the C prompt ran after the other benchmarks in `./fold8.sh --fast --adaptive-tree --download --bench-only`, it averaged 116.00 tok/s and thermal status rose from 1 to 2.
+The train response quotes the problem statement, which helps the drafter predict longer spans. Only the train prompt exceeded 250 tok/s. All four batches started and ended at Android thermal status 0. The C prompt averaged 131.23 tok/s in `./fold8.sh --fast --adaptive-tree --download --bench-only`.
+
+Session conditions affect these rates. Earlier six-run measurements with `37f8499` averaged 136.40 tok/s for C and 264.07 tok/s for the train. To isolate the GQA change in `48c7510`, we alternated the two DSP libraries on the same device with the same CLI and C prompt. Four runs per library averaged 129.72 tok/s with the previous library and 130.98 tok/s with the update. Separate instrumented runs showed a 13.7% drop in mean target GQA cycles per verification. The verifier still needs 35 passes.
 
 Once the runner has deployed the fast model, run the following inside `adb shell`. Set `prompt` to either example. To obtain the reference IDs, use `--soak 1` and omit `--draft`, `--tree-nodes`, `--adaptive-tree` and their arguments.
 
