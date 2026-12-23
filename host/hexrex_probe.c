@@ -383,22 +383,25 @@ done:
 typedef struct __attribute__((aligned(128))) {
     hexrex_gqa_desc_t desc;
     hexrex_tree_meta_t meta;
-    _Alignas(128) float q[8][2048], k[8][512], v[8][512], gates[8][16], out[8][2048];
+    _Alignas(128) float q[16][2048], k[16][512], v[16][512], gates[16][16], out[16][2048];
     uint16_t tk[8][512], tv[8][512], kc[513][512], vc[513][512];
 } gqa_test_t;
 
-static int check_gqa(hexrex_dsp_session_t *sess) {
+static int check_gqa(hexrex_dsp_session_t *sess, bool bidir) {
     /* Cover every possible tail of the 32-key HVX block, then exercise
      * sliding windows, the VTCM boundary, and the direct fallback. */
     static const uint32_t lengths[] = {16u, 31u, 145u, 257u, 511u, 512u, 513u};
-    const uint32_t count = 32u + sizeof(lengths) / sizeof(lengths[0]);
+    /* For DFlash2 the cache also contains the 16 draft rows. */
+    static const uint32_t prefixes[] = {0u, 1u, 15u, 16u, 17u, 63u, 95u, 128u, 145u, 192u, 223u, 239u, 240u, 241u};
+    const uint32_t count =
+        32u + (bidir ? sizeof(prefixes) / sizeof(prefixes[0]) : sizeof(lengths) / sizeof(lengths[0]));
+    double min_cos = 1, max_err = 0;
     int wfd = -1, afd = -1, rc = HEXREX_ERR_NOMEM;
     uint32_t passed = 0;
     float *w = hexrex_sess_alloc_shared(sess, 4096u, &wfd);
     gqa_test_t *a = hexrex_sess_alloc_shared(sess, sizeof(*a), &afd);
-    /* Compare the exact output bytes, including the sign bit of zero. */
-    const size_t reference_bytes = 4u * sizeof(a->out[0]);
-    void *reference = malloc(reference_bytes);
+    const size_t reference_bytes = (bidir ? 16u : 4u) * sizeof(a->out[0]);
+    float *reference = malloc(reference_bytes);
     if (!w || !a || !reference) goto done;
     for (uint32_t i = 0; i < 256u; ++i) w[i] = 1.0f + frand(.1f);
     for (uint32_t i = 0; i < 64u; ++i) w[256u + i] = powf(10000.0f, -(float)i / 64.f);
@@ -428,12 +431,15 @@ static int check_gqa(hexrex_dsp_session_t *sess) {
             a->vc[p][i] = hexrex_f32_to_fp16(frand(1.f));
         }
     for (uint32_t l = 0; l < count; ++l) {
-        const uint32_t pos = l < 32u ? 32u + l : lengths[l - 32u];
-        a->desc.sliding_win = (l & 1u) ? 256u : 0u;
+        const uint32_t pos = l < 32u ? 32u + l : (bidir ? prefixes : lengths)[l - 32u];
         uint32_t seed = g_rng;
-        for (uint32_t m = 4u; m <= 8u; m += 4u) {
+        for (uint32_t pass = 0; pass < 2u; pass++) {
+            const uint32_t m = bidir ? 16u : (pass ? 8u : 4u);
+            /* A nonzero window larger than the entire prefix selects the
+             * original HVX path without masking any bidirectional keys. */
+            a->desc.sliding_win = bidir ? (pass ? 0u : 1024u) : ((l & 1u) ? 256u : 0u);
             g_rng = seed;
-            for (uint32_t r = 0; r < 8u; ++r) {
+            for (uint32_t r = 0; r < (bidir ? 16u : 8u); ++r) {
                 a->meta.parent_idx[r] = r ? (int32_t)((r - 1u) / 2u) : -1;
                 a->meta.pos_ids[r] = r ? a->meta.pos_ids[(r - 1u) / 2u] + 1u : pos;
                 for (uint32_t i = 0; i < 2048u; ++i) a->q[r][i] = frand(1.f);
@@ -443,9 +449,10 @@ static int check_gqa(hexrex_dsp_session_t *sess) {
                 }
                 for (uint32_t i = 0; i < 16u; ++i) a->gates[r][i] = frand(1.f);
             }
-            memset(a->out, m == 4u ? 0 : 0xff, sizeof(a->out));
+            memset(a->out, !pass ? 0 : 0xff, sizeof(a->out));
             hexrex_cmd_t cmd = {.opcode = HEXREX_OP_GQA_ATTN_HVX,
-                                .flags = HEXREX_FLAG_TREE_VERIFY | HEXREX_FLAG_ATTN_HAS_GATE,
+                                .flags = bidir ? (HEXREX_FLAG_ATTN_BIDIR | HEXREX_FLAG_ROPE_INTERLEAVED)
+                                               : (HEXREX_FLAG_TREE_VERIFY | HEXREX_FLAG_ATTN_HAS_GATE),
                                 .m = m,
                                 .aux0 = pos,
                                 .aux1 = pos,
@@ -453,11 +460,28 @@ static int check_gqa(hexrex_dsp_session_t *sess) {
                                 .sync_out_bytes = sizeof(*a)};
             rc = hexrex_sess_ring_exec_batch(sess, &cmd, NULL, 1u);
             if (rc != HEXREX_OK) break;
-            if (m == 4u) memcpy(reference, a->out, reference_bytes);
+            if (!pass) memcpy(reference, a->out, reference_bytes);
         }
-        if (rc != HEXREX_OK || !isfinite(a->out[0][0]) ||
-            memcmp(reference, (const uint8_t *)a->out, reference_bytes) != 0)
-            break;
+        if (rc != HEXREX_OK || !isfinite(a->out[0][0])) break;
+        if (!bidir) {
+            if (memcmp(reference, a->out, reference_bytes) != 0) break;
+        } else {
+            /* HMX rounds queries, logits and probabilities to FP16. */
+            double dot = 0, xx = 0, yy = 0;
+            for (uint32_t r = 0; r < 16u; ++r) {
+                for (uint32_t c = 0; c < 2048u; ++c) {
+                    double x = reference[r * 2048u + c], y = a->out[r][c];
+                    dot += x * y;
+                    xx += x * x;
+                    yy += y * y;
+                    max_err = fmax(max_err, fabs(x - y));
+                }
+            }
+            double cosine = dot / sqrt(xx * yy);
+            if (!isfinite(cosine)) break;
+            min_cos = fmin(min_cos, cosine);
+            if (min_cos < 0.99999 || max_err > 0.002) break;
+        }
         ++passed;
     }
     hexrex_sess_unbind_ring(sess);
@@ -465,8 +489,12 @@ done:
     free(reference);
     if (a) hexrex_sess_free_shared(sess, a, sizeof(*a));
     if (w) hexrex_sess_free_shared(sess, w, 4096u);
-    printf("[PROBE GQA] tree prefix 4 vs 8 rows, KV=16..513 exact=%u/%u rc=%d %s\n", passed, count, rc,
-           passed == count ? "PASS" : "FAIL");
+    if (bidir)
+        printf("[PROBE BIDIR] M=16 KV=16..257 cos_min=%.9f max_err=%.7f matched=%u/%u rc=%d %s\n", min_cos, max_err,
+               passed, count, rc, passed == count ? "PASS" : "FAIL");
+    else
+        printf("[PROBE GQA] tree prefix 4 vs 8 rows, KV=16..513 exact=%u/%u rc=%d %s\n", passed, count, rc,
+               passed == count ? "PASS" : "FAIL");
     return passed == count;
 }
 
@@ -603,7 +631,8 @@ int main(int argc, char **argv) {
         ok &= check_ffn(sess, 7680u);
         ok &= check_lm_greedy(sess);
         ok &= check_commit(sess);
-        ok &= check_gqa(sess);
+        ok &= check_gqa(sess, false);
+        ok &= check_gqa(sess, true);
     }
     printf("[MEM] Peak RSS (VmHWM): %.2f MiB | Final Temp: %.1f C\n", hexrex_get_peak_rss_bytes() / 1048576.0,
            hexrex_get_soc_temp_c());
