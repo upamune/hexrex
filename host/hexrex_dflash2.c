@@ -974,6 +974,7 @@ static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_node
                       const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                       const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree,
                       bool adaptive, bool code_prior, const df2_code_block_t *block) {
+    if (!block && (!cand || !lpo)) return HEXREX_ERR_INVALID;
     if (num_nodes < 1u) num_nodes = 1u;
     if (num_nodes > DF2_MAX_TREE_NODES) num_nodes = DF2_MAX_TREE_NODES;
     if (block && num_nodes > DF2_CODE_NODES) num_nodes = DF2_CODE_NODES;
@@ -1035,11 +1036,13 @@ static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_node
         out_tree->parent_idx[n + 1u] = (int32_t)parent;
         out_tree->depth[n + 1u] = dep;
         out_tree->pos_ids[n + 1u] = anchor_pos + dep;
-        out_tree->tokens[n + 1u] = block ? block->ids[dep - 1u][prev_col] : cand[dep][prev_col];
         if (block) {
+            out_tree->tokens[n + 1u] = block->ids[dep - 1u][prev_col];
             rank_product[n + 1u] = rank_product[parent] * (float)(prev_col + 1u);
             if (df2_drop_code_path(out_tree->tokens[parent], out_tree->tokens[n + 1u], rank_product[n + 1u], path))
                 drop |= UINT64_C(1) << (n + 1u);
+        } else {
+            out_tree->tokens[n + 1u] = cand[dep][prev_col];
         }
     }
     /* Removing branches earlier would let lower-scoring paths refill the tree. */
