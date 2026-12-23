@@ -10,8 +10,10 @@ import os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "build", "compile_commands.json")
 
+LINT_ARCH = os.environ.get("HEXREX_LINT_ARCH", "-march=x86-64-v4")
+
 COMMON_HOST_FLAGS = [
-    "clang", "-std=c11", "-O2", "-march=native",
+    "clang", "-std=c11", "-O2", LINT_ARCH,
     "-Wall", "-Wextra", "-Wno-unused-parameter",
     "-pthread", "-Iinclude", "-DHEXREX_WITH_DFLASH2=1",
 ]

@@ -738,7 +738,7 @@ static int encode_plain_span(const struct hexrex_tokenizer *t, const char *s, si
         unsigned char c = (unsigned char)s[i];
         if (c == '\r' || c == '\n') {
             while (i < len && (s[i] == '\r' || s[i] == '\n')) i++;
-        } else if (c == ' ' || c == '\t') {
+        } else if (isspace(c)) {
             /* Attach single leading space to following word/punct if present */
             if (c == ' ' && i + 1 < len && (isalpha((unsigned char)s[i + 1]) || (unsigned char)s[i + 1] >= 0x80)) {
                 i++;
@@ -750,7 +750,7 @@ static int encode_plain_span(const struct hexrex_tokenizer *t, const char *s, si
                        (unsigned char)s[i] < 0x80)
                     i++;
             } else {
-                while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+                while (i < len && isspace((unsigned char)s[i]) && s[i] != '\r' && s[i] != '\n') i++;
             }
         } else if (isalpha(c) || c >= 0x80) {
             while (i < len && (isalpha((unsigned char)s[i]) || (unsigned char)s[i] >= 0x80)) i++;
@@ -774,6 +774,7 @@ static int encode_plain_span(const struct hexrex_tokenizer *t, const char *s, si
                     i++;
             }
         }
+        if (i == start) i++; /* Unconditional loop-termination invariant */
         int w = bpe_encode_piece(t, (const uint8_t *)(s + start), i - start, out + total, max_out - total);
         if (w < 0) return -1;
         total += w;

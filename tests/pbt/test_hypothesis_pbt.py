@@ -114,8 +114,14 @@ def run_pbt_1_tokenizer():
         buf_d = (ctypes.c_int32 * 64)()
         n = lib.hexrex_tok_encode(dtok, b"ab<|im_end|><|special_new|>", False, buf_d, 64)
         assert n == 3 and [buf_d[0], buf_d[1], buf_d[2]] == [2, 10, 11], f"dup-ID encode mismatch: {[buf_d[i] for i in range(max(n,0))]}"
+        # Regression (Bug #23): \v (0x0b) and \f (0x0c) previously caused infinite loop in encode_plain_span!
+        signal.alarm(1)
+        n_ctrl = lib.hexrex_tok_encode(dtok, b"a\x0bb\x0ca\x0b\x0c", False, buf_d, 64)
+        signal.alarm(0)
+        assert n_ctrl >= 0, f"control-whitespace encode failed: {n_ctrl}"
         lib.hexrex_tok_free(dtok)
     finally:
+        signal.alarm(0)
         os.unlink(dup_path)
 
     # 1B: Malformed tokenizer.json (must not infinite-loop!)
@@ -146,14 +152,18 @@ def run_pbt_1_tokenizer():
     specials = st.sampled_from(["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>"])
     text_strat = st.one_of(
         st.text(alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\x00"), min_size=0, max_size=120),
-        st.lists(st.one_of(specials, st.text(alphabet="abc123 \n\t\"'\\<>日本語🚀", min_size=0, max_size=20)), max_size=10).map("".join),
+        st.lists(st.one_of(specials, st.text(alphabet="abc123 \n\t\v\f\"'\\<>日本語🚀", min_size=0, max_size=20)), max_size=10).map("".join),
     )
 
     @settings(max_examples=250, deadline=None, suppress_health_check=[HealthCheck.too_slow])
     @given(s=text_strat, small_cap=st.sampled_from([0, 1, 2, 5, 4096]))
     def check_tok(s, small_cap):
         b = s.encode("utf-8")
-        n = lib.hexrex_tok_encode(tok, b, False, buf, small_cap)
+        signal.alarm(2)
+        try:
+            n = lib.hexrex_tok_encode(tok, b, False, buf, small_cap)
+        finally:
+            signal.alarm(0)
         if small_cap <= 0:
             assert n == -1, f"expected -1 for max_ids={small_cap}, got {n}"
             return

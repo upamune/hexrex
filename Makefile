@@ -16,12 +16,13 @@ HEX_OBJDUMP      := $(HEXAGON_TOOLS)/bin/hexagon-llvm-objdump
 
 BUILD            := build
 GEN_DIR          := $(BUILD)/gen
-HOST_DIR         := $(BUILD)/host
+HOST_DIR         ?= $(BUILD)/host
 HEX_DIR          := $(BUILD)/hexagon
 SIM_DIR          := $(BUILD)/sim
 AND_DIR          := $(BUILD)/android
 
-HOST_CFLAGS      := -std=c11 -O3 -march=native -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude
+HOST_ARCH        ?= -march=native
+HOST_CFLAGS      ?= -std=c11 -O3 $(HOST_ARCH) -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude -DHEXREX_WITH_DFLASH2=1
 HOST_LDFLAGS     := -lm -lpthread -ldl
 
 HEX_CFLAGS       := -mv81 -mhvx -mhvx-length=128B -mhmx -G0 -O3 -std=c11 -fpic \
@@ -38,7 +39,7 @@ AND_CFLAGS       := -std=c11 -O3 -march=armv8.7-a+dotprod+fp16 -Wall -Wextra -Wn
 AND_LDFLAGS      := -L$(HEXAGON_SDK_ROOT)/ipc/fastrpc/remote/ship/android_aarch64 \
                     -lcdsprpc -lm -ldl -llog
 
-.PHONY: all host hexagon sim run-sim run-skel-sim audit-spills android-all test formal pbt format format-check lint-fast lint verify-arm64-qemu verify-no-device clean
+.PHONY: all host hexagon sim run-sim run-skel-sim audit-spills android-all test test-parallel formal pbt-build pbt format format-check lint-fast lint arm64-qemu-build verify-arm64-qemu verify-no-device clean
 
 all: host hexagon sim android-all
 
@@ -201,52 +202,66 @@ audit-spills: $(HEX_DIR)/libhexrex_skel.so
 	@$(HEXAGON_TOOLS)/bin/hexagon-nm -u $(HEX_DIR)/libhexrex_skel.so | grep -E "qurt_hmx|HAP_compute|HAP_power" || true
 
 # ============================================================================
-# 4. Host x86_64 Binaries (Phase 0..4, bit-exact verification against PyTorch)
+# 4. Host x86_64 Binaries (Shared .o compilation — compile once, link fast!)
 # ============================================================================
+HOST_HDRS       := $(wildcard include/*.h)
+HOST_OBJ_DIR    := $(HOST_DIR)/obj
 HOST_CORE_SRCS  := host/hexrex_fastrpc.c host/hexrex_hxr.c
 HOST_LFM3_SRCS  := $(HOST_CORE_SRCS) host/hexrex_tokenizer.c host/hexrex_lfm3.c host/hexrex_dflash2.c
 HOST_QWEN4_SRCS := $(HOST_CORE_SRCS) host/hexrex_ufs.c host/hexrex_qwen4.c
+
+HOST_CORE_OBJS  := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_CORE_SRCS))
+HOST_LFM3_OBJS  := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_LFM3_SRCS))
+HOST_QWEN4_OBJS := $(patsubst host/%.c,$(HOST_OBJ_DIR)/host_%.o,$(HOST_QWEN4_SRCS))
+
+$(HOST_OBJ_DIR)/host_%.o: host/%.c $(HOST_HDRS)
+	@mkdir -p $(HOST_OBJ_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $@
+
+$(HOST_OBJ_DIR)/test_%.o: tests/%.c $(HOST_HDRS)
+	@mkdir -p $(HOST_OBJ_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $@
 
 host: $(HOST_DIR)/hexrex-probe $(HOST_DIR)/hexrex-quant $(HOST_DIR)/hexrex-cli \
       $(HOST_DIR)/hexrex-qwen4 $(HOST_DIR)/hexrex-server \
       $(HOST_DIR)/test_hx4 $(HOST_DIR)/test_tokenizer \
       $(HOST_DIR)/test_ring $(HOST_DIR)/test_dflash2_tree
 
-$(HOST_DIR)/hexrex-probe: host/hexrex_probe.c host/hexrex_fastrpc.c
+$(HOST_DIR)/hexrex-probe: $(HOST_OBJ_DIR)/host_hexrex_probe.o $(HOST_OBJ_DIR)/host_hexrex_fastrpc.o
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(HOST_DIR)/hexrex-quant: host/hexrex_quant.c $(HOST_CORE_SRCS)
+$(HOST_DIR)/hexrex-quant: $(HOST_OBJ_DIR)/host_hexrex_quant.o $(HOST_CORE_OBJS)
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(HOST_DIR)/test_hx4: tests/test_hx4.c $(HOST_CORE_SRCS)
+$(HOST_DIR)/test_hx4: $(HOST_OBJ_DIR)/test_test_hx4.o $(HOST_CORE_OBJS)
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(HOST_DIR)/test_tokenizer: tests/test_tokenizer.c host/hexrex_tokenizer.c
+$(HOST_DIR)/test_tokenizer: $(HOST_OBJ_DIR)/test_test_tokenizer.o $(HOST_OBJ_DIR)/host_hexrex_tokenizer.o
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(HOST_DIR)/test_ring: tests/test_ring.c
+$(HOST_DIR)/test_ring: $(HOST_OBJ_DIR)/test_test_ring.o
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(HOST_DIR)/test_dflash2_tree: tests/test_dflash2_tree.c $(HOST_LFM3_SRCS)
-	@mkdir -p $(HOST_DIR)
-	$(HOST_CC) $(HOST_CFLAGS) -DHEXREX_WITH_DFLASH2=1 $^ -o $@ $(HOST_LDFLAGS)
-
-$(HOST_DIR)/hexrex-cli: host/hexrex_cli.c $(HOST_LFM3_SRCS)
-	@mkdir -p $(HOST_DIR)
-	$(HOST_CC) $(HOST_CFLAGS) -DHEXREX_WITH_DFLASH2=1 $^ -o $@ $(HOST_LDFLAGS)
-
-$(HOST_DIR)/hexrex-qwen4: host/hexrex_qwen4_cli.c $(HOST_QWEN4_SRCS)
+$(HOST_DIR)/test_dflash2_tree: $(HOST_OBJ_DIR)/test_test_dflash2_tree.o $(HOST_LFM3_OBJS)
 	@mkdir -p $(HOST_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
-$(HOST_DIR)/hexrex-server: host/hexrex_server.c $(HOST_LFM3_SRCS)
+$(HOST_DIR)/hexrex-cli: $(HOST_OBJ_DIR)/host_hexrex_cli.o $(HOST_LFM3_OBJS)
 	@mkdir -p $(HOST_DIR)
-	$(HOST_CC) $(HOST_CFLAGS) -DHEXREX_WITH_DFLASH2=1 $^ -o $@ $(HOST_LDFLAGS)
+	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
+
+$(HOST_DIR)/hexrex-qwen4: $(HOST_OBJ_DIR)/host_hexrex_qwen4_cli.o $(HOST_QWEN4_OBJS)
+	@mkdir -p $(HOST_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
+
+$(HOST_DIR)/hexrex-server: $(HOST_OBJ_DIR)/host_hexrex_server.o $(HOST_LFM3_OBJS)
+	@mkdir -p $(HOST_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
 
 # ============================================================================
 # 5. Android ARM64 Binaries (aarch64-linux-android35 for Galaxy Z Fold8 Ultra)
@@ -296,51 +311,147 @@ test: host
 	./$(HOST_DIR)/test_ring
 	./$(HOST_DIR)/test_dflash2_tree
 
+test-parallel: host
+	@bash -euo pipefail -c ' \
+		pids=(); \
+		for t in hexrex-probe test_hx4 test_tokenizer test_ring test_dflash2_tree; do \
+			./$(HOST_DIR)/"$$t" > "$(HOST_DIR)/$$t.out" 2>&1 & pids+=($$!); \
+		done; \
+		rc=0; \
+		for i in "$${!pids[@]}"; do \
+			wait "$${pids[$$i]}" || rc=1; \
+		done; \
+		for t in hexrex-probe test_hx4 test_tokenizer test_ring test_dflash2_tree; do \
+			cat "$(HOST_DIR)/$$t.out"; \
+		done; \
+		exit $$rc'
+
 # ============================================================================
 # 6. Formal Verification (Quint + Z3 SMT) & Property-Based Testing (ASan/UBSan/TSan + Hypothesis)
 # ============================================================================
-PBT_DIR := $(BUILD)/pbt
+PBT_DIR    := $(BUILD)/pbt
+PBT_CC     ?= $(HOST_CC)
+PBT_RAW_CC := $(lastword $(PBT_CC))
+PBT_PYTHON ?= python3
 
 formal:
-	quint run --main=spinpool_fixed --invariant=allSafety --max-samples=10000 --max-steps=40 formal/spinpool.qnt
-	quint run --invariant=allSafety --max-samples=10000 --max-steps=80 formal/spsc_ring.qnt
-	quint run --invariant=allSafety --max-samples=10000 --max-steps=80 formal/ufs_lru.qnt
-	python3 formal/verify_z3_proofs.py
+	@bash -euo pipefail -c ' \
+		mkdir -p $(BUILD)/formal; \
+		quint run --verbosity=1 --main=spinpool_fixed --invariant=allSafety --max-samples=10000 --max-steps=40 formal/spinpool.qnt > $(BUILD)/formal/spinpool.out 2>&1 & p1=$$!; \
+		quint run --verbosity=1 --invariant=allSafety --max-samples=10000 --max-steps=80 formal/spsc_ring.qnt > $(BUILD)/formal/spsc_ring.out 2>&1 & p2=$$!; \
+		quint run --verbosity=1 --invariant=allSafety --max-samples=10000 --max-steps=80 formal/ufs_lru.qnt > $(BUILD)/formal/ufs_lru.out 2>&1 & p3=$$!; \
+		$(PBT_PYTHON) formal/verify_z3_proofs.py > $(BUILD)/formal/z3.out 2>&1 & p4=$$!; \
+		rc=0; \
+		wait $$p1 || rc=1; wait $$p2 || rc=1; wait $$p3 || rc=1; wait $$p4 || rc=1; \
+		cat $(BUILD)/formal/spinpool.out $(BUILD)/formal/spsc_ring.out $(BUILD)/formal/ufs_lru.out $(BUILD)/formal/z3.out; \
+		exit $$rc'
 
-pbt:
+PBT_TSAN_CFLAGS := -std=c11 -O2 $(HOST_ARCH) -g -fsanitize=thread -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude
+PBT_ASAN_CFLAGS := -std=c11 -O2 $(HOST_ARCH) -g -fPIC -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude -DHEXREX_WITH_DFLASH2=1
+
+PBT_TSAN_OBJS := $(PBT_DIR)/tsan/test_pbt_tsan.o \
+                 $(patsubst host/%.c,$(PBT_DIR)/tsan/host_%.o,host/hexrex_hxr.c host/hexrex_ufs.c host/hexrex_fastrpc.c)
+PBT_ASAN_LFM3_OBJS := $(patsubst host/%.c,$(PBT_DIR)/asan/host_%.o,$(HOST_LFM3_SRCS))
+
+$(PBT_DIR)/tsan/host_%.o: host/%.c $(HOST_HDRS)
+	@mkdir -p $(PBT_DIR)/tsan
+	$(PBT_CC) $(PBT_TSAN_CFLAGS) -c $< -o $@
+
+$(PBT_DIR)/tsan/%.o: tests/pbt/%.c $(HOST_HDRS)
+	@mkdir -p $(PBT_DIR)/tsan
+	$(PBT_CC) $(PBT_TSAN_CFLAGS) -c $< -o $@
+
+$(PBT_DIR)/asan/host_%.o: host/%.c $(HOST_HDRS)
+	@mkdir -p $(PBT_DIR)/asan
+	$(PBT_CC) $(PBT_ASAN_CFLAGS) -c $< -o $@
+
+$(PBT_DIR)/asan/%.o: tests/pbt/%.c $(HOST_HDRS) host/hexrex_server.c
+	@mkdir -p $(PBT_DIR)/asan
+	$(PBT_CC) $(PBT_ASAN_CFLAGS) -c $< -o $@
+
+$(PBT_DIR)/test_pbt_tsan: $(PBT_TSAN_OBJS)
 	@mkdir -p $(PBT_DIR)
-	$(HOST_CC) -std=c11 -O2 -march=native -g -fsanitize=thread -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude \
-		tests/pbt/test_pbt_tsan.c host/hexrex_hxr.c host/hexrex_ufs.c host/hexrex_fastrpc.c \
-		-o $(PBT_DIR)/test_pbt_tsan $(HOST_LDFLAGS)
-	./$(PBT_DIR)/test_pbt_tsan
-	$(HOST_CC) -std=c11 -O2 -march=native -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude \
-		-DHEXREX_WITH_DFLASH2=1 tests/pbt/test_pbt_dflash2_boundary.c $(HOST_LFM3_SRCS) \
-		-o $(PBT_DIR)/test_pbt_dflash2_boundary $(HOST_LDFLAGS)
-	ASAN_OPTIONS=detect_leaks=1 ./$(PBT_DIR)/test_pbt_dflash2_boundary
-	$(HOST_CC) -std=c11 -O2 -march=native -g -fPIC -shared -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude \
-		-DHEXREX_WITH_DFLASH2=1 tests/pbt/pbt_server_shim.c $(HOST_LFM3_SRCS) host/hexrex_ufs.c \
-		-o $(PBT_DIR)/libhexrex_pbt.so $(HOST_LDFLAGS)
-	LD_PRELOAD=$$($(HOST_CC) -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-		python3 -u tests/pbt/test_hypothesis_pbt.py
+	$(PBT_CC) $(PBT_TSAN_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
+
+$(PBT_DIR)/test_pbt_dflash2_boundary: $(PBT_DIR)/asan/test_pbt_dflash2_boundary.o $(PBT_ASAN_LFM3_OBJS)
+	@mkdir -p $(PBT_DIR)
+	$(PBT_CC) $(PBT_ASAN_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
+
+$(PBT_DIR)/libhexrex_pbt.so: $(PBT_DIR)/asan/pbt_server_shim.o $(PBT_ASAN_LFM3_OBJS) $(PBT_DIR)/asan/host_hexrex_ufs.o
+	@mkdir -p $(PBT_DIR)
+	$(PBT_CC) $(PBT_ASAN_CFLAGS) -shared $^ -o $@ $(HOST_LDFLAGS)
+
+pbt-build: $(PBT_DIR)/test_pbt_tsan $(PBT_DIR)/test_pbt_dflash2_boundary $(PBT_DIR)/libhexrex_pbt.so
+
+pbt: pbt-build
+	@bash -euo pipefail -c ' \
+		ASAN_LIB="$$($(PBT_RAW_CC) -print-file-name=libasan.so)"; \
+		(if command -v setarch >/dev/null 2>&1; then setarch $$(uname -m) -R ./$(PBT_DIR)/test_pbt_tsan; else ./$(PBT_DIR)/test_pbt_tsan; fi) > $(PBT_DIR)/tsan.out 2>&1 & p1=$$!; \
+		ASAN_OPTIONS=detect_leaks=1 ./$(PBT_DIR)/test_pbt_dflash2_boundary > $(PBT_DIR)/asan_boundary.out 2>&1 & p2=$$!; \
+		LD_PRELOAD="$$ASAN_LIB" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+			$(PBT_PYTHON) -u tests/pbt/test_hypothesis_pbt.py > $(PBT_DIR)/hypothesis.out 2>&1 & p3=$$!; \
+		rc=0; \
+		wait $$p1 || rc=1; wait $$p2 || rc=1; wait $$p3 || rc=1; \
+		cat $(PBT_DIR)/tsan.out $(PBT_DIR)/asan_boundary.out $(PBT_DIR)/hypothesis.out; \
+		exit $$rc'
 
 # ============================================================================
 # 7. Device-Free Full Stack Verification (QEMU ARMv8.7 NEON + FastRPC Skel Sim + ELF/ABI Audit)
 # ============================================================================
-ARM64_QEMU_DIR := $(BUILD)/arm64-qemu
-ARM64_QEMU_CC  ?= aarch64-linux-gnu-gcc
-ARM64_QEMU_CFLAGS := -std=c11 -O3 -march=armv8.7-a+dotprod+fp16 -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude
+ARM64_QEMU_DIR     := $(BUILD)/arm64-qemu
+ARM64_QEMU_OBJ_DIR := $(ARM64_QEMU_DIR)/obj
+ARM64_QEMU_CC      ?= aarch64-linux-gnu-gcc
+ARM64_QEMU_CFLAGS  := -std=c11 -O3 -march=armv8.7-a+dotprod+fp16 -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude -DHEXREX_WITH_DFLASH2=1
 
-verify-arm64-qemu:
+ARM64_CORE_OBJS := $(patsubst host/%.c,$(ARM64_QEMU_OBJ_DIR)/host_%.o,$(HOST_CORE_SRCS))
+ARM64_LFM3_OBJS := $(patsubst host/%.c,$(ARM64_QEMU_OBJ_DIR)/host_%.o,$(HOST_LFM3_SRCS))
+
+$(ARM64_QEMU_OBJ_DIR)/host_%.o: host/%.c $(HOST_HDRS)
+	@mkdir -p $(ARM64_QEMU_OBJ_DIR)
+	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) -c $< -o $@
+
+$(ARM64_QEMU_OBJ_DIR)/test_%.o: tests/%.c $(HOST_HDRS)
+	@mkdir -p $(ARM64_QEMU_OBJ_DIR)
+	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) -c $< -o $@
+
+$(ARM64_QEMU_DIR)/test_hx4: $(ARM64_QEMU_OBJ_DIR)/test_test_hx4.o $(ARM64_CORE_OBJS)
 	@mkdir -p $(ARM64_QEMU_DIR)
-	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) tests/test_hx4.c $(HOST_CORE_SRCS) -o $(ARM64_QEMU_DIR)/test_hx4 $(HOST_LDFLAGS)
-	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) tests/test_ring.c -o $(ARM64_QEMU_DIR)/test_ring $(HOST_LDFLAGS)
-	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) tests/test_tokenizer.c host/hexrex_tokenizer.c -o $(ARM64_QEMU_DIR)/test_tokenizer $(HOST_LDFLAGS)
-	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) -DHEXREX_WITH_DFLASH2=1 tests/test_dflash2_tree.c $(HOST_LFM3_SRCS) -o $(ARM64_QEMU_DIR)/test_dflash2_tree $(HOST_LDFLAGS)
-	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) -DHEXREX_WITH_DFLASH2=1 host/hexrex_cli.c $(HOST_LFM3_SRCS) -o $(ARM64_QEMU_DIR)/hexrex-cli $(HOST_LDFLAGS)
-	qemu-aarch64 -L /usr/aarch64-linux-gnu ./$(ARM64_QEMU_DIR)/test_hx4
-	qemu-aarch64 -L /usr/aarch64-linux-gnu ./$(ARM64_QEMU_DIR)/test_ring
-	qemu-aarch64 -L /usr/aarch64-linux-gnu ./$(ARM64_QEMU_DIR)/test_tokenizer
-	qemu-aarch64 -L /usr/aarch64-linux-gnu ./$(ARM64_QEMU_DIR)/test_dflash2_tree
+	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
+
+$(ARM64_QEMU_DIR)/test_ring: $(ARM64_QEMU_OBJ_DIR)/test_test_ring.o
+	@mkdir -p $(ARM64_QEMU_DIR)
+	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
+
+$(ARM64_QEMU_DIR)/test_tokenizer: $(ARM64_QEMU_OBJ_DIR)/test_test_tokenizer.o $(ARM64_QEMU_OBJ_DIR)/host_hexrex_tokenizer.o
+	@mkdir -p $(ARM64_QEMU_DIR)
+	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
+
+$(ARM64_QEMU_DIR)/test_dflash2_tree: $(ARM64_QEMU_OBJ_DIR)/test_test_dflash2_tree.o $(ARM64_LFM3_OBJS)
+	@mkdir -p $(ARM64_QEMU_DIR)
+	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
+
+$(ARM64_QEMU_DIR)/hexrex-cli: $(ARM64_QEMU_OBJ_DIR)/host_hexrex_cli.o $(ARM64_LFM3_OBJS)
+	@mkdir -p $(ARM64_QEMU_DIR)
+	$(ARM64_QEMU_CC) $(ARM64_QEMU_CFLAGS) $^ -o $@ $(HOST_LDFLAGS)
+
+arm64-qemu-build: $(ARM64_QEMU_DIR)/test_hx4 $(ARM64_QEMU_DIR)/test_ring \
+                  $(ARM64_QEMU_DIR)/test_tokenizer $(ARM64_QEMU_DIR)/test_dflash2_tree \
+                  $(ARM64_QEMU_DIR)/hexrex-cli
+
+verify-arm64-qemu: arm64-qemu-build
+	@bash -euo pipefail -c ' \
+		pids=(); \
+		for t in test_hx4 test_ring test_tokenizer test_dflash2_tree; do \
+			qemu-aarch64 -L /usr/aarch64-linux-gnu ./$(ARM64_QEMU_DIR)/"$$t" > "$(ARM64_QEMU_DIR)/$$t.out" 2>&1 & pids+=($$!); \
+		done; \
+		rc=0; \
+		for i in "$${!pids[@]}"; do \
+			wait "$${pids[$$i]}" || rc=1; \
+		done; \
+		for t in test_hx4 test_ring test_tokenizer test_dflash2_tree; do \
+			cat "$(ARM64_QEMU_DIR)/$$t.out"; \
+		done; \
+		exit $$rc'
 
 format:
 	bash scripts/run_lint.sh --format
