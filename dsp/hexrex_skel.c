@@ -1,11 +1,12 @@
 /*
- * hexrex_skel.c — Bare-metal Hexagon v81 CDSP FastRPC Skeleton (libhexrex_skel.so)
+ * hexrex_skel.c — Bare-metal Hexagon v81 CDSP FastRPC Skeleton (libhexrex_dsp_skel.so)
  * for Samsung Galaxy Z Fold8 Ultra (Snapdragon 8 Elite Gen 5, Hexagon v81).
  *
  * Runs inside an Unsigned PD on unrooted Android via libcdsprpc.so:
  *   - Votes DCVS Turbo+ / TURBO_L5 clocks via HAP_power_set()
  *   - Acquires 8 MiB VTCM via HAP_compute_res_acquire()
- *   - Locks Hexagon v81 HMX via qurt_hmx_lock()
+ *   - Locks Hexagon v81 HMX via weak HAP CRM APIs (lock4 / lock3 / lock / lock2;
+ *     zero strong qurt_hmx_lock/unlock UND symbols for SM8850 CDSP ROM compatibility)
  *   - Executes Phase 0..3 HMX + HVX-128B kernels directly inside VTCM
  *   - Runs a persistent low-latency consumer over the lock-free C11 SPSC ring
  *     buffer in shared DMA-BUF (with explicit qurt_mem_cache_clean SMMU sync)
@@ -23,7 +24,6 @@
 #include "HAP_mem.h"
 #include "qurt.h"
 #include "qurt_hvx.h"
-#include "qurt_hmx.h"
 #include "qurt_cycles.h"
 #include "qurt_memory.h"
 
@@ -104,6 +104,7 @@ typedef struct {
     hexrex_vtcm_t vtcm;
     int hmx_available;
     int turbo_voted;
+    uint32_t preempt_cap;
     uint32_t vtcm_total;
     uint32_t vtcm_avail;
     uint32_t max_hw_threads;
@@ -113,13 +114,34 @@ typedef struct {
 
 typedef struct {
     int hvx_locked;
-    int hmx_mode; /* 0 = unlocked, 1 = qurt_hmx_lock, 2 = HAP_compute_res_hmx_lock */
+    int hmx_mode; /* 0=unlocked, 2=HAP lock, 3=HAP lock3, 4=HAP lock4, 5=HAP lock2 */
+    unsigned int *hmx_busy;
+    compute_res_hmx_mutex_t hmx_mutex;
 } skel_coproc_guard_t;
+
+static inline void skel_hmx_cs_enter(skel_coproc_guard_t *g) {
+    if (g->hmx_mode == 4 && g->hmx_busy) {
+        *(volatile unsigned int *)g->hmx_busy = 1u;
+        __asm__ __volatile__("" ::: "memory");
+    } else if (g->hmx_mode == 3 && g->hmx_mutex.lock) {
+        g->hmx_mutex.lock(g->hmx_mutex.mutex);
+    }
+}
+
+static inline void skel_hmx_cs_exit(skel_coproc_guard_t *g) {
+    if (g->hmx_mode == 4 && g->hmx_busy) {
+        __asm__ __volatile__("" ::: "memory");
+        *(volatile unsigned int *)g->hmx_busy = 0u;
+    } else if (g->hmx_mode == 3 && g->hmx_mutex.unlock) {
+        g->hmx_mutex.unlock(g->hmx_mutex.mutex);
+    }
+}
 
 /*
  * FastRPC dispatches each RPC on an arbitrary QuRT thread, and both HVX-128B
- * (qurt_hvx_lock) and HMX (HAP_compute_res_hmx_lock / qurt_hmx_lock) are
- * per-thread locks on Hexagon v81. Always acquire/release on the executing thread.
+ * (qurt_hvx_lock) and HMX (HAP_compute_res_hmx_lock4/3/2/1) are per-thread
+ * locks on Hexagon v81. Uses only weak HAP CRM symbols so SM8850 CDSP ROM
+ * dynamic loading never fails on removed qurt_hmx_lock/unlock symbols.
  */
 static int skel_coproc_acquire(const hexrex_skel_ctx_t *ctx, skel_coproc_guard_t *g, bool need_hmx) {
     memset(g, 0, sizeof(*g));
@@ -128,11 +150,36 @@ static int skel_coproc_acquire(const hexrex_skel_ctx_t *ctx, skel_coproc_guard_t
     }
     g->hvx_locked = 1;
     if (need_hmx) {
-        if (ctx->vtcm.acquired_via_hap && HAP_compute_res_hmx_lock(ctx->vtcm.ctx_handle) == 0) {
-            g->hmx_mode = 2;
-        } else if (qurt_hmx_lock() == QURT_EOK) {
-            g->hmx_mode = 1;
-        } else {
+        int rc4 = HAP_COMPUTE_RES_NOT_SUPPORTED;
+        int rc3 = HAP_COMPUTE_RES_NOT_SUPPORTED;
+        int rc1 = HAP_COMPUTE_RES_NOT_SUPPORTED;
+        int rc2 = HAP_COMPUTE_RES_NOT_SUPPORTED;
+        if (ctx->vtcm.acquired_via_hap) {
+            rc4 = HAP_compute_res_hmx_lock4(ctx->vtcm.ctx_handle, &g->hmx_busy, 1000000u);
+            if (rc4 == 0) {
+                g->hmx_mode = 4;
+            } else {
+                rc3 = HAP_compute_res_hmx_lock3(ctx->vtcm.ctx_handle, HAP_COMPUTE_RES_HMX_NON_SHARED, &g->hmx_mutex,
+                                                1000000u);
+                if (rc3 == 0) {
+                    g->hmx_mode = 3;
+                } else {
+                    rc1 = HAP_compute_res_hmx_lock(ctx->vtcm.ctx_handle);
+                    if (rc1 == 0) {
+                        g->hmx_mode = 2;
+                    } else {
+                        rc2 = HAP_compute_res_hmx_lock2(ctx->vtcm.ctx_handle, HAP_COMPUTE_RES_HMX_NON_SHARED);
+                        if (rc2 == 0) {
+                            g->hmx_mode = 5;
+                        }
+                    }
+                }
+            }
+        }
+        if (g->hmx_mode == 0) {
+            FARF(HIGH, "skel_coproc_acquire: HMX lock failed (hap=%d cid=%u cap=0x%x rc4=%d rc3=%d rc1=%d rc2=%d)",
+                 ctx->vtcm.acquired_via_hap, (unsigned)ctx->vtcm.ctx_handle, (unsigned)ctx->preempt_cap, rc4, rc3, rc1,
+                 rc2);
             qurt_hvx_unlock();
             g->hvx_locked = 0;
             return HEXREX_ERR_HMX;
@@ -144,10 +191,16 @@ static int skel_coproc_acquire(const hexrex_skel_ctx_t *ctx, skel_coproc_guard_t
 
 static void skel_coproc_release(const hexrex_skel_ctx_t *ctx, skel_coproc_guard_t *g) {
     hexrex_v81_set_hmx_active(0);
-    if (g->hmx_mode == 2) {
+    if (g->hmx_mode == 4) {
+        skel_hmx_cs_exit(g);
+        HAP_compute_res_hmx_unlock4(ctx->vtcm.ctx_handle, g->hmx_busy);
+        g->hmx_busy = NULL;
+    } else if (g->hmx_mode == 3) {
+        HAP_compute_res_hmx_unlock3(ctx->vtcm.ctx_handle, HAP_COMPUTE_RES_HMX_NON_SHARED, &g->hmx_mutex);
+    } else if (g->hmx_mode == 2) {
         HAP_compute_res_hmx_unlock(ctx->vtcm.ctx_handle);
-    } else if (g->hmx_mode == 1) {
-        qurt_hmx_unlock();
+    } else if (g->hmx_mode == 5) {
+        HAP_compute_res_hmx_unlock2(ctx->vtcm.ctx_handle, HAP_COMPUTE_RES_HMX_NON_SHARED);
     }
     g->hmx_mode = 0;
     if (g->hvx_locked) {
@@ -198,6 +251,30 @@ static int skel_vote_turbo(hexrex_skel_ctx_t *ctx) {
     return rc;
 }
 
+static int skel_try_acquire_vtcm_once(hexrex_skel_ctx_t *ctx, uint32_t req_vtcm, unsigned char single_page,
+                                      unsigned char with_hmx) {
+    compute_res_attr_t attr;
+    if (HAP_compute_res_attr_init(&attr) != 0) return HEXREX_ERR_VTCM;
+    (void)HAP_compute_res_attr_set_serialize(&attr, 0);
+    (void)HAP_compute_res_attr_set_vtcm_param(&attr, req_vtcm, single_page);
+    if (with_hmx) {
+        (void)HAP_compute_res_attr_set_hmx_param(&attr, 1);
+    }
+    uint32_t cid = HAP_compute_res_acquire(&attr, 1000000u);
+    if (cid != 0u) {
+        void *vptr = HAP_compute_res_attr_get_vtcm_ptr(&attr);
+        if (vptr != NULL) {
+            ctx->vtcm.base = (uint8_t *)vptr;
+            ctx->vtcm.size = req_vtcm;
+            ctx->vtcm.ctx_handle = cid;
+            ctx->vtcm.acquired_via_hap = 1;
+            return 0;
+        }
+        HAP_compute_res_release(cid);
+    }
+    return HEXREX_ERR_VTCM;
+}
+
 static int skel_acquire_vtcm(hexrex_skel_ctx_t *ctx) {
     unsigned int page_sz = 0, page_cnt = 0;
     if (HAP_query_total_VTCM(&page_sz, &page_cnt) == 0) {
@@ -207,28 +284,26 @@ static int skel_acquire_vtcm(hexrex_skel_ctx_t *ctx) {
     if (HAP_query_avail_VTCM(&avail_blk, &max_pg, &num_pg) == 0) {
         ctx->vtcm_avail = avail_blk;
     }
+    unsigned int cap = 0u;
+    if (HAP_compute_res_query_capability(HAP_COMPUTE_RES_PREEMPTION_CAPABILITY, &cap) == 0) {
+        ctx->preempt_cap = cap;
+    }
 
     uint32_t req_vtcm = (ctx->vtcm_avail >= HEXREX_VTCM_BYTES)
                             ? HEXREX_VTCM_BYTES
                             : (ctx->vtcm_avail > 0u ? ctx->vtcm_avail : (4u * 1024u * 1024u));
 
-    compute_res_attr_t attr;
-    if (HAP_compute_res_attr_init(&attr) == 0) {
-        HAP_compute_res_attr_set_serialize(&attr, 0);
-        HAP_compute_res_attr_set_vtcm_param(&attr, req_vtcm, 1);
-        HAP_compute_res_attr_set_hmx_param(&attr, 1);
-        uint32_t cid = HAP_compute_res_acquire(&attr, 1000000u);
-        if (cid != 0u) {
-            void *vptr = HAP_compute_res_attr_get_vtcm_ptr(&attr);
-            if (vptr != NULL) {
-                ctx->vtcm.base = (uint8_t *)vptr;
-                ctx->vtcm.size = req_vtcm;
-                ctx->vtcm.ctx_handle = cid;
-                ctx->vtcm.acquired_via_hap = 1;
-                return 0;
-            }
-            HAP_compute_res_release(cid);
-        }
+    /* On autonomous preemption architectures (Hexagon v79/v81 SM8850), HMX is locked
+     * directly via HAP_compute_res_hmx_lock4()/lock3() without hmx_param on acquire. */
+    if (ctx->preempt_cap & HAP_COMPUTE_RES_AUTONOMOUS_PREEMPTION) {
+        if (skel_try_acquire_vtcm_once(ctx, req_vtcm, 1u, 0u) == 0) return 0;
+        if (skel_try_acquire_vtcm_once(ctx, req_vtcm, 1u, 1u) == 0) return 0;
+        if (skel_try_acquire_vtcm_once(ctx, req_vtcm, 0u, 0u) == 0) return 0;
+    } else {
+        if (skel_try_acquire_vtcm_once(ctx, req_vtcm, 1u, 1u) == 0) return 0;
+        if (skel_try_acquire_vtcm_once(ctx, req_vtcm, 1u, 0u) == 0) return 0;
+        if (skel_try_acquire_vtcm_once(ctx, req_vtcm, 0u, 1u) == 0) return 0;
+        if (skel_try_acquire_vtcm_once(ctx, req_vtcm, 0u, 0u) == 0) return 0;
     }
     return HEXREX_ERR_VTCM;
 }
@@ -257,8 +332,9 @@ int hexrex_dsp_open(const char *uri, remote_handle64 *h) {
     atomic_init(&ctx->pool_in_use, 0u);
 
     *h = (remote_handle64)(uintptr_t)ctx;
-    FARF(HIGH, "hexrex_dsp_open: threads=%u workers=%u vtcm=%u hmx=%d turbo=%d", (unsigned)ctx->max_hw_threads,
-         (unsigned)ctx->hvx_pool.num_workers, (unsigned)ctx->vtcm.size, ctx->hmx_available, ctx->turbo_voted);
+    FARF(HIGH, "hexrex_dsp_open: threads=%u workers=%u vtcm=%u cap=0x%x hmx=%d turbo=%d", (unsigned)ctx->max_hw_threads,
+         (unsigned)ctx->hvx_pool.num_workers, (unsigned)ctx->vtcm.size, (unsigned)ctx->preempt_cap, ctx->hmx_available,
+         ctx->turbo_voted);
     return AEE_SUCCESS;
 }
 
@@ -311,9 +387,11 @@ AEEResult hexrex_dsp_probe_hmx_matmul_fp16(remote_handle64 h, const uint16_t *a_
     skel_coproc_guard_t g;
     if (skel_coproc_acquire(ctx, &g, true) != HEXREX_OK) return AEE_ERESOURCENOTFOUND;
 
+    skel_hmx_cs_enter(&g);
     uint64_t c0 = qurt_get_core_pcycles();
     int rc = hexrex_v81_matmul_fp16_hmx(&ctx->vtcm, a_fp16, b_fp16, c_fp16, m, n, k);
     uint64_t c1 = qurt_get_core_pcycles();
+    skel_hmx_cs_exit(&g);
 
     skel_coproc_release(ctx, &g);
     if (elapsed_pcycles) *elapsed_pcycles = c1 - c0;
@@ -332,9 +410,11 @@ AEEResult hexrex_dsp_probe_hx4_matmul(remote_handle64 h, const uint16_t *a_fp16,
     skel_coproc_guard_t g;
     if (skel_coproc_acquire(ctx, &g, true) != HEXREX_OK) return AEE_ERESOURCENOTFOUND;
 
+    skel_hmx_cs_enter(&g);
     uint64_t c0 = qurt_get_core_pcycles();
     int rc = hexrex_v81_matmul_hx4_hmx(&ctx->vtcm, a_fp16, (const hx4_v81_tile_t *)w_hx4, c_fp32, m, n, k);
     uint64_t c1 = qurt_get_core_pcycles();
+    skel_hmx_cs_exit(&g);
 
     skel_coproc_release(ctx, &g);
     if (elapsed_pcycles) *elapsed_pcycles = c1 - c0;
@@ -741,7 +821,9 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
             if (cmd.opcode == HEXREX_OP_NOP && w_va && arenas[w_slot].w_bytes > 0u && cmd.aux0 > 0u) {
                 skel_cache_clean_range(w_va, arenas[w_slot].w_bytes, cmd.b_va, cmd.aux0, QURT_MEM_CACHE_INVALIDATE);
             }
+            skel_hmx_cs_enter(&g);
             dispatch_cmd(ctx, &cmd, w_va, a_va, &cpl);
+            skel_hmx_cs_exit(&g);
             if (a_va && a_bytes > 0u && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_FLUSH)) {
                 skel_cache_clean_range(a_va, a_bytes, cmd.c_va, cmd.sync_out_bytes, QURT_MEM_CACHE_FLUSH);
                 if (cmd.opcode == HEXREX_OP_LM_HEAD_TOPK_HVX) {
@@ -807,9 +889,11 @@ AEEResult hexrex_dsp_exec_batch(remote_handle64 h, const uint8_t *cmd_bytes, int
     const hexrex_cmd_t *cmds = (const hexrex_cmd_t *)cmd_bytes;
     hexrex_cpl_t *cpls = (hexrex_cpl_t *)cpl_bytes;
 
+    skel_hmx_cs_enter(&g);
     for (uint32_t i = 0; i < n_cmds; ++i) {
         dispatch_cmd(ctx, &cmds[i], (uint8_t *)w_va, (uint8_t *)a_va, &cpls[i]);
     }
+    skel_hmx_cs_exit(&g);
     skel_pool_deactivate(ctx, pool_owned);
     skel_coproc_release(ctx, &g);
     if (a_va) HAP_mmap_put(acts_fd);

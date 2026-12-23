@@ -7,10 +7,11 @@ Cycle-Accurate Digital Twin Roofline Estimator.
    - ELF class=ELF64, machine=AArch64, PT_INTERP=/system/bin/linker64
    - NEEDED includes libcdsprpc.so (Qualcomm FastRPC) & Android Bionic libc.so
    - Disassembly confirms real ARMv8.7 NEON+FP16 instructions (`fcvtl`, `fmla`, `yield`)
-2. Audits production Hexagon v81 CDSP skeleton (`build/hexagon/libhexrex_skel.so`):
-   - ELF class=ELF32, machine=Qualcomm Hexagon, DT_SONAME=libhexrex_skel.so
+2. Audits production Hexagon v81 CDSP skeleton (`build/hexagon/libhexrex_dsp_skel.so`):
+   - ELF class=ELF32, machine=Qualcomm Hexagon, DT_SONAME=libhexrex_dsp_skel.so
    - Disassembly confirms real HMX (`activation.`, `weight.`, `mxmem`) & HVX-128B (`vshuff`, `vmpy`, `vadd`)
    - Verifies zero unexpected unresolved symbols (only CDSP ROM libc/libgcc/QuRT/HAP FastRPC)
+   - Verifies zero forbidden strong SM8850-missing symbols (`qurt_hmx_lock`/`qurt_hmx_unlock`)
    - Verifies zero HVX register spills in hot GEMV/SwiGLU/RMSNorm inner functions
 3. Computes Galaxy Z Fold8 Ultra (Hexagon v81 @ 2.112 GHz, LPDDR5X 85.3 GB/s, UFS 4.0 4.2 GB/s)
    cycle-accurate projections strictly labeled as [SIM+ROOFLINE ESTIMATE] from measured `hexagon-sim` pcycles.
@@ -24,11 +25,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HEX_OBJDUMP = "/home/antigravity/toolchains/6.7.0.0/tools/HEXAGON_Tools/21.0.04/Tools/bin/hexagon-llvm-objdump"
 
 ALLOWED_CDSP_PREFIXES = (
-    "HAP_", "compute_resource_", "qurt_", "__hexagon_",
+    "HAP_", "compute_resource_", "crm_", "qurt_", "__hexagon_",
     "malloc", "calloc", "memalign", "free", "memcpy", "memset", "strlcpy", "fabs",
     "__cxa_finalize", "__register_frame_info", "__deregister_frame_info",
     "",
 )
+FORBIDDEN_CDSP_SYMS = {
+    "qurt_hmx_lock",
+    "qurt_hmx_unlock",
+    "qurt_hmx_lock2",
+    "qurt_hmx_unlock2",
+}
 
 
 def run_cmd(cmd):
@@ -61,12 +68,12 @@ def audit_android_binaries():
 
 
 def audit_hexagon_skel():
-    print("\n=== [AUDIT-2] Hexagon v81 CDSP Skeleton (libhexrex_skel.so) ABI & Spill Audit ===")
-    path = os.path.join(ROOT, "build/hexagon/libhexrex_skel.so")
+    print("\n=== [AUDIT-2] Hexagon v81 CDSP Skeleton (libhexrex_dsp_skel.so) ABI & Spill Audit ===")
+    path = os.path.join(ROOT, "build/hexagon/libhexrex_dsp_skel.so")
     assert os.path.exists(path), f"Missing Hexagon skel: {path}"
     hdr = run_cmd(["readelf", "-h", "-d", path])
     assert "QUALCOMM DSP6" in hdr or "Hexagon" in hdr, "Not a Qualcomm Hexagon ELF!"
-    assert "libhexrex_skel.so" in hdr, "Missing DT_SONAME libhexrex_skel.so!"
+    assert "libhexrex_dsp_skel.so" in hdr, "Missing DT_SONAME libhexrex_dsp_skel.so!"
 
     # Verify all exported FastRPC RPC symbols
     syms = run_cmd(["readelf", "--dyn-syms", "-W", path])
@@ -79,14 +86,18 @@ def audit_hexagon_skel():
     for exp in required_exports:
         assert exp in syms, f"Missing FastRPC export: {exp}"
 
-    # Verify zero unexpected undefined symbols (prevents dlopen failure on Fold8 Ultra CDSP!)
+    # Verify zero unexpected undefined symbols and zero SM8850-missing strong HMX symbols!
     unexpected = []
+    forbidden = []
     for line in syms.splitlines():
         parts = line.split()
         if len(parts) >= 8 and parts[6] == "UND":
             sym = parts[7].split("@")[0]
+            if sym in FORBIDDEN_CDSP_SYMS:
+                forbidden.append(sym)
             if not any(sym.startswith(p) for p in ALLOWED_CDSP_PREFIXES):
                 unexpected.append(sym)
+    assert not forbidden, f"Forbidden SM8850-missing UND symbols: {forbidden}"
     assert not unexpected, f"Unexpected CDSP UND symbols: {unexpected}"
 
     # Verify real HMX + HVX-128B instructions emitted
@@ -100,8 +111,8 @@ def audit_hexagon_skel():
     assert bad_pattern is None, f"Detected LLVM 21 qf32+vror miscompile: {bad_pattern.group(0)}"
 
     sz = os.path.getsize(path)
-    print(f"  [PASS] build/hexagon/libhexrex_skel.so ({sz} B) | Hexagon v81 SONAME + 8 FastRPC exports")
-    print(f"  [PASS] Zero unexpected UND symbols (100% CDSP ROM / QuRT / HAP compatible)")
+    print(f"  [PASS] build/hexagon/libhexrex_dsp_skel.so ({sz} B) | Hexagon v81 SONAME + 8 FastRPC exports")
+    print(f"  [PASS] Zero unexpected UND symbols & zero qurt_hmx_lock/unlock UND (SM8850 CDSP ROM compatible)")
     print(f"  [PASS] Disassembly verified: {hmx_cnt} HMX insns, {hvx_cnt} HVX-128B insns, 0 LLVM qf32+vror bugs")
 
 

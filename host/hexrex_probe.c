@@ -55,10 +55,13 @@ static void quantize_hx4_host(hx4_v81_tile_t *out, const float *w_nk, uint32_t N
 
 int main(int argc, char **argv) {
     bool force_cpu = false;
+    bool require_dsp = false;
     int soak_iters = 5;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--cpu") == 0)
             force_cpu = true;
+        else if (strcmp(argv[i], "--require-dsp") == 0)
+            require_dsp = true;
         else if (strcmp(argv[i], "--soak") == 0 && i + 1 < argc)
             soak_iters = atoi(argv[++i]);
     }
@@ -81,9 +84,17 @@ int main(int argc, char **argv) {
     printf("[HW]  Max Threads:   %u (HVX units: %u)\n", hw.max_hw_threads, hw.hvx_units);
     printf("[HW]  VTCM Total:    %.2f MiB (Acquired: %.2f MiB)\n", hw.vtcm_total_bytes / 1048576.0,
            hw.vtcm_avail_bytes / 1048576.0);
-    printf("[HW]  HMX Active:    %s | Unsigned PD: %s | Turbo Vote: %s\n", hw.hmx_available ? "YES" : "NO",
-           hw.unsigned_pd ? "YES" : "NO", hw.turbo_voted ? "YES" : "NO");
+    printf("[HW]  HMX Active:    %s (mode=%u) | Unsigned PD: %s | Turbo Vote: %s\n", hw.hmx_available ? "YES" : "NO",
+           hw.hmx_available, hw.unsigned_pd ? "YES" : "NO", hw.turbo_voted ? "YES" : "NO");
     printf("[SYS] Initial Temp:  %.1f C\n", hexrex_get_soc_temp_c());
+
+    if (require_dsp && hw.dsp_arch != 0x81u) {
+        fprintf(stderr,
+                "[FAIL] --require-dsp set, but CDSP 0x81 was not opened (got 0x%02x). Refusing Host Loopback.\n",
+                hw.dsp_arch);
+        hexrex_sess_close(sess);
+        return 2;
+    }
 
     /* Test 1: FP16 HMX MatMul [32 x 256] x [256 x 128] */
     const uint32_t M = 32, K = 256, N = 128;

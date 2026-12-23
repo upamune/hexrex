@@ -188,7 +188,7 @@ echo "========================================================================="
 # ----------------------------------------------------------------------------
 # Step 1: Cross-compile Hexagon v81 skel + Android ARM64 binaries (or reuse)
 # ----------------------------------------------------------------------------
-HEX_SKEL="$ROOT/build/hexagon/libhexrex_skel.so"
+HEX_SKEL="$ROOT/build/hexagon/libhexrex_dsp_skel.so"
 AND_PROBE="$ROOT/build/android/hexrex-probe"
 SDK_ROOT="${HEXAGON_SDK_ROOT:-/home/antigravity/toolchains/6.7.0.0}"
 NDK_ROOT="${ANDROID_NDK_HOME:-/opt/android-sdk/ndk/28.2.13676358}"
@@ -198,12 +198,13 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if [[ -d "$SDK_ROOT" && -d "$NDK_ROOT" ]]; then
         echo "[1/6] Building Hexagon v81 skel + Android ARM64 binaries (-j$(host_cpus))..."
         make -C "$ROOT" -j"$(host_cpus)" android-all
-    elif [[ -f "$HEX_SKEL" && -f "$AND_PROBE" ]]; then
-        echo "[1/6] Hexagon SDK/NDK not found locally; reusing prebuilt binaries in build/."
-    elif [[ -f "$PREBUILT_TGZ" ]]; then
+    elif [[ -f "$PREBUILT_TGZ" && ( ! -f "$HEX_SKEL" || ! -f "$AND_PROBE" || "$PREBUILT_TGZ" -nt "$HEX_SKEL" || "$PREBUILT_TGZ" -nt "$AND_PROBE" ) ]]; then
         echo "[1/6] Hexagon SDK/NDK not found locally; extracting bundled Fold8 v81 binaries ($PREBUILT_TGZ)..."
         tar -xzf "$PREBUILT_TGZ" -C "$ROOT"
-        echo "  Extracted prebuilt build/hexagon/libhexrex_skel.so + build/android/hexrex-* OK."
+        touch "$HEX_SKEL" "$AND_PROBE"
+        echo "  Extracted prebuilt build/hexagon/libhexrex_dsp_skel.so + build/android/hexrex-* OK."
+    elif [[ -f "$HEX_SKEL" && -f "$AND_PROBE" ]]; then
+        echo "[1/6] Hexagon SDK/NDK not found locally; reusing up-to-date prebuilt binaries in build/."
     else
         echo "[ERROR] Hexagon SDK ($SDK_ROOT) / Android NDK ($NDK_ROOT) not found and no prebuilt binaries found."
         echo "        Set HEXAGON_SDK_ROOT & ANDROID_NDK_HOME or run git pull to fetch prebuilt/fold8-v81/."
@@ -215,6 +216,7 @@ else
         if [[ -f "$PREBUILT_TGZ" ]]; then
             echo "  Extracting bundled Fold8 v81 binaries from $PREBUILT_TGZ..."
             tar -xzf "$PREBUILT_TGZ" -C "$ROOT"
+            touch "$HEX_SKEL" "$AND_PROBE"
         else
             echo "[ERROR] Missing prebuilt $HEX_SKEL or $AND_PROBE."
             exit 1
@@ -249,7 +251,7 @@ if [[ -z "$ADB_DEVS" ]]; then
     else
         echo "[BLOCKER] No physical Samsung Galaxy Z Fold8 Ultra attached via ADB."
         echo "Binaries are compiled and ready to deploy:"
-        ls -lh "$ROOT/build/hexagon/libhexrex_skel.so" "$ROOT/build/android/hexrex-"* 2>/dev/null || true
+        ls -lh "$ROOT/build/hexagon/libhexrex_dsp_skel.so" "$ROOT/build/android/hexrex-"* 2>/dev/null || true
         echo ""
         echo "Connect your Fold8 Ultra via USB (or Wireless ADB) and run ONE command:"
         echo "  ./fold8.sh"
@@ -273,7 +275,7 @@ adb -s "$DEV" shell '
 # Step 3: Push Hexagon v81 skel + ARM64 binaries
 # ----------------------------------------------------------------------------
 echo "[3/6] Deploying Hexagon v81 skel + ARM64 binaries -> $REMOTE_DIR..."
-adb -s "$DEV" shell "mkdir -p $REMOTE_DIR/lib"
+adb -s "$DEV" shell "mkdir -p $REMOTE_DIR/lib && rm -f $REMOTE_DIR/lib/libhexrex_skel.so"
 adb -s "$DEV" push "$HEX_SKEL" "$REMOTE_DIR/lib/" >/dev/null
 for bin in hexrex-probe hexrex-cli hexrex-server hexrex-quant hexrex-qwen4; do
     if [[ -f "$ROOT/build/android/$bin" ]]; then
@@ -281,19 +283,22 @@ for bin in hexrex-probe hexrex-cli hexrex-server hexrex-quant hexrex-qwen4; do
     fi
 done
 adb -s "$DEV" shell "chmod +x $REMOTE_DIR/hexrex-*"
-echo "  Deployed libhexrex_skel.so + ARM64 binaries OK."
+echo "  Deployed libhexrex_dsp_skel.so + ARM64 binaries OK."
 
-DSP_ENV="ADSP_LIBRARY_PATH=\"$REMOTE_DIR/lib;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp\" LD_LIBRARY_PATH=\"$REMOTE_DIR/lib:/vendor/lib64\""
+# /system/lib64 MUST precede /vendor/lib64 on Android 15-17 so system liblog.so resolves system libc++.so
+DSP_ENV="ADSP_LIBRARY_PATH=\"$REMOTE_DIR/lib;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp\" LD_LIBRARY_PATH=\"$REMOTE_DIR/lib:/system/lib64:/vendor/lib64\""
 
 # Handle direct subcommands cleanly (backwards compatible)
 case "$MODE" in
     probe)
         echo "[4/6] Running Phase 0 Hardware Probe on Hexagon v81 CDSP..."
+        adb -s "$DEV" logcat -c 2>/dev/null || true
         set +e
-        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-probe --soak 50"
+        adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-probe --require-dsp --soak 50"
         rc=$?
         set -e
         if [[ $rc -ne 0 ]]; then
+            echo "[FAIL] Phase 0 hexrex-probe failed (rc=$rc)."
             dump_cdsp_diagnostics "$DEV"
             exit $rc
         fi
@@ -322,21 +327,16 @@ echo ""
 echo "[4/6] Phase 0: Verifying Hexagon v81 CDSP (Unsigned PD, 8 MiB VTCM, HMX, Soak)..."
 adb -s "$DEV" logcat -c 2>/dev/null || true
 set +e
-PROBE_OUT="$(adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-probe --soak 50" 2>&1)"
+PROBE_OUT="$(adb -s "$DEV" shell "$DSP_ENV $REMOTE_DIR/hexrex-probe --require-dsp --soak 50" 2>&1)"
 PROBE_RC=$?
 set -e
 echo "$PROBE_OUT"
 
-if [[ $PROBE_RC -ne 0 ]]; then
-    echo "[FAIL] Phase 0 hexrex-probe failed (rc=$PROBE_RC)."
+if [[ $PROBE_RC -ne 0 ]] || echo "$PROBE_OUT" | grep -q "Host Loopback"; then
+    echo "[FAIL] Phase 0 hexrex-probe did not pass on Hexagon v81 CDSP (rc=$PROBE_RC)."
     dump_cdsp_diagnostics "$DEV"
     echo "[LOG] Full report saved to: $REPORT_LOG"
-    exit $PROBE_RC
-fi
-
-if echo "$PROBE_OUT" | grep -q "Host Loopback"; then
-    echo "[WARN] hexrex-probe fell back to Host Loopback instead of Hexagon v81 CDSP!"
-    dump_cdsp_diagnostics "$DEV"
+    exit "${PROBE_RC:-2}"
 fi
 
 # ----------------------------------------------------------------------------

@@ -18,7 +18,7 @@ Bare-metal LLM inference on the Hexagon v81 NPU, written in C11.
 
 | Path | Responsibility |
 | :--- | :--- |
-| `idl/hexrex_dsp.idl` | Qualcomm `qaic` FastRPC IDL (`libhexrex_skel.so` ↔ ARM64 stub) |
+| `idl/hexrex_dsp.idl` | Qualcomm `qaic` FastRPC IDL (`libhexrex_dsp_skel.so` ↔ ARM64 stub) |
 | `dsp/hexrex_hmx_v81.h` | Hexagon v81 HMX 32×32 FP16 & W8A16/W8A8 (`activation.ub:deep × weight.b`) crouton intrinsics (`80-N2040-62 Rev. AA`), scaled WY-HMX packers & 5-stage HVX butterfly `W_nk` FP16 packer |
 | `dsp/hexrex_hvx_v81.h` | HVX-128B zero-transpose `HX4_V81` (FP16 & int8) / `HX2_V81` unpack, hoisted `M=1` `qf32` GEMV, zero-`libm` DSP math (Cody-Waite `sincosf`/`expf`/`rsqrtf`), fused RMSNorm+Residual, SwiGLU, ShortConv-7 (seq + tree) & DConv2 |
 | `dsp/hexrex_dsp_pool.h` | Persistent QuRT 6× HVX-128B worker pool (`qurt_sem_t`, zero SMT theft, 2.4×–4.2× decode/GQA/GDN scaling) |
@@ -88,7 +88,7 @@ make verify-no-device
 ## Deploying to Samsung Galaxy Z Fold8 Ultra (Unrooted ADB)
 
 All Fold8 Ultra binaries are cross-compiled with Android NDK r28c (`aarch64-linux-android35`) and Hexagon SDK 6.7.0.0 (`-mv81 -mhvx -mhvx-length=128B -mhmx`):
-- `build/hexagon/libhexrex_skel.so`
+- `build/hexagon/libhexrex_dsp_skel.so`
 - `build/android/hexrex-probe`, `hexrex-quant`, `hexrex-cli`, `hexrex-qwen4`, `hexrex-server`
 
 Connect your Fold8 Ultra via USB or Wireless ADB and run **one single command**:
@@ -143,6 +143,6 @@ Connect your Fold8 Ultra via USB or Wireless ADB and run **one single command**:
 | **Phase 4 (`HTTP/SSE API`)** | `verify_phase4_api.py` (8/8 coding-agent endpoints & modes) | `/health` (concurrent **`10.5 ms`** during active generation), `/` UI, `/v1/models`, **multi-turn LFM3 & Qwen4 (`reused=12 tok`) 3-slot prefix cache exact parity**, `system+tools` merge, `tool_calls`/`role: "tool"` history, incremental `stop` sequences (JSON + SSE `finish_reason: "stop"`), `Transfer-Encoding: chunked`, seeded OpenAI sampling (`presence`/`frequency` penalties), live SSE `reasoning_content` + `tool_calls`, `/metrics` — **8/8 PASS** |
 | **Production Skel on `hexagon-sim`** | `make run-skel-sim` (real `LFM3-1.7B` Layer-0 + Slot 1) | Live persistent SPSC ring (`active_hvx=6`, `has_hmx=2`, `8 MiB VTCM`): **11-op LFM3 Layer-0 `M=1` (`69,903 cyc`) / `M=32` (`202,616 cyc`, `6,331 cyc/tok`, `h_cos=1.000000`)** + **Multi-Arena Slot 1 `BIND`/`DConv2`/`COPY`/cross-slot `LM_HEAD_TOPK` (`TOPK_ONLY` & `DUAL_OUT` `EXACT`)/`MATMUL_HX2`/`COMMIT_TREE`/`UNBIND` (`66,977 cyc`)** |
 | **ARMv8.7 NEON+FP16 (QEMU)** | `make verify-arm64-qemu` + real `hexrex-cli` | `test_hx4` (`HX4`+`HX2`+Lloyd-Max), `test_ring` (incl. Slot 2 weights-only + W8A8/LSE + SSR recovery), `test_tokenizer`, `test_dflash2_tree` (real 1.7B `0.000000` diff + 480/480 Top-64) — **ALL PASS** |
-| **ELF/ABI & LLVM Audit** | `scripts/verify_no_device_audit.py` | 5 Android ARM64 binaries + `libhexrex_skel.so` (`166,936 B`, v81, 8 FastRPC exports, **111 HMX / 1,772 HVX-128B** insns, 0 unexpected UND, 0 LLVM 21 `qf32+vror` hazards) |
+| **ELF/ABI & LLVM Audit** | `scripts/verify_no_device_audit.py` | 5 Android ARM64 binaries + `libhexrex_dsp_skel.so` (`171,640 B`, v81, 8 FastRPC exports, **111 HMX / 1,772 HVX-128B** insns, 0 unexpected UND, 0 `qurt_hmx_lock` UND, 0 LLVM 21 `qf32+vror` hazards) |
 | **Formal & Sanitizer PBT** | `make formal` & `make pbt` | Quint **40,000 traces across 4 specs incl. `multi_arena.qnt` (0 violations)**, Z3 **9/9 QED**, TSan **4/4 (0 races, incl. 8-thread 3-slot UFS LRU thrash)**, ASan+UBSan+LSan **0 leaks/UB**, Hypothesis **5/5 suites PASS** (incl. 800 server tests & 2,400 stateful UFS LRU ops) |
 | **C11 Format & Static Lint** | `make format-check` & `make lint` | `clang-format` 18 (**0 violations** across 38 files), `cppcheck` (**0 warnings**), `clang-tidy` 18 CSA (**0 errors/warnings** across 19 TUs) |

@@ -384,7 +384,7 @@ int main(void) {
 
     /* 1. Open production FastRPC skeleton */
     remote_handle64 h = 0;
-    if (hexrex_dsp_open("file:///libhexrex_skel.so?_dom=cdsp", &h) != AEE_SUCCESS || h == 0) {
+    if (hexrex_dsp_open("file:///libhexrex_dsp_skel.so?_dom=cdsp", &h) != AEE_SUCCESS || h == 0) {
         printf("[FAIL] hexrex_dsp_open failed!\n");
         return 1;
     }

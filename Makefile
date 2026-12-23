@@ -51,16 +51,16 @@ $(GEN_DIR)/hexrex_dsp.h $(GEN_DIR)/hexrex_dsp_skel.c $(GEN_DIR)/hexrex_dsp_stub.
 	$(QAIC) -mdll -o $(GEN_DIR) -I$(HEXAGON_SDK_ROOT)/incs -I$(HEXAGON_SDK_ROOT)/incs/stddef idl/hexrex_dsp.idl
 
 # ============================================================================
-# 2. Hexagon v81 CDSP Skeleton (libhexrex_skel.so) — deployed to Fold8 Ultra
+# 2. Hexagon v81 CDSP Skeleton (libhexrex_dsp_skel.so) — deployed to Fold8 Ultra
 # ============================================================================
-hexagon: $(HEX_DIR)/libhexrex_skel.so
+hexagon: $(HEX_DIR)/libhexrex_dsp_skel.so
 
-$(HEX_DIR)/libhexrex_skel.so: $(GEN_DIR)/hexrex_dsp_skel.c dsp/hexrex_skel.c dsp/hexrex_hmx_kernels.c dsp/hexrex_hmx_v81.h dsp/hexrex_hvx_v81.h dsp/hexrex_dsp_pool.h include/hexrex_dsp_abi.h
+$(HEX_DIR)/libhexrex_dsp_skel.so: $(GEN_DIR)/hexrex_dsp_skel.c dsp/hexrex_skel.c dsp/hexrex_hmx_kernels.c dsp/hexrex_hmx_v81.h dsp/hexrex_hvx_v81.h dsp/hexrex_dsp_pool.h include/hexrex_dsp_abi.h
 	@mkdir -p $(HEX_DIR)
 	$(HEX_CC) $(HEX_CFLAGS) -c $(GEN_DIR)/hexrex_dsp_skel.c -o $(HEX_DIR)/hexrex_dsp_skel.o
 	$(HEX_CC) $(HEX_CFLAGS) -c dsp/hexrex_hmx_kernels.c -o $(HEX_DIR)/hexrex_hmx_kernels.o
 	$(HEX_CC) $(HEX_CFLAGS) -c dsp/hexrex_skel.c -o $(HEX_DIR)/hexrex_skel.o
-	$(HEX_CC) -mv81 -G0 -fpic -shared -Wl,-Bsymbolic -Wl,-soname,libhexrex_skel.so \
+	$(HEX_CC) -mv81 -G0 -fpic -shared -Wl,-Bsymbolic -Wl,-soname,libhexrex_dsp_skel.so \
 		-Wl,--no-threads -Wl,--build-id \
 		-o $@ $(HEX_DIR)/hexrex_dsp_skel.o $(HEX_DIR)/hexrex_hmx_kernels.o $(HEX_DIR)/hexrex_skel.o -lc
 	@echo "[HEXAGON v81] Built $@ ($$(stat -c%s $@) bytes)"
@@ -70,8 +70,8 @@ $(HEX_DIR)/libhexrex_skel.so: $(GEN_DIR)/hexrex_dsp_skel.c dsp/hexrex_skel.c dsp
 #    - hexrex_hmx_v79_sim.elf: full HMX v3 + HVX-128B + 8 MiB VTCM (computev79)
 #    - hexrex_v81_sim.elf:     Hexagon v81 12-thread + HVX-128B + 8 MiB VTCM
 #      (Note: SDK 6.7.0.0 computev81/lib/libqurt.a stubs qurt_hmx_lock2 to
-#       QURT_EVAL=4; real Fold8 Ultra resolves qurt_hmx_lock dynamically from
-#       device CDSP ROM via libhexrex_skel.so.)
+#       QURT_EVAL=4; real Fold8 Ultra locks HMX via weak HAP CRM symbols in
+#       libhexrex_dsp_skel.so.)
 # ============================================================================
 HEX_ISS := $(HEXAGON_TOOLS)/lib/iss
 
@@ -196,10 +196,10 @@ run-skel-sim: $(HOST_DIR)/export_lfm3_dsp_vectors $(SIM_DIR)/hexrex_skel_fastrpc
 		--l2tcm_base 0xd800 --subsystem_base 0xFC90 --rtos $(SIM_DIR)/skel/osam.cfg \
 		$(HEXAGON_SDK_ROOT)/rtos/qurt/computev79/sdksim_bin/runelf.pbn -- $(SIM_DIR)/hexrex_skel_fastrpc_sim.elf
 
-audit-spills: $(HEX_DIR)/libhexrex_skel.so
-	@echo "=== Hexagon v81 libhexrex_skel.so HMX/HVX Disassembly & Symbols ==="
-	@$(HEX_OBJDUMP) -d $(HEX_DIR)/libhexrex_skel.so | grep -E "activation\.|weight\.|mxmem|cvt\.|vshuff|vqf|vmpy|vadd" | head -n 30 || true
-	@$(HEXAGON_TOOLS)/bin/hexagon-nm -u $(HEX_DIR)/libhexrex_skel.so | grep -E "qurt_hmx|HAP_compute|HAP_power" || true
+audit-spills: $(HEX_DIR)/libhexrex_dsp_skel.so
+	@echo "=== Hexagon v81 libhexrex_dsp_skel.so HMX/HVX Disassembly & Symbols ==="
+	@$(HEX_OBJDUMP) -d $(HEX_DIR)/libhexrex_dsp_skel.so | grep -E "activation\.|weight\.|mxmem|cvt\.|vshuff|vqf|vmpy|vadd" | head -n 30 || true
+	@$(HEXAGON_TOOLS)/bin/hexagon-nm -u $(HEX_DIR)/libhexrex_dsp_skel.so | grep -E "qurt_hmx|HAP_compute|crm_|HAP_power" || true
 
 # ============================================================================
 # 4. Host x86_64 Binaries (Shared .o compilation — compile once, link fast!)
