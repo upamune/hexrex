@@ -301,9 +301,14 @@ static void df2_try_vocab(dflash2_state_t *ds, const dflash2_model_t *dm, const 
     }
 
     df2_vocab_t *v = calloc(1, sizeof(*v));
+    if (!v) return;
     df2_rank_t *rank = malloc(LFM3_VOCAB * sizeof(*rank));
+    if (!rank) {
+        free(v);
+        return;
+    }
     size_t total = ds->acts_bytes + (size_t)DF2_VOCAB_ROWS * stride;
-    if (v && rank) ds->acts_arena = hexrex_sess_alloc_shared(dm->dsp, total, &ds->acts_fd);
+    ds->acts_arena = hexrex_sess_alloc_shared(dm->dsp, total, &ds->acts_fd);
     if (!ds->acts_arena) {
         free(v);
         free(rank);

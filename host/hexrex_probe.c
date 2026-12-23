@@ -73,7 +73,7 @@ static int check_long_dot(hexrex_dsp_session_t *sess, uint32_t k) {
         uint64_t cycles = 0;
         int rc = hexrex_sess_probe_hmx_fp16(sess, a, b, 32u, 32u, k, out, &cycles);
         ok = rc == HEXREX_OK;
-        for (uint32_t i = 0; i < 32u * 32u; ++i) ok &= hexrex_fp16_to_f32(out[i]) == (float)(k / 32u);
+        for (uint32_t i = 0; i < 32u * 32u; ++i) ok &= hexrex_fp16_to_f32(out[i]) == (float)k / 32.0f;
         printf("[PROBE LONG] K=%u rc=%d pcycles=%llu first=%.0f expected=%u %s\n", k, rc, (unsigned long long)cycles,
                hexrex_fp16_to_f32(out[0]), k / 32u, ok ? "PASS" : "FAIL");
     }
@@ -207,7 +207,10 @@ static int check_commit(hexrex_dsp_session_t *sess) {
                             .sync_in_bytes = sizeof(*a),
                             .sync_out_bytes = sizeof(*a)};
         rc = hexrex_sess_ring_exec_batch(sess, &cmd, NULL, 1u);
-        if (rc != HEXREX_OK || memcmp(a, ref, sizeof(*a))) break;
+        if (rc != HEXREX_OK || memcmp(a->conv, ref->conv, sizeof(a->conv)) != 0 ||
+            memcmp(a->kv, ref->kv, sizeof(a->kv)) != 0 || memcmp(a->bx, ref->bx, sizeof(a->bx)) != 0 ||
+            memcmp(a->tree, ref->tree, sizeof(a->tree)) != 0)
+            break;
         ++passed;
     }
     hexrex_sess_unbind_ring(sess);
