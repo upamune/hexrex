@@ -421,41 +421,116 @@ AEEResult hexrex_dsp_probe_hx4_matmul(remote_handle64 h, const uint16_t *a_fp16,
     return (rc == HEXREX_OK) ? AEE_SUCCESS : AEE_EFAILED;
 }
 
-static void skel_commit_tree_path(const hexrex_commit_tree_desc_t *desc, uint8_t *acts_base, uint32_t num_accept,
-                                  uint32_t cur_pos) {
-    const uint32_t dim = desc->conv_dim;
-    const size_t row_bytes = (size_t)dim * sizeof(float);
-    for (uint32_t i = 0u; i < desc->num_conv_layers; ++i) {
-        float *cstate = (float *)(acts_base + desc->conv_state_off[i]);
-        const float *tbx = (const float *)(acts_base + desc->tree_bx_off[i]);
-        if (num_accept >= 6u) {
-            for (uint32_t k = 0u; k < 6u; ++k) {
-                uint32_t node = desc->accepted_nodes[num_accept - 6u + k];
-                memcpy(cstate + (size_t)k * dim, tbx + (size_t)node * dim, row_bytes);
+static inline void copy_row(void *dst, const void *src, size_t bytes) {
+    if (((uintptr_t)dst | (uintptr_t)src | bytes) & 127u) {
+        memcpy(dst, src, bytes);
+        return;
+    }
+    HVX_Vector *out = dst;
+    const HVX_Vector *in = src;
+#pragma unroll 4
+    for (size_t v = 0; v < bytes / sizeof(HVX_Vector); ++v) out[v] = in[v];
+}
+
+typedef struct {
+    const hexrex_commit_tree_desc_t *desc;
+    uint8_t *base;
+    uint32_t accepted, pos;
+} commit_job_t;
+
+/* Each layer has separate storage. Keep all six rows of an individual
+ * convolution on the same worker so the left shift stays ordered. */
+static void commit_layers(uint32_t begin, uint32_t end, void *arg) {
+    const commit_job_t *j = arg;
+    const hexrex_commit_tree_desc_t *desc = j->desc;
+    uint8_t *base = j->base;
+    const uint32_t count = j->accepted;
+    const size_t bytes = (size_t)desc->conv_dim * sizeof(float);
+    const uint32_t use = count < 6u ? count : 6u;
+    for (uint32_t i = begin; i < end; ++i) {
+        if (i < desc->num_conv_layers) {
+            uint8_t *state = base + desc->conv_state_off[i];
+            const uint8_t *bx = base + desc->tree_bx_off[i];
+            for (uint32_t r = 0; r < 6u - use; ++r) copy_row(state + r * bytes, state + (r + use) * bytes, bytes);
+            for (uint32_t r = 0; r < use; ++r) {
+                uint32_t node = desc->accepted_nodes[count - use + r];
+                copy_row(state + (6u - use + r) * bytes, bx + node * bytes, bytes);
             }
-        } else {
-            uint32_t keep = 6u - num_accept;
-            for (uint32_t k = 0u; k < keep; ++k) {
-                memcpy(cstate + (size_t)k * dim, cstate + (size_t)(k + num_accept) * dim, row_bytes);
-            }
-            for (uint32_t k = 0u; k < num_accept; ++k) {
-                uint32_t node = desc->accepted_nodes[k];
-                memcpy(cstate + (size_t)(keep + k) * dim, tbx + (size_t)node * dim, row_bytes);
+        }
+        if (i < desc->num_attn_layers) {
+            const size_t stride = desc->kv_row_bytes;
+            for (uint32_t r = 0; r < count; ++r) {
+                size_t in = desc->accepted_nodes[r] * stride, out = (j->pos + r) * stride;
+                copy_row(base + desc->k_cache_off[i] + out, base + desc->tree_k_off[i] + in, stride);
+                copy_row(base + desc->v_cache_off[i] + out, base + desc->tree_v_off[i] + in, stride);
             }
         }
     }
-    const size_t kv_bytes = desc->kv_row_bytes;
-    for (uint32_t i = 0u; i < desc->num_attn_layers; ++i) {
-        uint8_t *kc = acts_base + desc->k_cache_off[i];
-        uint8_t *vc = acts_base + desc->v_cache_off[i];
-        const uint8_t *tk = acts_base + desc->tree_k_off[i];
-        const uint8_t *tv = acts_base + desc->tree_v_off[i];
-        for (uint32_t k = 0u; k < num_accept; ++k) {
-            uint32_t node = desc->accepted_nodes[k];
-            uint32_t dst_pos = cur_pos + k;
-            memcpy(kc + (size_t)dst_pos * kv_bytes, tk + (size_t)node * kv_bytes, kv_bytes);
-            memcpy(vc + (size_t)dst_pos * kv_bytes, tv + (size_t)node * kv_bytes, kv_bytes);
-        }
+}
+
+typedef struct {
+    float *out;
+    const float *gate, *up;
+} swiglu_job_t;
+
+static void swiglu_worker(uint32_t begin, uint32_t end, void *arg) {
+    const swiglu_job_t *j = arg;
+    if (((uintptr_t)j->out | (uintptr_t)j->gate | (uintptr_t)j->up) & 127u) {
+        hexrex_hvx_swiglu_array_f32(j->out + begin * 32u, j->gate + begin * 32u, j->up + begin * 32u,
+                                    (end - begin) * 32u);
+        return;
+    }
+    /* Four independent dependency chains per worker. Keep the same
+     * qfloat rounding at each stage and allow in-place output. */
+    const HVX_Vector *gate = (const HVX_Vector *)j->gate;
+    const HVX_Vector *up = (const HVX_Vector *)j->up;
+    HVX_Vector *out = (HVX_Vector *)j->out;
+    uint32_t i = begin;
+    for (; i + 4u <= end; i += 4u) {
+        HVX_Vector values[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) values[k] = hexrex_hvx_swiglu_f32(gate[i + k], up[i + k]);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) out[i + k] = values[k];
+    }
+    for (; i < end; ++i) out[i] = hexrex_hvx_swiglu_f32(gate[i], up[i]);
+}
+
+typedef struct {
+    float *out;
+    const float *x, *weight;
+    uint32_t dim;
+    float eps;
+    int add;
+} norm_job_t;
+
+static void norm_worker(uint32_t begin, uint32_t end, void *arg) {
+    const norm_job_t *j = arg;
+    for (uint32_t r = begin; r < end; ++r) {
+        size_t off = (size_t)r * j->dim;
+        if (j->add)
+            hexrex_hvx_rmsnorm_residual_add_f32(j->out + off, j->x + off, j->weight, j->dim, j->eps);
+        else
+            hexrex_hvx_rmsnorm_f32(j->out + off, j->x + off, j->weight, j->dim, j->eps);
+    }
+}
+
+/* Split by channel so all dependencies between rows stay on the same worker. */
+typedef struct {
+    float *out, *tree_bx;
+    const float *x, *weight, *state;
+    const int32_t *parent;
+    uint32_t rows, dim;
+    int add;
+} conv_job_t;
+
+static void conv_worker(uint32_t begin, uint32_t end, void *arg) {
+    const conv_job_t *j = arg;
+    if (j->parent) {
+        hexrex_hvx_lfm3_shortconv7_tree_range(j->out, j->x, j->weight, j->state, j->tree_bx, j->parent, j->rows, j->dim,
+                                              begin, end);
+    } else {
+        hexrex_hvx_dconv2_block_range(j->x, j->state, j->weight, j->out, j->rows, j->dim, 16u, j->add, begin, end);
     }
 }
 
@@ -504,16 +579,8 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         const float *in_p = (const float *)(acts_base + cmd->a_va);
         const float *w_p = (const float *)(w_eff + cmd->b_va);
         float *out_p = (float *)(acts_base + cmd->c_va);
-        if (cmd->flags & HEXREX_FLAG_FUSE_RESIDUAL) {
-            for (uint32_t r = 0u; r < rows; ++r) {
-                hexrex_hvx_rmsnorm_residual_add_f32(out_p + (size_t)r * dim, in_p + (size_t)r * dim, w_p, dim,
-                                                    cmd->fparam0);
-            }
-        } else {
-            for (uint32_t r = 0u; r < rows; ++r) {
-                hexrex_hvx_rmsnorm_f32(out_p + (size_t)r * dim, in_p + (size_t)r * dim, w_p, dim, cmd->fparam0);
-            }
-        }
+        norm_job_t job = {out_p, in_p, w_p, dim, cmd->fparam0, (cmd->flags & HEXREX_FLAG_FUSE_RESIDUAL) != 0u};
+        hexrex_dsp_pool_parallel_for(&ctx->hvx_pool, rows, 2u, norm_worker, &job);
         break;
     }
     case HEXREX_OP_SHORTCONV7_HVX: {
@@ -523,10 +590,12 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         const float *w_tap = (const float *)(w_eff + cmd->b_va);
         float *y_all = (float *)(acts_base + cmd->c_va);
         float *state_6xD = (float *)(acts_base + cmd->d_va);
+        if (cmd->flags & HEXREX_FLAG_RESET_CONV7) memset(state_6xD, 0, (size_t)6u * dim * sizeof(float));
         if (cmd->flags & HEXREX_FLAG_TREE_VERIFY) {
             const hexrex_tree_meta_t *tm = (const hexrex_tree_meta_t *)(acts_base + cmd->aux0);
-            hexrex_hvx_lfm3_shortconv7_tree(y_all, bcx_all, w_tap, state_6xD, (float *)(acts_base + cmd->e_va),
-                                            tm->parent_idx, rows, dim);
+            conv_job_t job = {
+                y_all, (float *)(acts_base + cmd->e_va), bcx_all, w_tap, state_6xD, tm->parent_idx, rows, dim, 0};
+            hexrex_dsp_pool_parallel_for(&ctx->hvx_pool, dim >> 5, 4u, conv_worker, &job);
         } else {
             for (uint32_t r = 0u; r < rows; ++r) {
                 const float *bcx = bcx_all + (size_t)r * (3u * dim);
@@ -539,8 +608,9 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
     case HEXREX_OP_SWIGLU_HVX: {
         const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
         const uint32_t total = rows * cmd->k;
-        hexrex_hvx_swiglu_array_f32((float *)(acts_base + cmd->c_va), (const float *)(acts_base + cmd->a_va),
-                                    (const float *)(acts_base + cmd->b_va), total);
+        swiglu_job_t job = {(float *)(acts_base + cmd->c_va), (const float *)(acts_base + cmd->a_va),
+                            (const float *)(acts_base + cmd->b_va)};
+        hexrex_dsp_pool_parallel_for(&ctx->hvx_pool, total / 32u, 32u, swiglu_worker, &job);
         break;
     }
     case HEXREX_OP_RESIDUAL_ADD_HVX: {
@@ -569,6 +639,19 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
                                      cmd->aux0, cmd->aux1, cmd->flags);
         break;
     case HEXREX_OP_DCONV2_HVX:
+        if (cmd->m > 1u && !(cmd->k & 31u) && (!cmd->aux0 || cmd->aux0 == 16u)) {
+            conv_job_t job = {(float *)(acts_base + cmd->c_va),
+                              NULL,
+                              (const float *)(acts_base + cmd->a_va),
+                              (const float *)(w_eff + cmd->b_va),
+                              (const float *)(acts_base + cmd->d_va),
+                              NULL,
+                              cmd->m,
+                              cmd->k,
+                              (cmd->flags & HEXREX_FLAG_FUSE_RESIDUAL) != 0u};
+            hexrex_dsp_pool_parallel_for(&ctx->hvx_pool, cmd->k >> 5, 4u, conv_worker, &job);
+            break;
+        }
         hexrex_hvx_dconv2_block((const float *)(acts_base + cmd->a_va), (const float *)(acts_base + cmd->d_va),
                                 (const float *)(w_eff + cmd->b_va), (float *)(acts_base + cmd->c_va), cmd->m, cmd->k,
                                 cmd->aux0 ? cmd->aux0 : 16u, (cmd->flags & HEXREX_FLAG_FUSE_RESIDUAL) != 0u);
@@ -585,13 +668,17 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         const uint8_t *src = acts_base + cmd->a_va;
         uint8_t *dst = acts_base + cmd->c_va;
         for (uint32_t r = 0u; r < rows; ++r) {
-            memcpy(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, row_bytes);
+            copy_row(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, row_bytes);
         }
         break;
     }
-    case HEXREX_OP_COMMIT_TREE_HVX:
-        skel_commit_tree_path((const hexrex_commit_tree_desc_t *)(acts_base + cmd->a_va), acts_base, cmd->m, cmd->aux0);
+    case HEXREX_OP_COMMIT_TREE_HVX: {
+        const hexrex_commit_tree_desc_t *desc = (const hexrex_commit_tree_desc_t *)(acts_base + cmd->a_va);
+        uint32_t layers = desc->num_conv_layers > desc->num_attn_layers ? desc->num_conv_layers : desc->num_attn_layers;
+        commit_job_t job = {desc, acts_base, cmd->m, cmd->aux0};
+        hexrex_dsp_pool_parallel_for(&ctx->hvx_pool, layers, 1u, commit_layers, &job);
         break;
+    }
     case HEXREX_OP_MOE_VTCM_FUSED: {
         float *y_acc = (float *)(acts_base + cmd->c_va);
         if (cmd->flags & HEXREX_FLAG_ZERO_ACCUM) {

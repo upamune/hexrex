@@ -66,39 +66,6 @@ static inline void hexrex_hmx_init_w8a16_bias(void *vtcm_bias_256b, uint16_t fp1
  *   - out_vtcm:  2KB-aligned VTCM pointer receiving 1 2KB FP16 output crouton.
  *   - bias_vtcm: 256B-aligned VTCM pointer to 256B bias/scale register block.
  * ============================================================================ */
-static inline void hexrex_hmx_mpy_fp16_32x32(const void *act_vtcm, const void *wgt_vtcm, void *out_vtcm,
-                                             const void *bias_vtcm, uint32_t num_k_tiles) {
-    /* 80-N2040-62 Table 1 & qhblas_hmx_matrix_matrix_mpy_ahf.c:
-     *   act_ctrl: [31:11] = dC (crouton count = num_k_tiles),
-     *             [10:7,1] = spatial_mask (0 -> 32x1),
-     *             [6:2] = channel_stop = 31 (0x7C)
-     *   wgt_ctrl: (num_k_tiles << 11) - 1 (last byte offset / range check)
-     *   cvt_ctrl: 2 (FP16 convert, clear accumulator after transfer, bias set 0)
-     */
-    const uint32_t act_ctrl = (num_k_tiles << 11) | 0x0000007Cu;
-    const uint32_t wgt_ctrl = (num_k_tiles << 11) - 1u;
-    const uint32_t out_ctrl = 0x00000000u;
-    const uint32_t cvt_ctrl = 0x00000002u;
-
-    __asm__ __volatile__("{\n"
-                         "    activation.hf = mxmem(%0, %1):deep\n"
-                         "    weight.hf = mxmem(%2, %3)\n"
-                         "}\n"
-                         "{\n"
-                         "    bias = mxmem2(%6)\n"
-                         "}\n"
-                         "{\n"
-                         "    cvt.hf = acc(%7)\n"
-                         "}\n"
-                         "{\n"
-                         "    mxmem(%4, %5) = cvt\n"
-                         "}\n"
-                         :
-                         : "r"(act_vtcm), "r"(act_ctrl), "r"(wgt_vtcm), "r"(wgt_ctrl), "r"(out_vtcm), "r"(out_ctrl),
-                           "r"(bias_vtcm), "r"(cvt_ctrl)
-                         : "memory");
-}
-
 /* Accumulate-only HMX FP16 step (keeps accumulator live across K-chunks > VTCM slot) */
 static inline void hexrex_hmx_clracc_fp16(void) {
     __asm__ __volatile__("mxclracc.hf\n" ::: "memory");
@@ -131,6 +98,20 @@ static inline void hexrex_hmx_flush_fp16_32x32(void *out_vtcm, const void *bias_
                          :
                          : "r"(out_vtcm), "r"(out_ctrl), "r"(bias_vtcm), "r"(cvt_ctrl)
                          : "memory");
+}
+
+static inline void hexrex_hmx_mpy_fp16_32x32(const void *act_vtcm, const void *wgt_vtcm, void *out_vtcm,
+                                             const void *bias_vtcm, uint32_t num_k_tiles) {
+    /* A single deep load truncated LFM3's 64- and 240-tile products
+     * on SM8850. Issue verified 16-tile runs, keeping the accumulator
+     * live and rounding only once at the final FP16 store. */
+    hexrex_hmx_clracc_fp16();
+    for (uint32_t i = 0; i < num_k_tiles; i += 16u) {
+        uint32_t count = num_k_tiles - i;
+        hexrex_hmx_mac_fp16_32x32((const uint8_t *)act_vtcm + i * 2048u, (const uint8_t *)wgt_vtcm + i * 2048u,
+                                  count > 16u ? 16u : count);
+    }
+    hexrex_hmx_flush_fp16_32x32(out_vtcm, bias_vtcm);
 }
 
 /* ============================================================================

@@ -712,6 +712,9 @@ static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st,
             memset(&cmds[nc], 0, sizeof(cmds[nc]));
             cmds[nc].opcode = HEXREX_OP_SHORTCONV7_HVX;
             cmds[nc].flags = mid | (tree_mode ? HEXREX_FLAG_TREE_VERIFY : 0u);
+            /* The last commit may still own dirty history lines on CDSP.
+             * Clear them on the device that consumes them at position zero. */
+            if (st->cur_pos == 0u) cmds[nc].flags |= HEXREX_FLAG_RESET_CONV7;
             cmds[nc].m = M;
             cmds[nc].n = LFM3_HIDDEN;
             cmds[nc].k = LFM3_HIDDEN;
@@ -761,8 +764,15 @@ static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st,
         nc++;
 
         cmds[nc++] = make_linear_cmd(M, st->off_ffn1, &lw->w2, st->off_op, mid);
-        cmds[nc++] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_op, lfm3_w_off(m, lw->post_ffn_norm), st->off_h, eps,
-                                      HEXREX_FLAG_FUSE_RESIDUAL | mid);
+        cmds[nc] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_op, lfm3_w_off(m, lw->post_ffn_norm), st->off_h, eps,
+                                    HEXREX_FLAG_FUSE_RESIDUAL | mid);
+        /* ARM writes the next embeddings into this same residual buffer.
+         * DMA weight reads no longer evict dirty DSP lines reliably. */
+        if (l + 1u == LFM3_NUM_LAYERS) {
+            cmds[nc].flags &= ~HEXREX_FLAG_SKIP_CACHE_FLUSH;
+            cmds[nc].sync_out_bytes = M * LFM3_HIDDEN * (uint32_t)sizeof(float);
+        }
+        nc++;
 
         if (capture_taps) {
             int tslot = tap_slot_for_layer(l);

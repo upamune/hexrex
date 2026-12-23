@@ -87,7 +87,7 @@ make verify-no-device
 
 ## Deploying to Samsung Galaxy Z Fold8 Ultra (Unrooted ADB)
 
-All Fold8 Ultra binaries are cross-compiled with Android NDK r28c (`aarch64-linux-android35`) and Hexagon SDK 6.7.0.0 (`-mv81 -mhvx -mhvx-length=128B -mhmx`):
+The runner extracts the bundled Android API 35 and Hexagon v81 binaries when the local SDKs are absent. The CLI, server and probe were built with Android NDK r27b, the remaining Android binaries with r28c, and the DSP skeleton with Hexagon SDK 6.7.0.0 (`-mv81 -mhvx -mhvx-length=128B -mhmx`).
 - `build/hexagon/libhexrex_dsp_skel.so`
 - `build/android/hexrex-probe`, `hexrex-quant`, `hexrex-cli`, `hexrex-qwen4`, `hexrex-server`
 
@@ -101,11 +101,27 @@ Connect your Fold8 Ultra via USB or Wireless ADB and run **one single command**:
 # Useful flags:
 ./fold8.sh --download               # Also auto-download & HX4-quantize LFM3-1.7B + DFlash2 if missing
 ./fold8.sh --bench-only             # Run Probe + Benchmarks + Soak, save build/fold8_latest.log, and exit
+./fold8.sh --fast --download --bench-only  # Fold8 full HX4 target and 15 draft nodes
+./fold8.sh --fast --adaptive-tree --download --bench-only
 ./fold8.sh --connect <IP>:<PORT>    # Auto-connect Wireless ADB first
 ./fold8.sh probe                    # Phase 0 CDSP/HMX/VTCM probe only (captures logcat on error)
 ```
 
 ---
+
+### Fold8 performance mode
+
+`--fast` gives LFM3 a separate `lfm3-1.7b-hx4-full.hxr` file. It also quantizes the tied embedding, K/V projections and convolution outputs with `--quant-embed`. This can change generated tokens. The default target keeps these tensors in FP16. Both modes use the same DFlash2 model. Override the tree size with `--tree-nodes N`. The defaults are 15 for `--fast` and 33 for the standard target.
+
+Add `--adaptive-tree` to let the Fold8 runner choose the number of draft nodes each cycle. Use `--tree-nodes N` for a smaller cap. The upper limit is 31 so the anchor and drafts fit in one HMX tile. The cost estimate for the full HX4 model starts at 27.25 ms per cycle and adds 0.39 ms per node through node 15, then 0.47 ms per node. After the first five nodes the builder stops when a candidate's path probability would lower the estimated tokens per millisecond. The CLI prints the cap, mean node count and cycle count for each run. The server exposes `adaptive_tree` on `/health`. This can help when only a few candidates are likely. Some prompts require more verification cycles and run slower.
+
+Both modes use FP16 HMX accumulation for HX4 projections. Up to five HVX workers each fetch a stripe of immutable weights by DMA. Each worker can queue two HX4 transfers across three packed buffers in VTCM. It unpacks the next panel into one of two expanded weight slots while the controlling thread runs HMX on the other. Each FP16 worker owns complete 32-row blocks for the transpose. RMSNorm splits by row, and both convolution kernels split by channel. Attention reduces eight dot products together and evaluates independent exponential terms in groups of four while preserving the per-row addition order. Workers split the attention gate by head and commit accepted Conv-7 and KV rows by layer. The bidirectional drafter evaluates 32 softmax exponentials in parallel. Aligned SwiGLU kernels interleave four HVX vectors. The experimental W8A8 kernel remains opt-in through the DSP command flag.
+
+On CDSP the CLI and server rank tokens once at load time by the sum of their predecessor and successor codebook row norms. They pack 32,768 rows of the tied embedding for DFlash2, including the special tokens. Each new request adds up to 512 distinct missing prompt tokens, most recent first, and pads to a multiple of 32. This uses up to 36.6 MiB of extra shared memory with HX4 embeddings or 130 MiB with FP16 embeddings. Allocation failure falls back to the full vocabulary. Set `HEXREX_FULL_DRAFT=1` in the Android CLI or server process to disable the shortlist. Proposal scores and acceptance can change. Target verification still evaluates all 128,000 tokens.
+
+The probe checks long FP16 products at K=2048 and K=7680. The ring tests check every output of 34-row HX4 products at K=2048, 6144, 7680 and 10240 and a 34-row FP16 product at K=2048. These shapes exercise DMA buffer reuse, both expanded weight slots, partially filled activation tiles, and weight tails. The probe compares the complete Conv-7 and KV buffers with a sequential reference for all 16 accepted path lengths. Benchmarks require v81, HMX and both active model rings when a drafter is loaded. The runner sets a 900,000 ms RPC timeout in per-binary files under `/data/local/tmp/hexrex/lib` for the persistent CLI and server ring workers. It preserves existing debug configurations.
+
+At the start of a new sequence, the CDSP clears the six Conv-7 history rows before consuming them. The runner compares standalone token IDs with the prefix of the first greedy DFlash2 run. With `--print-ids`, the CLI also checks the full greedy output of every subsequent soak iteration against run 0 after timing. A mismatch fails the benchmark. Compare the `decode` field across all three greedy runs in `build/fold8_latest.log`. The first generated token belongs to prefill. A 128-token run times the remaining 127 tokens. `Temp` is the highest readable temperature among Android thermal zones 0 through 31 at the end of a run. The runner logs Android thermal status and waits before starting a new benchmark process if the status is 3 or above. The three soak iterations run consecutively.
 
 ## Verified Gate Results Summary
 

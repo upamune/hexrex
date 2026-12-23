@@ -1076,6 +1076,8 @@ static void *loopback_worker_fn(void *arg) {
             }
             case HEXREX_OP_SHORTCONV7_HVX: {
                 uint32_t rows = (cmd.m > 0u) ? cmd.m : 1u;
+                if (cmd.flags & HEXREX_FLAG_RESET_CONV7)
+                    memset(resolve_rw_va(a_base, cmd.d_va), 0, (size_t)6u * cmd.k * sizeof(float));
                 if ((cmd.flags & HEXREX_FLAG_TREE_VERIFY) != 0u) {
                     const hexrex_tree_meta_t *tm = (const hexrex_tree_meta_t *)resolve_ro_va(a_base, cmd.aux0);
                     cpu_shortconv7_tree(

@@ -3,8 +3,8 @@
  * executing inside 8 MiB VTCM using HMX (32x32 systolic) + Pure HVX-128B:
  *
  *   - Phase 0: Tiled FP16 HMX matmul with HVX vshuff/vdeal crouton packing
- *   - Phase 1/2: HX4_V81 M=1..2 pure-HVX FP16-GEMV (16 vmpy/tile, 0 scalar loops)
- *                & M>=3 double-buffered VTCM unpack + HMX + direct crouton->FP32
+ *   - Phase 1/2: Fold8 HMX for LFM3 decode and verification, with
+ *                HVX GEMV for small batches of other shapes
  *   - Phase 3: VTCM-fused Top-8 MoE with pure-HVX GEMV + pure-HVX vector SwiGLU
  *   - Phase 3: VTCM-resident pure-HVX + HMX Chunk-32 Gated DeltaNet (0 DRAM spills)
  */
@@ -124,10 +124,12 @@ static void dsp_hx4_gemv_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
 typedef struct {
     uint8_t *wslot;
     const hx4_v81_tile_t *trow;
+    int staged;
 } dsp_unpack_hx4_job_t;
 
 static void dsp_unpack_hx4_worker(uint32_t k0, uint32_t k1, void *arg) {
     const dsp_unpack_hx4_job_t *j = (const dsp_unpack_hx4_job_t *)arg;
+    if (!j->staged && k1 > k0) hexrex_l2fetch_tile(j->trow + k0, (k1 - k0) * HX4_TILE_BYTES);
     for (uint32_t kti = k0; kti < k1; ++kti) {
         hexrex_hvx_unpack_hx4_tile_to_hmx_fp16(j->wslot + (size_t)kti * 2048u, &j->trow[kti]);
     }
@@ -135,13 +137,211 @@ static void dsp_unpack_hx4_worker(uint32_t k0, uint32_t k1, void *arg) {
 
 static inline void dsp_unpack_hx4_strip_parallel(uint8_t *wslot, const hx4_v81_tile_t *trow, uint32_t kt_cnt) {
     if (kt_cnt >= 32u && g_active_hvx_pool && g_active_hvx_pool->active_workers > 0u) {
-        dsp_unpack_hx4_job_t ujob = {wslot, trow};
+        dsp_unpack_hx4_job_t ujob = {wslot, trow, 0};
         hexrex_dsp_pool_parallel_for(g_active_hvx_pool, kt_cnt, 8u, dsp_unpack_hx4_worker, &ujob);
     } else {
         for (uint32_t kti = 0u; kti < kt_cnt; ++kti) {
             hexrex_hvx_unpack_hx4_tile_to_hmx_fp16(wslot + (size_t)kti * 2048u, &trow[kti]);
         }
     }
+}
+
+typedef struct {
+    uint8_t *wslot;
+    const uint16_t *w_sub;
+    uint32_t n_valid;
+    uint32_t k_stride;
+} dsp_pack_f16_wgt_job_t;
+
+static void dsp_pack_f16_wgt_worker(uint32_t kt0, uint32_t kt1, void *arg) {
+    const dsp_pack_f16_wgt_job_t *j = (const dsp_pack_f16_wgt_job_t *)arg;
+    const uint32_t cnt = kt1 - kt0;
+    if (cnt == 0u) return;
+    hexrex_pack_wgt_nk_fp16_to_vtcm(j->wslot + (size_t)kt0 * 2048u, j->w_sub + (kt0 << 5), j->n_valid, cnt << 5,
+                                    j->k_stride);
+}
+
+/* Normal projections use one weight slot per panel. OUT holds one FP16
+ * result followed by three HX4 panels or two FP16 panels. LM reduction uses the MOE region.
+ * A worker owns complete pairs of HX4 tiles (128-byte aligned) or complete
+ * 32x2048 FP16 blocks, since each transpose reads all 32 input rows. */
+#define FOLD8_FP16_BLOCK (32u * 2048u * sizeof(uint16_t))
+#define FOLD8_FP16_GROUP 5u
+_Static_assert(FOLD8_FP16_GROUP *FOLD8_FP16_BLOCK <= VTCM_SIZE_WGT_SLOT, "FP16 panel");
+_Static_assert(2048u + 2u * FOLD8_FP16_GROUP * FOLD8_FP16_BLOCK <= VTCM_SIZE_OUT, "FP16 staging");
+_Static_assert(2048u + 3u * (VTCM_SIZE_WGT_SLOT / 2048u) * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "HX4 staging");
+_Static_assert(64u * 10240u * sizeof(uint16_t) <= VTCM_SIZE_ACT, "two activation tiles");
+
+/* Keep up to two read-only DMA transfers in flight per HVX worker.
+ * Reuse a descriptor only after the corresponding packed panel has
+ * been consumed. The expanded weight banks still alternate separately. */
+typedef struct __attribute__((aligned(128))) {
+    hexagon_udma_descriptor_type0_t desc;
+} fold8_dma_slot_t;
+
+static inline void fold8_submit(fold8_dma_slot_t *slot, fold8_dma_slot_t *prev, uint8_t *dst, const uint8_t *src,
+                                uint32_t bytes) {
+    slot->desc =
+        (hexagon_udma_descriptor_type0_t){.length = bytes, .srcbypass = 1, .order = 0, .src = (void *)src, .dst = dst};
+    __asm__ __volatile__("" ::: "memory");
+    if (prev)
+        Q6_dmlink_AA(&prev->desc, &slot->desc);
+    else
+        Q6_dmstart_A(&slot->desc);
+}
+
+static inline int fold8_ready(fold8_dma_slot_t *slot) {
+    volatile hexagon_udma_descriptor_type0_t *d = &slot->desc;
+    while (!d->dstate && (Q6_R_dmpoll() & 3u) == HEXAGON_UDMA_DM0_STATUS_RUN) {}
+    __asm__ __volatile__("" ::: "memory");
+    return d->dstate == HEXAGON_UDMA_DESC_DSTATE_COMPLETE;
+}
+
+/* LM projection only needs 256 KiB of activations. Borrow the front of
+ * ACT to double-buffer 14 output tiles per bank without touching OUT. */
+#define LM_BANK_TILES 14u
+#define LM_BANK_BYTES (LM_BANK_TILES * 64u * 2048u)
+_Static_assert(2u * LM_BANK_BYTES + 64u * 2048u * sizeof(uint16_t) <= VTCM_OFF_OUT - VTCM_OFF_WGT_A, "LM VTCM");
+_Static_assert(2048u + 3u * LM_BANK_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "LM DMA staging");
+
+static void fold8_pack_input(const hexrex_vtcm_t *vtcm, uint8_t *act, const float *x, uint32_t rows, uint32_t K) {
+    hexrex_hmx_init_identity_bias(hexrex_vtcm_bias_ptr(vtcm));
+    for (uint32_t m = 0; m < rows; m += 32u) {
+        const uint32_t valid = rows - m < 32u ? rows - m : 32u;
+        hexrex_pack_act_f32_to_vtcm(act + m * K * 2u, x + m * K, valid, K, K);
+    }
+}
+
+typedef struct {
+    const hexrex_vtcm_t *vtcm;
+    const float *x;
+    const void *w;
+    float *out;
+    uint32_t rows, width, stride, kt, threads;
+    int hx4, lm_head;
+    _Atomic uint32_t consumed;
+    _Atomic uint32_t done[HEXREX_DSP_MAX_WORKERS];
+} fold8_product_job_t;
+
+/* One worker per contiguous stripe. The controller owns the HMX lock.
+ * The next packed stripe can be fetched while the current stripe unpacks;
+ * its expanded bank may be reused only after HMX has consumed it. */
+static void fold8_run(uint32_t lane, uint32_t end, void *arg) {
+    (void)end;
+    fold8_product_job_t *j = arg;
+    const hexrex_vtcm_t *vtcm = j->vtcm;
+    uint32_t kt = j->kt, rows = j->rows;
+    uint32_t lanes = j->threads > 1u ? j->threads - 1u : 1u;
+    uint32_t tile_bytes = kt * 2048u;
+    uint32_t group = j->hx4 ? VTCM_SIZE_WGT_SLOT / tile_bytes : FOLD8_FP16_GROUP;
+    const int lm = j->lm_head && j->hx4 && kt == 64u;
+    if (lm) group = LM_BANK_TILES;
+    uint32_t tiles = j->width / 32u;
+    uint32_t unit_bytes = j->hx4 ? 2u * HX4_TILE_BYTES : FOLD8_FP16_BLOCK;
+    uint32_t units = j->hx4 ? kt / 2u : 1u;
+    uint32_t chunk = group * units * unit_bytes;
+    uint8_t *tile = hexrex_vtcm_out_ptr(vtcm);
+    uint8_t *panel[2] = {hexrex_vtcm_wgt_a(vtcm), hexrex_vtcm_wgt_b(vtcm)};
+    uint8_t *act = hexrex_vtcm_act_ptr(vtcm);
+    if (lm) {
+        panel[1] = panel[0] + LM_BANK_BYTES;
+        act = panel[1] + LM_BANK_BYTES;
+    }
+    int controller = lane == 0u;
+    int worker = lane || j->threads == 1u;
+    uint32_t id = lane ? lane - 1u : 0u;
+    /* A fast worker can start the last DMA while a slower worker still
+     * unpacks the previous use of that bank. Never repartition a tail:
+     * truncate each worker's own stripe to the remaining units. */
+    const uint32_t lo = group * units * id / lanes;
+    const uint32_t limit = group * units * (id + 1u) / lanes;
+    const uint32_t depth = j->hx4 ? 3u : 2u;
+    const uint32_t lead = depth - 1u;
+    uint8_t *stage = tile + 2048u;
+    fold8_dma_slot_t slots[3];
+    uint32_t read = 0u, tail = 0u;
+    const int active = worker && lo < tiles * units;
+    int staged = active;
+    if (active) {
+        for (uint32_t q = 0u; q < lead; ++q) {
+            if (tiles * units <= q * group * units + lo) break;
+            uint32_t rem = tiles * units - q * group * units;
+            uint32_t hi = rem < limit ? rem : limit;
+            size_t off = q * chunk + lo * unit_bytes;
+            fold8_submit(&slots[q], q ? &slots[q - 1u] : NULL, stage + off, (const uint8_t *)j->w + off,
+                         (hi - lo) * unit_bytes);
+            tail = q;
+        }
+    }
+    if (controller && j->x) fold8_pack_input(vtcm, act, j->x, rows, kt * 32u);
+    uint32_t bank = 0;
+    for (uint32_t nt = 0; nt < tiles; nt += group) {
+        uint32_t count = tiles - nt < group ? tiles - nt : group;
+        if (worker && lo < count * units) {
+            const uint8_t *src = (const uint8_t *)j->w + nt * units * unit_bytes;
+            uint32_t n = count * units;
+            uint32_t hi = n < limit ? n : limit;
+            if (staged) staged = fold8_ready(&slots[read]);
+            if (staged) {
+                uint32_t next = nt + lead * group;
+                if (next < tiles && (tiles - next) * units > lo) {
+                    uint32_t rem = (tiles - next) * units;
+                    uint32_t last = rem < limit ? rem : limit;
+                    uint32_t push = tail + 1u == depth ? 0u : tail + 1u;
+                    fold8_submit(&slots[push], &slots[tail], stage + push * chunk + lo * unit_bytes,
+                                 src + lead * chunk + lo * unit_bytes, (last - lo) * unit_bytes);
+                    tail = push;
+                }
+                src = stage + read * chunk;
+                read = read + 1u == depth ? 0u : read + 1u;
+            }
+            if (nt >= 2u * group) {
+                while (atomic_load_explicit(&j->consumed, memory_order_acquire) < nt - group) {}
+            }
+            if (j->hx4) {
+                dsp_unpack_hx4_job_t job = {panel[bank], (const hx4_v81_tile_t *)src, staged};
+                dsp_unpack_hx4_worker(2u * lo, 2u * hi, &job);
+            } else {
+                for (uint32_t i = lo; i < hi; ++i)
+                    hexrex_pack_wgt_nk_fp16_to_vtcm(panel[bank] + i * unit_bytes,
+                                                    (const uint16_t *)(src + i * unit_bytes), 32u, 2048u, 2048u);
+            }
+        }
+        if (lane) atomic_store_explicit(&j->done[id], nt + count, memory_order_release);
+        if (controller) {
+            for (uint32_t i = 0; i + 1u < j->threads; ++i)
+                while (atomic_load_explicit(&j->done[i], memory_order_acquire) <= nt) {}
+            for (uint32_t t = 0; t < count; ++t) {
+                for (uint32_t m = 0; m < rows; m += 32u) {
+                    uint32_t valid = rows - m < 32u ? rows - m : 32u;
+                    hexrex_hmx_mpy_fp16_32x32(act + m * kt * 64u, panel[bank] + t * tile_bytes, tile,
+                                              hexrex_vtcm_bias_ptr(vtcm), kt);
+                    hexrex_accum_out_vtcm_to_f32(j->out + m * j->stride + (nt + t) * 32u, tile, valid, j->stride, 0);
+                }
+            }
+            atomic_store_explicit(&j->consumed, nt + count, memory_order_release);
+        }
+        bank ^= 1u;
+    }
+    /* Drain even if an incomplete descriptor forced direct reads. */
+    if (active) (void)Q6_R_dmwait();
+}
+
+static void fold8_product(const hexrex_vtcm_t *vtcm, const float *x, const void *w, float *out, uint32_t rows,
+                          uint32_t width, uint32_t stride, uint32_t kt, int hx4, int lm_head) {
+    uint32_t threads = g_active_hvx_pool ? g_active_hvx_pool->active_workers + 1u : 1u;
+    fold8_product_job_t job = {.vtcm = vtcm,
+                               .x = x,
+                               .w = w,
+                               .out = out,
+                               .rows = rows,
+                               .width = width,
+                               .stride = stride,
+                               .kt = kt,
+                               .threads = threads,
+                               .hx4 = hx4,
+                               .lm_head = lm_head};
+    hexrex_dsp_pool_parallel_for(g_active_hvx_pool, threads, 1u, fold8_run, &job);
 }
 
 static int matmul_hx4_impl(const hexrex_vtcm_t *vtcm, const void *a_ptr, int is_f32, const hx4_v81_tile_t *w_hx4,
@@ -151,6 +351,14 @@ static int matmul_hx4_impl(const hexrex_vtcm_t *vtcm, const void *a_ptr, int is_
     }
     const uint32_t n_ktiles = K >> 5;
     const uint32_t n_ntiles = N >> 5;
+
+    /* Use the same FP16 accumulation and rounding for single-token
+     * decode and tree verification, including the two-row tail. */
+    if (g_hmx_enabled && vtcm && vtcm->base && is_f32 && M <= 64u &&
+        (K == 2048u || K == 6144u || K == 7680u || K == 10240u)) {
+        fold8_product(vtcm, a_ptr, w_hx4, c_fp32, M, N, N, n_ktiles, 1, 0);
+        return HEXREX_OK;
+    }
 
     if (M <= 2u || !g_hmx_enabled || !vtcm || !vtcm->base) {
         dsp_hx4_gemv_job_t job = {a_ptr, w_hx4, c_fp32, M, N, K, n_ktiles, is_f32};
@@ -192,15 +400,22 @@ static int matmul_hx4_impl(const hexrex_vtcm_t *vtcm, const void *a_ptr, int is_
             }
 
             uint32_t bank = 0u;
-            for (uint32_t nt = 0; nt < n_ntiles; ++nt) {
+            const uint32_t group = kt_cnt == n_ktiles ? max_k_tiles / kt_cnt : 1u;
+            for (uint32_t nt = 0; nt < n_ntiles; nt += group) {
                 const hx4_v81_tile_t *trow = w_hx4 + (size_t)nt * n_ktiles + kt0;
-                if (nt + 1u < n_ntiles) {
-                    hexrex_l2fetch_tile(trow + n_ktiles, kt_cnt * HX4_TILE_BYTES);
-                }
+                uint32_t cnt = n_ntiles - nt < group ? n_ntiles - nt : group;
                 uint8_t *wslot = vtcm_wgt[bank];
-                dsp_unpack_hx4_strip_parallel(wslot, trow, kt_cnt);
-                hexrex_hmx_mpy_fp16_32x32(vtcm_act, wslot, vtcm_out, vtcm_bias, kt_cnt);
-                hexrex_accum_out_vtcm_to_f32(c_fp32 + (size_t)m0 * N + (nt << 5), vtcm_out, m_valid, N, accum);
+                if (nt + group < n_ntiles) {
+                    uint32_t next = n_ntiles - nt - group;
+                    hexrex_l2fetch_tile(trow + group * n_ktiles,
+                                        (next < group ? next : group) * kt_cnt * HX4_TILE_BYTES);
+                }
+                dsp_unpack_hx4_strip_parallel(wslot, trow, kt_cnt * cnt);
+                for (uint32_t t = 0; t < cnt; ++t) {
+                    hexrex_hmx_mpy_fp16_32x32(vtcm_act, wslot + t * kt_cnt * 2048u, vtcm_out, vtcm_bias, kt_cnt);
+                    hexrex_accum_out_vtcm_to_f32(c_fp32 + (size_t)m0 * N + ((nt + t) << 5), vtcm_out, m_valid, N,
+                                                 accum);
+                }
                 bank ^= 1u;
             }
         }
@@ -234,14 +449,44 @@ static inline HVX_Vector hvx_rcp_pos_sf(HVX_Vector x) {
     return Q6_V_vmux_QVV(p_gt, y, Q6_V_vzero());
 }
 
-/* ============================================================================
- * Real Hexagon v81 HMX W8A16/W8A8 Integer Matrix Multiply for HX4_V81 Weights:
- *   - Uses simulator-verified `activation.ub:deep x weight.b -> cvt.uh:2x1`
- *   - 1024 B int8 weight croutons (HALF the VTCM footprint of FP16 HMX!)
- *   - 1.43x faster HMX core + zero FP16 dequant in unpack + pure-HVX reciprocal
- *   - K chunked at 16 tiles (K_sub=512) with bias=0x1C00 (>>9): GUARANTEED zero
- *     int16 overflow across all possible inputs (max 30,600 < 32,767)!
- * ============================================================================ */
+/* Amortize dispatch over output columns. The per-channel correction and
+ * scale travel with each panel, after the packed HMX weights. */
+typedef struct {
+    const hx4_v81_tile_t *weights;
+    uint8_t *panel;
+    HVX_Vector *meta;
+    uint32_t kt_stride;
+    uint32_t kt_count;
+} i8_panel_job_t;
+
+static void i8_panel_worker(uint32_t start, uint32_t end, void *arg) {
+    const i8_panel_job_t *job = arg;
+    const uint32_t count = job->kt_count;
+    const HVX_Vector half = hexrex_hvx_splat_f32(0.5f);
+    const HVX_Vector limit = hexrex_hvx_splat_f32(15.0f);
+    for (uint32_t n = start; n < end; ++n) {
+        const hx4_v81_tile_t *row = job->weights + n * job->kt_stride;
+        if (n + 1 < end) hexrex_l2fetch_tile(row + job->kt_stride, count * HX4_TILE_BYTES);
+        HVX_Vector scales[16];
+        HVX_Vector peak = Q6_V_vzero();
+        for (uint32_t t = 0; t < count; ++t) {
+            scales[t] = hexrex_hvx_scales_hf_to_sf(hexrex_hvx_load_tile_scales_hf(row + t));
+            peak = Q6_Vsf_vmax_VsfVsf(peak, scales[t]);
+        }
+        HVX_Vector factor = Q6_Vsf_vmpy_VsfVsf(hvx_rcp_pos_sf(peak), limit);
+        HVX_Vector sum = Q6_V_vzero();
+        for (uint32_t t = 0; t < count; ++t) {
+            HVX_Vector v = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmpy_VsfVsf(scales[t], factor), limit);
+            HVX_Vector q = Q6_Vw_equals_Vsf(Q6_Vsf_vadd_VsfVsf(v, half));
+            q = Q6_V_vor_VV(q, Q6_Vw_vasl_VwR(q, 8));
+            q = Q6_V_vor_VV(q, Q6_Vw_vasl_VwR(q, 16));
+            hexrex_hvx_unpack_hx4_tile_to_hmx_i8(job->panel + (n * count + t) * 1024u, row + t, q, &sum);
+        }
+        job->meta[2u * n] = Q6_Vsf_vmpy_VsfVsf(peak, hexrex_hvx_splat_f32(128.0f / 15.0f));
+        job->meta[2u * n + 1u] = Q6_Vsf_equals_Vw(sum);
+    }
+}
+
 int hexrex_v81_matmul_hx4_w8a8_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
                                    float *c_fp32, uint32_t M, uint32_t N, uint32_t K) {
     if (!a_f32 || !w_hx4 || !c_fp32 || (K & 31u) != 0u || (N & 31u) != 0u || K == 0u || N == 0u || M == 0u) {
@@ -264,62 +509,29 @@ int hexrex_v81_matmul_hx4_w8a8_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32
      * With K_sub <= 512, |sum| <= 512*255*120 = 15,667,200 => |o16| <= 30,600 < 32,767! */
     hexrex_hmx_init_w8a16_bias(vtcm_bias, 0x1C00u);
 
-    const uint32_t chunk_kt = 16u; /* K_sub <= 512 per flush */
-    const HVX_Vector v_half = hexrex_hvx_splat_f32(0.5f);
-    const HVX_Vector v_zero = Q6_V_vzero();
-    const HVX_Vector v_p15 = hexrex_hvx_splat_f32(15.0f);
-    const HVX_Vector v_128_15 = hexrex_hvx_splat_f32(128.0f / 15.0f);
-
-    float a_scales[32];
-    HVX_Vector v_sc_chunk[16];
-
-    for (uint32_t m0 = 0u; m0 < M; m0 += 32u) {
-        const uint32_t m_valid = (M - m0 < 32u) ? (M - m0) : 32u;
-        if (m_valid <= 2u) {
-            dsp_hx4_gemv_job_t job = {
-                a_f32 + (size_t)m0 * K, w_hx4, c_fp32 + (size_t)m0 * N, m_valid, N, K, n_ktiles, 1};
+    for (uint32_t m0 = 0; m0 < M; m0 += 32u) {
+        uint32_t rows = M - m0 < 32u ? M - m0 : 32u;
+        if (rows <= 2u) {
+            dsp_hx4_gemv_job_t job = {a_f32 + (size_t)m0 * K, w_hx4, c_fp32 + (size_t)m0 * N, rows, N, K, n_ktiles, 1};
             hexrex_dsp_pool_parallel_for(g_active_hvx_pool, n_ntiles, 2u, dsp_hx4_gemv_worker, &job);
             continue;
         }
-
-        for (uint32_t kt0 = 0u; kt0 < n_ktiles; kt0 += chunk_kt) {
-            const uint32_t kt_cnt = (n_ktiles - kt0 < chunk_kt) ? (n_ktiles - kt0) : chunk_kt;
-            const uint32_t k_sub = kt_cnt << 5;
-            const int accum = (kt0 > 0u) ? 1 : 0;
-
-            hexrex_pack_act_f32_to_u16_vtcm(vtcm_act, a_f32 + (size_t)m0 * K + (kt0 << 5), m_valid, k_sub, K, a_scales);
-
-            uint32_t bank = 0u;
-            for (uint32_t nt = 0u; nt < n_ntiles; ++nt) {
-                const hx4_v81_tile_t *trow = w_hx4 + (size_t)nt * n_ktiles + kt0;
-                if (nt + 1u < n_ntiles) {
-                    hexrex_l2fetch_tile(trow + n_ktiles, kt_cnt * HX4_TILE_BYTES);
+        for (uint32_t k0 = 0; k0 < n_ktiles; k0 += 16u) {
+            uint32_t count = n_ktiles - k0 < 16u ? n_ktiles - k0 : 16u;
+            float a_scales[32];
+            hexrex_pack_act_f32_to_u16_vtcm(vtcm_act, a_f32 + (size_t)m0 * K + k0 * 32u, rows, count * 32u, K,
+                                            a_scales);
+            for (uint32_t nt = 0; nt < n_ntiles; nt += 60u) {
+                uint32_t width = n_ntiles - nt < 60u ? n_ntiles - nt : 60u;
+                uint8_t *slot = vtcm_wgt[(nt / 60u) & 1u];
+                HVX_Vector *meta = (HVX_Vector *)(slot + width * count * 1024u);
+                i8_panel_job_t job = {w_hx4 + nt * n_ktiles + k0, slot, meta, n_ktiles, count};
+                hexrex_dsp_pool_parallel_for(g_active_hvx_pool, width, 1u, i8_panel_worker, &job);
+                for (uint32_t i = 0; i < width; ++i) {
+                    hexrex_hmx_mpy_u16s8_32x32(vtcm_act, slot + i * count * 1024u, vtcm_out, vtcm_bias, count);
+                    hexrex_accum_out_vtcm_i16_to_f32(c_fp32 + (size_t)m0 * N + (nt + i) * 32u, vtcm_out, rows, N,
+                                                     a_scales, meta[2u * i], meta[2u * i + 1u], 4.0f, k0 != 0u);
                 }
-
-                /* Pure-HVX per-channel max scale + vector reciprocal (zero scalar division!) */
-                HVX_Vector v_smax = Q6_V_vzero();
-                for (uint32_t kti = 0u; kti < kt_cnt; ++kti) {
-                    v_sc_chunk[kti] = hexrex_hvx_scales_hf_to_sf(hexrex_hvx_load_tile_scales_hf(&trow[kti]));
-                    v_smax = Q6_Vsf_vmax_VsfVsf(v_smax, v_sc_chunk[kti]);
-                }
-                HVX_Vector v_inv_smax_15 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_rcp_pos_sf(v_smax), v_p15));
-                HVX_Vector v_out_scale_n = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_smax, v_128_15));
-
-                uint8_t *wslot = vtcm_wgt[bank];
-                HVX_Vector v_wsum = Q6_V_vzero();
-                for (uint32_t kti = 0u; kti < kt_cnt; ++kti) {
-                    HVX_Vector vr = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sc_chunk[kti], v_inv_smax_15));
-                    vr = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(vr, v_zero), v_p15);
-                    HVX_Vector v_ri = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(vr, v_half)));
-                    HVX_Vector t = Q6_V_vor_VV(v_ri, Q6_Vw_vasl_VwR(v_ri, 8));
-                    HVX_Vector v_rq_quad = Q6_V_vor_VV(t, Q6_Vw_vasl_VwR(t, 16));
-                    hexrex_hvx_unpack_hx4_tile_to_hmx_i8(wslot + (size_t)kti * 1024u, &trow[kti], v_rq_quad, &v_wsum);
-                }
-
-                hexrex_hmx_mpy_u16s8_32x32(vtcm_act, wslot, vtcm_out, vtcm_bias, kt_cnt);
-                hexrex_accum_out_vtcm_i16_to_f32(c_fp32 + (size_t)m0 * N + (nt << 5), vtcm_out, m_valid, N, a_scales,
-                                                 v_out_scale_n, Q6_Vsf_equals_Vw(v_wsum), 4.0f, accum);
-                bank ^= 1u;
             }
         }
     }
@@ -445,21 +657,6 @@ int hexrex_v81_linear_f16_f32_hvx(const float *x_f32, const uint16_t *w_f16, flo
     return HEXREX_OK;
 }
 
-typedef struct {
-    uint8_t *wslot;
-    const uint16_t *w_sub;
-    uint32_t n_valid;
-    uint32_t k_stride;
-} dsp_pack_f16_wgt_job_t;
-
-static void dsp_pack_f16_wgt_worker(uint32_t kt0, uint32_t kt1, void *arg) {
-    const dsp_pack_f16_wgt_job_t *j = (const dsp_pack_f16_wgt_job_t *)arg;
-    const uint32_t cnt = kt1 - kt0;
-    if (cnt == 0u) return;
-    hexrex_pack_wgt_nk_fp16_to_vtcm(j->wslot + (size_t)kt0 * 2048u, j->w_sub + (kt0 << 5), j->n_valid, cnt << 5,
-                                    j->k_stride);
-}
-
 static inline void dsp_pack_f16_wgt_strip_parallel(uint8_t *wslot, const uint16_t *w_sub, uint32_t n_valid,
                                                    uint32_t kt_cnt, uint32_t k_stride) {
     if (kt_cnt >= 16u && g_active_hvx_pool && g_active_hvx_pool->active_workers > 0u) {
@@ -470,12 +667,15 @@ static inline void dsp_pack_f16_wgt_strip_parallel(uint8_t *wslot, const uint16_
     }
 }
 
-/* HMX 32x32 FP16 Linear for Prefill / DFlash2 Tree Verify (M >= 4, K % 32 == 0):
- * Accelerates LFM3 conv.out_proj, k_proj, v_proj & lm_head using HMX systolic unit!
- * Routes M < 4 and M % 32 <= 2 tail rows (e.g. M=33 row 32) straight to 6x HVX-128B! */
+/* K=2048 projections use HMX even for a single token on Fold8. */
 int hexrex_v81_linear_f16_f32_hmx(const hexrex_vtcm_t *vtcm, const float *x_f32, const uint16_t *w_f16, float *y_f32,
                                   uint32_t M, uint32_t N, uint32_t K) {
     if (!x_f32 || !w_f16 || !y_f32 || M == 0u || N == 0u || K == 0u) return HEXREX_ERR_INVALID;
+    if (vtcm && vtcm->base && g_hmx_enabled && M <= 64u && K == 2048u && (N & 31u) == 0u) {
+        fold8_product(vtcm, x_f32, w_f16, y_f32, M, N, N, 64u, 0, 0);
+        return HEXREX_OK;
+    }
+
     if (!vtcm || !vtcm->base || !g_hmx_enabled || M < 4u || (K & 31u) != 0u) {
         return hexrex_v81_linear_f16_f32_hvx(x_f32, w_f16, y_f32, M, N, K);
     }
@@ -912,7 +1112,9 @@ int hexrex_v81_linear_f32_f32_hvx(const float *x_f32, const float *w_f32, float 
                                   uint32_t K) {
     if (!x_f32 || !w_f32 || !y_f32 || M == 0u || N == 0u || K == 0u) return HEXREX_ERR_INVALID;
     dsp_linear_f32_job_t job = {x_f32, w_f32, y_f32, M, N, K};
-    hexrex_dsp_pool_parallel_for(g_active_hvx_pool, N, 16u, dsp_linear_f32_worker, &job);
+    /* Split the 16 attention gates across workers during verification. */
+    const uint32_t grain = N == 16u && K == 2048u && M >= 4u ? 2u : 16u;
+    hexrex_dsp_pool_parallel_for(g_active_hvx_pool, N, grain, dsp_linear_f32_worker, &job);
     return HEXREX_OK;
 }
 
@@ -946,17 +1148,29 @@ int hexrex_v81_moe_vtcm_fused_expert_f32(const hexrex_vtcm_t *vtcm, const float 
  *            + optional per-head sigmoid output gate (LFM3)
  * ============================================================================ */
 static inline void dsp_apply_rope_precomp(float *restrict v, const float *restrict rc, const float *restrict rs,
-                                          uint32_t head_dim, int interleaved) {
+                                          uint32_t head_dim, int interleaved, uint32_t active) {
     const uint32_t half = head_dim >> 1;
-    if (interleaved) {
-        for (uint32_t i = 0u; i < half; ++i) {
+    if (interleaved && head_dim == 128u && active == 64u) {
+#pragma unroll
+        for (uint32_t i = 0; i < 64u; i += 32u) {
+            HVX_Vector c = hexrex_vloadu(rc + i), s = hexrex_vloadu(rs + i);
+            HVX_VectorPair p = Q6_W_vdeal_VVR(hexrex_vloadu(v + 2u * i + 32u), hexrex_vloadu(v + 2u * i), -4);
+            HVX_Vector a = Q6_V_lo_W(p), b = Q6_V_hi_W(p);
+            HVX_Vector x = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a, c), Q6_Vsf_vmpy_VsfVsf(b, s));
+            HVX_Vector y = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(b, c), Q6_Vsf_vmpy_VsfVsf(a, s));
+            p = Q6_W_vshuff_VVR(y, x, -4);
+            hexrex_vstoreu(v + 2u * i, Q6_V_lo_W(p));
+            hexrex_vstoreu(v + 2u * i + 32u, Q6_V_hi_W(p));
+        }
+    } else if (interleaved) {
+        for (uint32_t i = 0u; i < active; ++i) {
             float x0 = v[2u * i + 0u];
             float x1 = v[2u * i + 1u];
             v[2u * i + 0u] = x0 * rc[i] - x1 * rs[i];
             v[2u * i + 1u] = x1 * rc[i] + x0 * rs[i];
         }
     } else {
-        for (uint32_t i = 0u; i < half; ++i) {
+        for (uint32_t i = 0u; i < active; ++i) {
             float x0 = v[i];
             float x1 = v[i + half];
             v[i] = x0 * rc[i] - x1 * rs[i];
@@ -978,17 +1192,89 @@ typedef struct {
     uint32_t flags;
 } dsp_gqa_job_t;
 
-static void dsp_gqa_head_worker(uint32_t idx_start, uint32_t idx_end, void *arg) {
+/* Same Cody-Waite reduction as hexrex_dsp_expf, specialized for
+ * x = logit - max_logit <= 0. Attention uses the full range, top-k LSE uses its -20 cutoff. */
+static inline HVX_Vector hvx_exp_neg(HVX_Vector x, float cutoff) {
+    HVX_VectorPred keep = Q6_Q_vcmp_gt_VsfVsf(x, hexrex_hvx_splat_f32(cutoff));
+    x = Q6_V_vmux_QVV(keep, x, Q6_V_vzero());
+    HVX_Vector k = Q6_Vw_equals_Vsf(
+        Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x, hexrex_hvx_splat_f32(1.44269504f)), hexrex_hvx_splat_f32(0.5f)));
+    HVX_Vector f = Q6_Vsf_equals_Vw(k);
+    HVX_Vector r = Q6_Vsf_vsub_VsfVsf(x, Q6_Vsf_vmpy_VsfVsf(f, hexrex_hvx_splat_f32(0.693359375f)));
+    r = Q6_Vsf_vadd_VsfVsf(r, Q6_Vsf_vmpy_VsfVsf(f, hexrex_hvx_splat_f32(2.12194440e-4f)));
+    HVX_Vector p = hexrex_hvx_splat_f32(0.0083333338f);
+    p = Q6_Vsf_vadd_VsfVsf(hexrex_hvx_splat_f32(0.041666668f), Q6_Vsf_vmpy_VsfVsf(p, r));
+    p = Q6_Vsf_vadd_VsfVsf(hexrex_hvx_splat_f32(0.16666667f), Q6_Vsf_vmpy_VsfVsf(p, r));
+    p = Q6_Vsf_vadd_VsfVsf(hexrex_hvx_splat_f32(0.5f), Q6_Vsf_vmpy_VsfVsf(p, r));
+    p = Q6_Vsf_vadd_VsfVsf(hexrex_hvx_splat_f32(1.0f), Q6_Vsf_vmpy_VsfVsf(p, r));
+    p = Q6_Vsf_vadd_VsfVsf(hexrex_hvx_splat_f32(1.0f), Q6_Vsf_vmpy_VsfVsf(p, r));
+    HVX_Vector scale = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(k, Q6_V_vsplat_R(127)), 23);
+    return Q6_V_vmux_QVV(keep, Q6_Vsf_vmpy_VsfVsf(p, scale), Q6_V_vzero());
+}
+
+/* The online maximum guarantees x <= 0. Process independent entries
+ * together while retaining scalar FMA rounding on the target. */
+static __attribute__((noinline)) void target_weights(float *x, uint32_t n) {
+#pragma unroll 4
+    for (uint32_t i = 0; i < n; ++i) {
+        float raw = x[i];
+        float v = raw > -87.0f ? raw : 0.0f;
+        float z = v * 1.4426950408889634f;
+        float e = hexrex_dsp_exp_reduced(v, (int32_t)(z - 0.5f));
+        x[i] = raw > -87.0f ? e : 0.0f;
+    }
+}
+
+/* Reduce eight independent dot products in the same 64/32/16/8/4-byte
+ * order as hexrex_hvx_reduce_sum_sf_inline. Each deal halves the number
+ * of live vectors without changing the addition order within a row. */
+static inline HVX_Vector fold8_pair_reduce(HVX_Vector a, HVX_Vector b, int step) {
+    HVX_VectorPair v = Q6_W_vdeal_VVR(b, a, step);
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(v), Q6_V_hi_W(v)));
+}
+
+static inline void fold8_dots(float *out, const float *q, const uint16_t *k, uint32_t stride, float scale) {
+    HVX_Vector dot[8] = {0};
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        HVX_Vector q0 = hexrex_vloadu(q + 64 * t), q1 = hexrex_vloadu(q + 64 * t + 32);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            HVX_Vector f = hexrex_vloadu(k + stride * i + 64 * t);
+            HVX_VectorPair v = Q6_Wqf32_vmpy_VhfVhf(f, Q6_V_vsplat_R(0x3c003c00));
+            HVX_VectorPair seq =
+                Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(v)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(v)), -4);
+            HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(seq), q0);
+            HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(seq), q1);
+            dot[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p0, dot[i]));
+            dot[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p1, dot[i]));
+        }
+    }
+    HVX_Vector a = fold8_pair_reduce(dot[0], dot[1], -64);
+    HVX_Vector b = fold8_pair_reduce(dot[2], dot[3], -64);
+    HVX_Vector c = fold8_pair_reduce(dot[4], dot[5], -64);
+    HVX_Vector d = fold8_pair_reduce(dot[6], dot[7], -64);
+    HVX_Vector sum = fold8_pair_reduce(fold8_pair_reduce(a, b, -32), fold8_pair_reduce(c, d, -32), -16);
+    sum = hexrex_hvx_vadd_sf_ror(sum, 8);
+    sum = hexrex_hvx_vadd_sf_ror(sum, 4);
+    float tmp[32] __attribute__((aligned(128)));
+    *(HVX_Vector *)tmp = sum;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) out[i] = tmp[4 * i] * scale;
+}
+
+static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_start, uint32_t idx_end, void *arg,
+                                                                int fold8) {
     const dsp_gqa_job_t *j = (const dsp_gqa_job_t *)arg;
     const hexrex_gqa_desc_t *desc = j->desc;
     const uint32_t H = desc->num_heads;
     const uint32_t KVH = desc->num_kv_heads;
-    const uint32_t D = desc->head_dim;
+    const uint32_t D = fold8 ? 128u : desc->head_dim;
     const uint32_t gqa = H / KVH;
     const uint32_t q_dim = H * D;
     const uint32_t kv_dim = KVH * D;
     const int tree_mode = (j->flags & HEXREX_FLAG_TREE_VERIFY) != 0u;
-    const int kv_f32 = (j->flags & HEXREX_FLAG_KV_F32) != 0u;
+    const int kv_f32 = !fold8 && (j->flags & HEXREX_FLAG_KV_F32) != 0u;
     const int bidir = (j->flags & HEXREX_FLAG_ATTN_BIDIR) != 0u;
     const int has_gate = (j->flags & HEXREX_FLAG_ATTN_HAS_GATE) != 0u;
     const float attn_scale = desc->attn_scale;
@@ -1008,7 +1294,9 @@ static void dsp_gqa_head_worker(uint32_t idx_start, uint32_t idx_end, void *arg)
         const uint32_t min_pos =
             (desc->sliding_win > 0u && pos_r >= desc->sliding_win) ? (pos_r - (desc->sliding_win - 1u)) : 0u;
         const float *qh = j->q_all + (size_t)r * q_dim + (size_t)h * D;
-        float *oh = j->out_all + (size_t)r * q_dim + (size_t)h * D;
+        float local[128] __attribute__((aligned(128)));
+        float *dst = j->out_all + (size_t)r * q_dim + (size_t)h * D;
+        float *oh = fold8 ? local : dst;
         const float gate = has_gate ? (1.0f / (1.0f + hexrex_dsp_expf(-j->gate_all[(size_t)r * H + h]))) : 1.0f;
 
         float max_s = -1e30f;
@@ -1016,7 +1304,51 @@ static void dsp_gqa_head_worker(uint32_t idx_start, uint32_t idx_end, void *arg)
         uint32_t n_seen = 0u;
         memset(oh, 0, (size_t)D * sizeof(float));
 
-        if (!tree_mode) {
+        /* Keep the 128-channel output in aligned scratch and separate
+         * independent dot products from the serial online softmax. */
+        if (fold8) {
+            uint32_t stop = tree_mode ? j->cur_pos : (bidir ? j->pos0 + j->M : pos_r + 1u);
+            for (uint32_t p = min_pos; p < stop; p += 32u) {
+                uint32_t n = stop - p < 32u ? stop - p : 32u;
+                const uint16_t *key = kc16 + (size_t)p * kv_dim + kvh * 128u;
+                const uint16_t *val = vc16 + (size_t)p * kv_dim + kvh * 128u;
+                float scores[32] __attribute__((aligned(128))) = {0};
+                uint32_t h0 = 0u;
+                for (; h0 + 8u <= n; h0 += 8u) fold8_dots(scores + h0, qh, key + h0 * kv_dim, kv_dim, attn_scale);
+                for (uint32_t i = h0; i < n; ++i)
+                    scores[i] = hexrex_hvx_dot_f32_f16(qh, key + i * kv_dim, 128u) * attn_scale;
+                /* Save the online rescale decisions before batching the exponentials.
+                 * Apply the weights in their original order. */
+                uint32_t rescale = 0u;
+                for (uint32_t i = 0; i < n; ++i) {
+                    float s = scores[i];
+                    if (s > max_s) {
+                        rescale |= 1u << i;
+                        scores[i] = max_s - s;
+                        max_s = s;
+                    } else {
+                        scores[i] = s - max_s;
+                    }
+                }
+                if (bidir)
+                    *(HVX_Vector *)scores = hvx_exp_neg(*(HVX_Vector *)scores, -87.0f);
+                else
+                    target_weights(scores, n);
+                for (uint32_t i = 0; i < n; ++i) {
+                    float w = scores[i];
+                    if (rescale & (1u << i)) {
+                        sum_e = sum_e * w + 1.0f;
+                        hexrex_hvx_scale_f32(oh, w, 128u);
+                        w = 1.0f;
+                    } else {
+                        sum_e += w;
+                    }
+                    hexrex_hvx_axpy_f32_f16(oh, w, val + i * kv_dim, 128u);
+                }
+                n_seen += n;
+            }
+        }
+        if (!tree_mode && !fold8) {
             const uint32_t end_p = bidir ? (j->pos0 + j->M) : (pos_r + 1u);
             for (uint32_t p = min_pos; p < end_p; ++p) {
                 float dot;
@@ -1055,7 +1387,7 @@ static void dsp_gqa_head_worker(uint32_t idx_start, uint32_t idx_end, void *arg)
                 }
                 n_seen++;
             }
-        } else {
+        } else if (tree_mode) {
             int32_t anc_nodes[64];
             uint32_t num_anc = 0u;
             int32_t cur = (int32_t)r;
@@ -1069,7 +1401,7 @@ static void dsp_gqa_head_worker(uint32_t idx_start, uint32_t idx_end, void *arg)
                 anc_nodes[num_anc - 1u - a] = tmp;
             }
             const uint32_t c_start = (min_pos < j->cur_pos) ? min_pos : j->cur_pos;
-            const uint32_t c_cnt = j->cur_pos - c_start;
+            const uint32_t c_cnt = fold8 ? 0u : j->cur_pos - c_start;
             const uint32_t total_k = c_cnt + num_anc;
             for (uint32_t ki = 0u; ki < total_k; ++ki) {
                 const uint16_t *kp = (ki < c_cnt) ? (kc16 + (size_t)(c_start + ki) * kv_dim + (size_t)kvh * D)
@@ -1098,7 +1430,16 @@ static void dsp_gqa_head_worker(uint32_t idx_start, uint32_t idx_end, void *arg)
         if (sum_e > 0.0f) {
             hexrex_hvx_scale_f32(oh, gate / sum_e, D);
         }
+        if (fold8) memcpy(dst, oh, sizeof(local));
     }
+}
+
+static void dsp_gqa_head_worker(uint32_t begin, uint32_t end, void *arg) {
+    const dsp_gqa_job_t *j = arg;
+    if (j->desc->head_dim == 128u && !(j->flags & HEXREX_FLAG_KV_F32))
+        dsp_gqa_heads(begin, end, arg, 1);
+    else
+        dsp_gqa_heads(begin, end, arg, 0);
 }
 
 /* Parallel Stage 1 worker for GQA: per-row or per-head Q/K RMSNorm + RoPE + KV write */
@@ -1132,11 +1473,14 @@ static void dsp_gqa_prep_row_worker(uint32_t r_start, uint32_t r_end, void *arg)
     const int kv_f32 = (j->flags & HEXREX_FLAG_KV_F32) != 0u;
     const int interleaved = (j->flags & HEXREX_FLAG_ROPE_INTERLEAVED) != 0u;
     const int kv_only = (j->flags & HEXREX_FLAG_ATTN_KV_ONLY) != 0u;
-    float rc[128], rs[128];
+    float rc[128] __attribute__((aligned(128))), rs[128] __attribute__((aligned(128)));
+    /* Full-attention LFM3 layers leave the upper frequency pairs unchanged. */
+    uint32_t active = half;
+    while (active && j->inv_freq[active - 1u] == 0.0f) --active;
 
     for (uint32_t r = r_start; r < r_end; ++r) {
         const uint32_t pos = tree_mode ? j->tmeta->pos_ids[r] : (j->pos0 + r);
-        for (uint32_t i = 0u; i < half; ++i) {
+        for (uint32_t i = 0u; i < active; ++i) {
             const float f = j->inv_freq[i];
             if (f == 0.0f) {
                 rc[i] = 1.0f;
@@ -1150,7 +1494,7 @@ static void dsp_gqa_prep_row_worker(uint32_t r_start, uint32_t r_end, void *arg)
             for (uint32_t h = 0u; h < H; ++h) {
                 float *qh = qr + (size_t)h * D;
                 hexrex_hvx_rmsnorm_f32(qh, qh, j->q_norm_w, D, desc->norm_eps);
-                dsp_apply_rope_precomp(qh, rc, rs, D, interleaved);
+                dsp_apply_rope_precomp(qh, rc, rs, D, interleaved, active);
             }
         }
         float *kr = j->k_all + (size_t)r * kv_dim;
@@ -1159,7 +1503,7 @@ static void dsp_gqa_prep_row_worker(uint32_t r_start, uint32_t r_end, void *arg)
             float *kh = kr + (size_t)kvh * D;
             const float *vh = vr + (size_t)kvh * D;
             hexrex_hvx_rmsnorm_f32(kh, kh, j->k_norm_w, D, desc->norm_eps);
-            dsp_apply_rope_precomp(kh, rc, rs, D, interleaved);
+            dsp_apply_rope_precomp(kh, rc, rs, D, interleaved, active);
             if (kv_f32) {
                 float *kd = (float *)(j->a_base + desc->k_cache_off) + (size_t)pos * kv_dim + (size_t)kvh * D;
                 float *vd = (float *)(j->a_base + desc->v_cache_off) + (size_t)pos * kv_dim + (size_t)kvh * D;
@@ -1195,13 +1539,13 @@ static void dsp_gqa_prep_m1_worker(uint32_t h_start, uint32_t h_end, void *arg) 
         if (idx < q_cnt) {
             float *qh = j->q_all + (size_t)idx * D;
             hexrex_hvx_rmsnorm_f32(qh, qh, j->q_norm_w, D, desc->norm_eps);
-            dsp_apply_rope_precomp(qh, j->rc_m1, j->rs_m1, D, interleaved);
+            dsp_apply_rope_precomp(qh, j->rc_m1, j->rs_m1, D, interleaved, D / 2u);
         } else {
             const uint32_t kvh = idx - q_cnt;
             float *kh = j->k_all + (size_t)kvh * D;
             const float *vh = j->v_all + (size_t)kvh * D;
             hexrex_hvx_rmsnorm_f32(kh, kh, j->k_norm_w, D, desc->norm_eps);
-            dsp_apply_rope_precomp(kh, j->rc_m1, j->rs_m1, D, interleaved);
+            dsp_apply_rope_precomp(kh, j->rc_m1, j->rs_m1, D, interleaved, D / 2u);
             if (kv_f32) {
                 float *kd = (float *)(j->a_base + desc->k_cache_off) + (size_t)pos * kv_dim + (size_t)kvh * D;
                 float *vd = (float *)(j->a_base + desc->v_cache_off) + (size_t)pos * kv_dim + (size_t)kvh * D;
@@ -1887,7 +2231,8 @@ int hexrex_v81_moe_batch_hmx(const hexrex_vtcm_t *vtcm, const hexrex_moe_batch_d
  * NPU-Resident Fused LM Head + Top-K / Top-64 / Exact Streaming LSE (HEXREX_OP_LM_HEAD_TOPK_HVX)
  *   - Supports F16 (default), HX4_V81, HX2_V81, and F32 weights
  *   - TOPK_ONLY: 0 bytes of [M, V] logits ever written to LPDDR!
- *       * M < 8 or non-HMX: 6x HVX parallel disjoint vocab slices + 6-way merge
+ *       * Fold8 128k x 2048: HMX + parallel VTCM slab reduction.
+ *       * Other M < 8 or non-HMX: 6x HVX parallel disjoint vocab slices + 6-way merge
  *       * M >= 8 with HMX:  32-row HMX tiles + parallel HVX unpack + HVX vmax pre-filter!
  *   - HEXREX_FLAG_LM_TOPK64: outputs hexrex_topk64_row_t[M] (512B/row, K<=64)
  *   - HEXREX_FLAG_LM_OUT_LSE: streams exact log-sum-exp lse[m] into (float *)d_out!
@@ -2189,6 +2534,97 @@ static void lm_head_topk_hvx_rows(const hexrex_vtcm_t *vtcm, const float *x_f32,
     }
 }
 
+/* Size a single slab to fit 2 MiB of VTCM. With 16 rows we can
+ * reduce 32,768 logits per row before synchronizing the HVX workers.
+ * The last slab may be as small as one 32-token block. */
+#define LM_SLAB 8192u
+_Static_assert(LM_SLAB * 64u * sizeof(float) <= VTCM_SIZE_MOE, "LM slab exceeds VTCM scratch");
+typedef struct {
+    uint32_t stride;
+    const float *rows;
+    void *out;
+    dsp_lse_acc_t *lse;
+    uint32_t first, width, k;
+    int wide;
+} lm_slab_job_t;
+
+static void lm_slab_reduce(uint32_t begin, uint32_t end, void *arg) {
+    const lm_slab_job_t *j = arg;
+    for (uint32_t m = begin; m < end; ++m) {
+        int32_t *ids;
+        float *vals;
+        topk_row_ptrs(j->out, m, j->wide, &ids, &vals);
+        const float *row = j->rows + m * j->stride;
+        /* Greedy verification. Reduce the slab once, preserving the lowest
+         * token ID on ties both across lanes and across earlier slabs. */
+        if (j->k == 1u && !j->lse) {
+            HVX_Vector best = hexrex_hvx_splat_f32(vals[0]);
+            HVX_Vector offset = Q6_V_vzero();
+            for (uint32_t v = 0; v < j->width; v += 32u) {
+                HVX_Vector x = *(const HVX_Vector *)(row + v);
+                HVX_VectorPred take = Q6_Q_vcmp_gt_VsfVsf(x, best);
+                best = Q6_V_vmux_QVV(take, x, best);
+                offset = Q6_V_vmux_QVV(take, Q6_V_vsplat_R(v), offset);
+            }
+            float max = hexrex_hvx_reduce_max_sf_inline(best);
+            if (max > vals[0]) {
+                union {
+                    HVX_Vector v;
+                    uint32_t u[32];
+                    float f[32];
+                } values = {best}, indices = {offset};
+                uint32_t id = j->width;
+                for (uint32_t i = 0; i < 32u; ++i)
+                    if (values.f[i] == max && indices.u[i] + i < id) id = indices.u[i] + i;
+                vals[0] = max;
+                ids[0] = j->first + id;
+            }
+            continue;
+        }
+        for (uint32_t v = 0; v < j->width; v += 32u) {
+            HVX_Vector x = *(const HVX_Vector *)(row + v);
+            if (hexrex_hvx_reduce_max_sf_inline(x) > vals[j->k - 1u]) {
+                for (uint32_t i = v; i < v + 32u; ++i) topk_buf_insert(ids, vals, j->k, j->first + i, row[i]);
+            }
+        }
+        if (j->lse) {
+            dsp_lse_acc_t *a = j->lse + m;
+            HVX_Vector sum = Q6_V_vzero();
+            const HVX_Vector max = hexrex_hvx_splat_f32(vals[0]);
+            for (uint32_t i = 0; i < j->width; i += 32u) {
+                HVX_Vector x = Q6_Vsf_vsub_VsfVsf(*(const HVX_Vector *)(row + i), max);
+                sum = Q6_Vsf_vadd_VsfVsf(sum, hvx_exp_neg(x, -20.0f));
+            }
+            dsp_lse_acc_t part = {vals[0], hexrex_hvx_reduce_sum_sf_inline(sum)};
+            dsp_lse_merge(a, &part);
+        }
+    }
+}
+
+static void lm_fold8(const hexrex_vtcm_t *vtcm, const float *x, const void *w, void *out, float *lse, uint32_t M,
+                     uint32_t vocab, uint32_t k, int wide, int hx4) {
+    float *slab = (float *)hexrex_vtcm_moe_ptr(vtcm);
+    const uint32_t stride = M <= 16u ? 4u * LM_SLAB : M <= 32u ? 2u * LM_SLAB : LM_SLAB;
+    dsp_lse_acc_t acc[64];
+    for (uint32_t m = 0; m < M; ++m) {
+        int32_t *ids;
+        float *vals;
+        topk_row_ptrs(out, m, wide, &ids, &vals);
+        topk_buf_init(ids, vals, wide ? HEXREX_LM_TOPK64_MAX : HEXREX_LM_TOPK_MAX);
+        dsp_lse_init(&acc[m]);
+    }
+    for (uint32_t n = 0; n < vocab; n += stride) {
+        const uint32_t width = vocab - n < stride ? vocab - n : stride;
+        const void *p = (const uint8_t *)w + n * (hx4 ? 2u * HX4_TILE_BYTES : 4096u);
+        fold8_product(vtcm, n == 0u ? x : NULL, p, slab, M, width, stride, 64u, hx4, 1);
+        lm_slab_job_t job = {stride, slab, out, lse ? acc : NULL, n, width, k, wide};
+        hexrex_dsp_pool_parallel_for(g_active_hvx_pool, M, 1u, lm_slab_reduce, &job);
+    }
+    if (lse) {
+        for (uint32_t m = 0; m < M; ++m) lse[m] = dsp_lse_finalize(&acc[m]);
+    }
+}
+
 int hexrex_v81_lm_head_topk_hvx(const hexrex_vtcm_t *vtcm, const float *x_f32, const void *w_ptr, void *c_out,
                                 void *d_out, uint32_t M, uint32_t V, uint32_t K, uint32_t k_top, uint32_t flags) {
     if (!x_f32 || !w_ptr || !c_out || M == 0u || V == 0u || K == 0u) return HEXREX_ERR_INVALID;
@@ -2207,6 +2643,12 @@ int hexrex_v81_lm_head_topk_hvx(const hexrex_vtcm_t *vtcm, const float *x_f32, c
 
     if (topk_only) {
         float *lse_out = want_lse ? (float *)d_out : NULL;
+        if (vtcm && vtcm->base && g_hmx_enabled && K == 2048u && V <= 128000u && (V & 31u) == 0u && M <= 64u &&
+            !w_hx2 && !w_f32) {
+            lm_fold8(vtcm, x_f32, w_ptr, c_out, lse_out, M, V, k_top, is_topk64, w_hx4);
+            return HEXREX_OK;
+        }
+
         /* HMX threshold raised to M >= 8u so small-M (1..7) uses 6x HVX parallel GEMV with 0 unpack overhead! */
         const int can_hmx = (vtcm && vtcm->base && g_hmx_enabled && M >= 8u && !w_f32 && (K & 31u) == 0u);
         if (!can_hmx) {

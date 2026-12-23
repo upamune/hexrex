@@ -301,6 +301,20 @@ static int test_bound_arena_fused_batch(void) {
         if (d > max_cs_diff) max_cs_diff = d;
     }
 
+    /* A new prompt after the batch must not read its Conv-7 history.
+     * Keep C=1 so stale history would also reach the first output. */
+    float *bcx = (float *)slab_ptr(a_buf, a_bcx);
+    memset(bcx, 0, 3u * H * sizeof(float));
+    for (uint32_t i = 0; i < H; ++i) bcx[H + i] = 1.0f;
+    hexrex_cmd_t reset = cmds[2];
+    reset.m = 1u;
+    reset.flags = HEXREX_FLAG_RESET_CONV7;
+    int reset_rc = hexrex_sess_ring_exec_batch(sess, &reset, NULL, 1u);
+    int reset_ok = reset_rc == HEXREX_OK;
+    const float *y = (const float *)slab_cptr(a_buf, a_norm);
+    for (uint32_t i = 0; i < H; ++i) reset_ok &= y[i] == 0.0f;
+    for (uint32_t i = 0; i < 6u * H; ++i) reset_ok &= got_cs[i] == 0.0f;
+
     hexrex_sess_unbind_ring(sess);
     hexrex_sess_free_shared(sess, a_buf, a_bytes);
     hexrex_sess_free_shared(sess, w_buf, w_bytes);
@@ -313,6 +327,11 @@ static int test_bound_arena_fused_batch(void) {
     }
     printf("[TEST_RING] Bound-arena 12-op fused Conv+SwiGLU batch: h_diff=%.7f cs_diff=%.7f — PASS!\n", max_h_diff,
            max_cs_diff);
+    if (!reset_ok) {
+        fprintf(stderr, "[FAIL] New sequence retained Conv-7 history (rc=%d)\n", reset_rc);
+        return 5;
+    }
+    printf("[TEST_RING] Conv-7 reset after a populated sequence — PASS!\n");
     return 0;
 }
 

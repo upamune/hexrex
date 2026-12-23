@@ -16,6 +16,9 @@
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "../include/hexrex_dflash2.h"
 
@@ -191,7 +194,164 @@ void dflash2_model_free(dflash2_model_t *dm) {
     memset(dm, 0, sizeof(*dm));
 }
 
-int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm, uint32_t max_seq) {
+/* Shortlist only the drafter. Verification and sampling still use all 128k
+ * target logits. The two selector codebooks provide an on-model salience
+ * heuristic, so no frequency file or training data is required. */
+#define DF2_BASE_ROWS   32768u
+#define DF2_PROMPT_ROWS 512u
+#define DF2_VOCAB_ROWS  (DF2_BASE_ROWS + DF2_PROMPT_ROWS)
+#define DF2_K_TILES     (DF2_HIDDEN / HX4_TILE_K)
+
+typedef struct {
+    float score;
+    uint32_t id;
+} df2_rank_t;
+
+typedef struct df2_vocab {
+    const lfm3_model_t *target;
+    uint64_t off;
+    uint8_t *packed;
+    uint32_t stride, rows, dirty_bytes;
+    uint32_t ids[DF2_VOCAB_ROWS];
+    uint8_t selected[LFM3_VOCAB / 8u];
+} df2_vocab_t;
+
+static float df2_norm(const uint16_t *p) {
+#if defined(__aarch64__)
+    float32x4_t lo = vdupq_n_f32(0), hi = lo;
+    for (unsigned i = 0; i < DF2_SEL_RANK; i += 8) {
+        float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(p + i));
+        float32x4_t a = vcvt_f32_f16(vget_low_f16(h)), b = vcvt_f32_f16(vget_high_f16(h));
+        lo = vfmaq_f32(lo, a, a);
+        hi = vfmaq_f32(hi, b, b);
+    }
+    return sqrtf(vaddvq_f32(vaddq_f32(lo, hi)));
+#else
+    float sum = 0.0f;
+    for (unsigned i = 0; i < DF2_SEL_RANK; ++i) {
+        float f = hexrex_fp16_to_f32(p[i]);
+        sum += f * f;
+    }
+    return sqrtf(sum);
+#endif
+}
+
+typedef struct {
+    const uint16_t *pred, *succ;
+    df2_rank_t *rank;
+} df2_rank_job_t;
+
+static void df2_score_rows(uint32_t start, uint32_t end, void *arg) {
+    df2_rank_job_t *job = arg;
+    for (uint32_t id = start; id < end; ++id) {
+        size_t i = (size_t)id * DF2_SEL_RANK;
+        float x = df2_norm(job->pred + i) + df2_norm(job->succ + i);
+        /* LFM3 added tokens, including MASK, role tags and EOS. */
+        if (id >= DF2_MASK_TOKEN && id <= 125032u) x = INFINITY;
+        job->rank[id] = (df2_rank_t){isnan(x) ? -INFINITY : x, id};
+    }
+}
+
+static int df2_cmp_rank(const void *a, const void *b) {
+    const df2_rank_t *x = a, *y = b;
+    if (x->score != y->score) return x->score > y->score ? -1 : 1;
+    return (x->id > y->id) - (x->id < y->id);
+}
+
+/* Each thread owns complete blocks of 32 output channels. Copy HX4
+ * nibbles and group scales verbatim, without de/requantization. */
+static void df2_pack_rows(uint32_t start, uint32_t end, void *arg) {
+    df2_vocab_t *v = arg;
+    const hxr_tensor_t *embed = &v->target->embed_tokens;
+    if (embed->desc->dtype == HXR_DTYPE_F16) {
+        const uint8_t *src = embed->data;
+        for (uint32_t i = start * HX4_TILE_N; i < end * HX4_TILE_N; ++i)
+            memcpy(v->packed + i * v->stride, src + v->ids[i] * v->stride, v->stride);
+        return;
+    }
+    const hx4_v81_tile_t *src = embed->data;
+    for (uint32_t block = start; block < end; ++block) {
+        hx4_v81_tile_t *dst = (hx4_v81_tile_t *)v->packed + block * DF2_K_TILES;
+        for (uint32_t j = 0; j < HX4_TILE_N; ++j) {
+            uint32_t id = v->ids[block * HX4_TILE_N + j], col = id % HX4_TILE_N;
+            const hx4_v81_tile_t *in = src + id / HX4_TILE_N * DF2_K_TILES;
+            for (uint32_t k = 0; k < DF2_K_TILES; ++k) {
+                dst[k].scales[j] = in[k].scales[col];
+                for (uint32_t p = 0; p < HX4_TILE_NIBBLES_B; p += HX4_TILE_N) dst[k].qs[p + j] = in[k].qs[p + col];
+            }
+        }
+    }
+}
+
+static bool df2_matrix_ok(const hxr_tensor_t *t, uint32_t dtype, uint32_t width, uint32_t stride) {
+    return t->data && t->desc && t->desc->dtype == dtype && t->desc->ndim == 2u && t->desc->shape[0] == LFM3_VOCAB &&
+           t->desc->shape[1] == width && t->desc->nbytes == (uint64_t)LFM3_VOCAB * stride;
+}
+
+static void df2_try_vocab(dflash2_state_t *ds, const dflash2_model_t *dm, const lfm3_model_t *tm) {
+    if (!tm || tm->dsp != dm->dsp || !tm->weights_ring_ready || !dm->all_layers_ring_ready ||
+        !hexrex_sess_is_cdsp(dm->dsp) || getenv("HEXREX_FULL_DRAFT") ||
+        !df2_matrix_ok(&dm->sel_pred_cb, HXR_DTYPE_F16, DF2_SEL_RANK, 2u * DF2_SEL_RANK) ||
+        !df2_matrix_ok(&dm->sel_succ_cb, HXR_DTYPE_F16, DF2_SEL_RANK, 2u * DF2_SEL_RANK))
+        return;
+    uint32_t stride = DF2_K_TILES * HX4_TILE_BYTES / HX4_TILE_N;
+    if (!df2_matrix_ok(&tm->embed_tokens, HXR_DTYPE_HX4_V81, DF2_HIDDEN, stride)) {
+        stride = DF2_HIDDEN * 2u;
+        if (!df2_matrix_ok(&tm->embed_tokens, HXR_DTYPE_F16, DF2_HIDDEN, stride)) return;
+    }
+
+    df2_vocab_t *v = calloc(1, sizeof(*v));
+    df2_rank_t *rank = malloc(LFM3_VOCAB * sizeof(*rank));
+    size_t total = ds->acts_bytes + (size_t)DF2_VOCAB_ROWS * stride;
+    if (v && rank) ds->acts_arena = hexrex_sess_alloc_shared(dm->dsp, total, &ds->acts_fd);
+    if (!ds->acts_arena) {
+        free(v);
+        free(rank);
+        return;
+    }
+    df2_rank_job_t job = {dm->sel_pred_cb.data, dm->sel_succ_cb.data, rank};
+    hexrex_parallel_for(LFM3_VOCAB, df2_score_rows, &job);
+    qsort(rank, LFM3_VOCAB, sizeof(*rank), df2_cmp_rank);
+    for (uint32_t i = 0; i < DF2_BASE_ROWS; ++i) {
+        uint32_t id = rank[i].id;
+        v->selected[id / 8u] |= 1u << (id % 8u);
+    }
+    free(rank);
+    for (uint32_t id = 0; id < LFM3_VOCAB; ++id)
+        if (v->selected[id / 8u] & (1u << (id % 8u))) v->ids[v->rows++] = id;
+    v->target = tm;
+    v->off = ds->acts_bytes;
+    v->packed = ds->acts_arena + v->off;
+    v->stride = stride;
+    hexrex_parallel_for(DF2_BASE_ROWS / HX4_TILE_N, df2_pack_rows, v);
+    ds->acts_bytes = total;
+    ds->vocab = v;
+    fprintf(stderr, "[DFlash2] draft vocab=%u + prompt, target vocab=%u\n", v->rows, LFM3_VOCAB);
+}
+
+/* Use the complete current input, even on an exact server prefix hit.
+ * Only the suffix beyond the static rows needs repacking and invalidation. */
+void dflash2_prepare_vocab(dflash2_state_t *ds, const int32_t *prompt, uint32_t n) {
+    df2_vocab_t *v = ds ? ds->vocab : NULL;
+    if (!v) return;
+    uint8_t seen[sizeof(v->selected)];
+    memcpy(seen, v->selected, sizeof(seen));
+    v->rows = DF2_BASE_ROWS;
+    while (prompt && n && v->rows < DF2_VOCAB_ROWS) {
+        uint32_t id = (uint32_t)prompt[--n];
+        if (id >= LFM3_VOCAB || (seen[id / 8u] & (1u << (id % 8u)))) continue;
+        seen[id / 8u] |= 1u << (id % 8u);
+        v->ids[v->rows++] = id;
+    }
+    for (uint32_t id = 0; v->rows % HX4_TILE_N; ++id) {
+        if (!(seen[id / 8u] & (1u << (id % 8u)))) v->ids[v->rows++] = id;
+    }
+    df2_pack_rows(DF2_BASE_ROWS / HX4_TILE_N, v->rows / HX4_TILE_N, v);
+    v->dirty_bytes = ds->needs_full_inval ? 0u : (v->rows - DF2_BASE_ROWS) * v->stride;
+}
+
+int dflash2_state_alloc_for_pair(dflash2_state_t *ds, const dflash2_model_t *dm, const lfm3_model_t *tm,
+                                 uint32_t max_seq) {
     if (!ds || max_seq == 0u) return HEXREX_ERR_INVALID;
     memset(ds, 0, sizeof(*ds));
     ds->max_seq = max_seq;
@@ -252,9 +412,10 @@ int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm
     ds->acts_bytes = (size_t)cur;
 
     if (dm && dm->dsp && dm->weights_ring_ready) {
-        ds->acts_arena = (uint8_t *)hexrex_sess_alloc_shared(dm->dsp, ds->acts_bytes, &ds->acts_fd);
+        df2_try_vocab(ds, dm, tm);
+        if (!ds->acts_arena) ds->acts_arena = hexrex_sess_alloc_shared(dm->dsp, ds->acts_bytes, &ds->acts_fd);
         if (ds->acts_arena) {
-            memset(ds->acts_arena, 0, ds->acts_bytes);
+            memset(ds->acts_arena, 0, (size_t)cur);
             ds->acts_sess = dm->dsp;
         }
     }
@@ -342,6 +503,10 @@ oom:
     return HEXREX_ERR_NOMEM;
 }
 
+int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm, uint32_t max_seq) {
+    return dflash2_state_alloc_for_pair(ds, dm, NULL, max_seq);
+}
+
 int dflash2_state_alloc(dflash2_state_t *ds, uint32_t max_seq) {
     return dflash2_state_alloc_for_model(ds, NULL, max_seq);
 }
@@ -349,6 +514,11 @@ int dflash2_state_alloc(dflash2_state_t *ds, uint32_t max_seq) {
 void dflash2_state_reset(dflash2_state_t *ds) {
     if (!ds) return;
     ds->ctx_len = 0u;
+    ds->last_tree_nodes = 0u;
+    if (ds->vocab) {
+        ds->vocab->rows = DF2_BASE_ROWS;
+        ds->vocab->dirty_bytes = 0u;
+    }
     ds->needs_full_inval = true;
 }
 
@@ -362,6 +532,7 @@ void dflash2_state_free(dflash2_state_t *ds) {
     if (ds->dsp_ring_active && ds->acts_sess) {
         hexrex_sess_unbind_arena(ds->acts_sess, DF2_DSP_ARENA_SLOT);
     }
+    free(ds->vocab);
     free(ds->buf_dlogits);
     free(ds->buf_vlogits);
     free(ds->run_hist);
@@ -558,10 +729,10 @@ int dflash2_prefill_and_prime(const lfm3_model_t *tm, lfm3_state_t *ts, const df
     return HEXREX_OK;
 }
 
-void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
-                                     const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
-                                     const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK],
-                                     dflash2_tree_t *out_tree) {
+static void build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
+                       const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                       const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree,
+                       bool adaptive) {
     if (num_nodes < 1u) num_nodes = 1u;
     if (num_nodes > DF2_MAX_TREE_NODES) num_nodes = DF2_MAX_TREE_NODES;
 
@@ -582,6 +753,11 @@ void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, ui
     }
 
     uint32_t active_limit = DF2_SEL_TOPK;
+    /* Expected accepted tokens include the guaranteed bonus. The Fold8
+     * full-HX4 timing model uses 27.25 ms fixed per cycle, 0.39 ms per
+     * draft node and 0.08 ms extra past 16 rows (including the anchor).
+     * Scores arrive in descending order and marginal cost never falls. */
+    float expected = 1.0f;
     for (uint32_t n = 1u; n <= num_nodes; ++n) {
         float best_v = -INFINITY;
         int best_s = -1;
@@ -591,6 +767,18 @@ void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, ui
                 best_v = v;
                 best_s = (int)s;
             }
+        }
+        if (adaptive) {
+            const float next = expf(best_v);
+            const float prev = (float)(n - 1u);
+            const float cost = 27.25f + 0.39f * prev + 0.08f * fmaxf(0.0f, prev - 15.0f);
+            const float extra = n > 15u ? 0.47f : 0.39f;
+            /* Keep a minimum of six rows for the six HVX lanes if available. */
+            if (n > 5u && next * cost < expected * extra) {
+                out_tree->num_rows = n;
+                return;
+            }
+            expected += next;
         }
         uint32_t pa = 0u, pc = 0u;
         if (best_s >= 0) {
@@ -615,6 +803,20 @@ void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, ui
             active_limit = (n + 1u) * DF2_SEL_TOPK;
         }
     }
+}
+
+void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
+                                     const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                                     const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK],
+                                     dflash2_tree_t *out_tree) {
+    build_tree(anchor_tok, anchor_pos, num_nodes, cand, lpo, out_tree, false);
+}
+
+void dflash2_build_fold8_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t max_nodes,
+                              const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                              const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree) {
+    if (max_nodes > DF2_FOLD8_MAX_NODES) max_nodes = DF2_FOLD8_MAX_NODES;
+    build_tree(anchor_tok, anchor_pos, max_nodes, cand, lpo, out_tree, true);
 }
 
 /* Precompute interleaved RoPE cos/sin once per block position */
@@ -826,6 +1028,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
 
     /* 2A. Fast Path: All 5 bidirectional DFlash2 layers + final_norm + sel_hidden_proj + cross-slot NPU lm_head! */
     bool used_npu_topk = false;
+    df2_vocab_t *vocab = ds->vocab && ds->vocab->target == tm ? ds->vocab : NULL;
     if (ds->dsp_ring_active && dm->all_layers_ring_ready) {
         const uint32_t slot_f = HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, DF2_DSP_ARENA_SLOT);
         const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
@@ -933,6 +1136,11 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
             cmds[nc].b_va = df2_w_off(dm, lw->mlp_conv_base);
             cmds[nc].c_va = ds->off_h;
             cmds[nc].d_va = ds->off_kc;
+            /* Hand the residual buffer back to ARM for the next block's embeddings. */
+            if (l + 1u == DF2_NUM_LAYERS) {
+                cmds[nc].flags &= ~HEXREX_FLAG_SKIP_CACHE_FLUSH;
+                cmds[nc].sync_out_bytes = DF2_BLOCK * DF2_HIDDEN * (uint32_t)sizeof(float);
+            }
             nc++;
         }
 
@@ -953,17 +1161,25 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
         cmds[nc].sync_out_bytes = (DF2_BLOCK - 1u) * DF2_SEL_RANK * (uint32_t)sizeof(float);
         nc++;
 
-        /* Cross-slot NPU LM Head + Top-16 (Slot 1 acts -> Slot 0 shared embed_tokens -> Slot 1 buf_topk = 1,920 B!) */
+        /* Read the per-request draft head in slot 1 or the full target embedding in slot 0. */
         if (can_cross_slot_lm) {
+            if (vocab && vocab->dirty_bytes) {
+                cmds[nc++] = (hexrex_cmd_t){.opcode = HEXREX_OP_NOP,
+                                            .flags = slot_f | HEXREX_FLAG_SKIP_CACHE_FLUSH,
+                                            .a_va = vocab->off + DF2_BASE_ROWS * vocab->stride,
+                                            .sync_in_bytes = vocab->dirty_bytes};
+                vocab->dirty_bytes = 0u;
+            }
             memset(&cmds[nc], 0, sizeof(cmds[nc]));
             cmds[nc].opcode = HEXREX_OP_LM_HEAD_TOPK_HVX;
             cmds[nc].flags = HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, 0u) | HEXREX_FLAG_SKIP_CACHE_INVAL |
                              HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_LM_OUT_LSE | df2_lm_wgt_flag(&tm->embed_tokens);
             cmds[nc].m = DF2_BLOCK - 1u;
-            cmds[nc].n = LFM3_VOCAB;
+            if (vocab) cmds[nc].flags |= HEXREX_FLAG_WEIGHTS_IN_ACTS;
+            cmds[nc].n = vocab ? vocab->rows : LFM3_VOCAB;
             cmds[nc].k = DF2_HIDDEN;
             cmds[nc].a_va = ds->off_x;
-            cmds[nc].b_va = tm->embed_tokens.desc->offset;
+            cmds[nc].b_va = vocab ? vocab->off : tm->embed_tokens.desc->offset;
             cmds[nc].c_va = ds->off_topk;
             cmds[nc].d_va = ds->off_lse;
             cmds[nc].aux0 = DF2_SEL_TOPK;
@@ -1083,7 +1299,9 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
         for (uint32_t idx = 0u; idx < DF2_BLOCK - 1u; ++idx) {
             const uint32_t k = idx + 1u;
             for (uint32_t r = 0u; r < DF2_SEL_TOPK; ++r) {
-                cand[k][r] = (ds->buf_topk[idx].ids[r] >= 0) ? ds->buf_topk[idx].ids[r] : 0;
+                uint32_t id = (uint32_t)ds->buf_topk[idx].ids[r];
+                if (id >= (vocab ? vocab->rows : LFM3_VOCAB)) return HEXREX_ERR_INVALID;
+                cand[k][r] = (int32_t)(vocab ? vocab->ids[id] : id);
                 cu[k][r] = ds->buf_topk[idx].vals[r];
             }
             /* Exact candidate mass log P(Top-16) = log(sum_{r<16} exp(cu[r])) - lse_all (60 B from NPU!) */
@@ -1107,7 +1325,11 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
     hexrex_parallel_for(DF2_BLOCK - 1u, df2_lattice_worker, &ljob);
 
     /* 6. Selector Step 3 (df2_tree): Best-first draft tree expansion */
-    dflash2_build_tree_from_lattice(anchor_tok, c, tree_nodes, cand, lpo, out_tree);
+    if (ds->adaptive_tree)
+        dflash2_build_fold8_tree(anchor_tok, c, tree_nodes, cand, lpo, out_tree);
+    else
+        dflash2_build_tree_from_lattice(anchor_tok, c, tree_nodes, cand, lpo, out_tree);
+    ds->last_tree_nodes = out_tree->num_rows - 1u;
     return HEXREX_OK;
 }
 

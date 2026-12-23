@@ -403,6 +403,7 @@ static void *inference_worker_main(void *arg) {
 
             uint32_t cur = matched;
             const uint32_t n_prompt = (uint32_t)job->n_prompt;
+            if (ctx->use_draft) dflash2_prepare_vocab(&ctx->dstate, job->prompt_ids, n_prompt);
             if (job->cache_prompt && job->sys_prefix_toks > 0 && (uint32_t)job->sys_prefix_toks > cur &&
                 (uint32_t)job->sys_prefix_toks < n_prompt) {
                 uint32_t sys_len = (uint32_t)job->sys_prefix_toks;
@@ -2170,9 +2171,9 @@ static void handle_client(srv_ctx_t *ctx, int cfd) {
         int n = snprintf(buf, sizeof(buf),
                          "{\"status\":\"ok\",\"engine\":\"hexrex\",\"arch\":\"%s\","
                          "\"target\":\"Hexagon v81 / Fold8 Ultra\",\"model\":\"%s\","
-                         "\"dflash2\":%s,\"tree_nodes\":%d}",
+                         "\"dflash2\":%s,\"tree_nodes\":%d,\"adaptive_tree\":%s}",
                          ctx->is_qwen4 ? "qwen4" : "lfm3", ctx->model_id, ctx->use_draft ? "true" : "false",
-                         ctx->tree_nodes);
+                         ctx->tree_nodes, ctx->use_draft && ctx->dstate.adaptive_tree ? "true" : "false");
         send_http_response(cfd, "200 OK", "application/json", buf, (size_t)n);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
         char buf[384];
@@ -2244,6 +2245,7 @@ int main(int argc, char **argv) {
     const char *bind_host = "127.0.0.1";
     const char *custom_model_id = NULL;
     int port = 8080;
+    bool adaptive_tree = false;
     int tree_nodes = 33;
     int max_seq = 2048;
     int ram_budget_mb = 2048;
@@ -2266,6 +2268,8 @@ int main(int argc, char **argv) {
             bind_host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc)
             port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--adaptive-tree") == 0)
+            adaptive_tree = true;
         else if (strcmp(argv[i], "--tree-nodes") == 0 && i + 1 < argc)
             tree_nodes = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc)
@@ -2284,7 +2288,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "Usage: %s --model <lfm3_or_qwen4.hxr> --tokenizer <tokenizer.json> "
                 "[--draft <dflash2.hxr>] [--engram <table.hxen>] [--ram-budget-mb 2048] "
-                "[--tree-nodes 33] [--host 127.0.0.1] [--port 8080] [--threads 4] [--cpu]\n",
+                "[--tree-nodes 33] [--adaptive-tree] [--host 127.0.0.1] [--port 8080] [--threads 4] [--cpu]\n",
                 argv[0]);
         return 1;
     }
@@ -2307,6 +2311,7 @@ int main(int argc, char **argv) {
     srv_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.is_qwen4 = (arch == HXR_ARCH_QWEN4_35B_A3B);
+    if (adaptive_tree && tree_nodes > (int)DF2_FOLD8_MAX_NODES) tree_nodes = DF2_FOLD8_MAX_NODES;
     ctx.tree_nodes = tree_nodes;
     ctx.max_seq = max_seq;
     ctx.model_id = custom_model_id ? custom_model_id : (ctx.is_qwen4 ? "qwen4-35b-a3b-hx4" : "lfm3-1.7b-hx4");
@@ -2362,10 +2367,11 @@ int main(int argc, char **argv) {
 
         if (draft_path) {
             if (dflash2_model_load(&ctx.draft, draft_path, ctx.dsp) != HEXREX_OK ||
-                dflash2_state_alloc_for_model(&ctx.dstate, &ctx.draft, (uint32_t)max_seq) != HEXREX_OK) {
+                dflash2_state_alloc_for_pair(&ctx.dstate, &ctx.draft, &ctx.model, (uint32_t)max_seq) != HEXREX_OK) {
                 fprintf(stderr, "[ERROR] Failed to load DFlash2 drafter: %s\n", draft_path);
                 return 1;
             }
+            ctx.dstate.adaptive_tree = adaptive_tree;
             ctx.use_draft = true;
         }
     }

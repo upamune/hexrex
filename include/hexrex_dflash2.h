@@ -107,6 +107,9 @@ typedef struct {
 
     /* Contiguous 128B-aligned DMA-BUF activation + KV arena bound to Arena Slot 1 */
     hexrex_dsp_session_t *acts_sess;
+    bool adaptive_tree; /* Use the Fold8 cost model to stop expanding the tree. */
+    uint32_t last_tree_nodes; /* Excludes the already verified anchor. */
+    struct df2_vocab *vocab; /* Optional state-local draft projection. */
     uint8_t *acts_arena;
     size_t acts_bytes;
     int acts_fd;
@@ -170,6 +173,10 @@ void dflash2_model_free(dflash2_model_t *dm);
 
 int dflash2_state_alloc(dflash2_state_t *ds, uint32_t max_seq);
 int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm, uint32_t max_seq);
+/* Keep both models alive for the lifetime of the paired state. */
+int dflash2_state_alloc_for_pair(dflash2_state_t *ds, const dflash2_model_t *dm, const lfm3_model_t *tm,
+                                 uint32_t max_seq);
+void dflash2_prepare_vocab(dflash2_state_t *ds, const int32_t *prompt, uint32_t n);
 void dflash2_state_reset(dflash2_state_t *ds);
 void dflash2_state_truncate(dflash2_state_t *ds, uint32_t new_ctx_len);
 void dflash2_state_free(dflash2_state_t *ds);
@@ -189,6 +196,13 @@ void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, ui
                                      const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                                      const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK],
                                      dflash2_tree_t *out_tree);
+
+/* Limit the tree to a single HMX tile and stop when another candidate
+ * would lower predicted tokens per millisecond. */
+#define DF2_FOLD8_MAX_NODES 31u
+void dflash2_build_fold8_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t max_nodes,
+                              const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                              const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree);
 
 /* Execute one full DFlash2 speculative cycle (zero-logits-DRAM greedy NPU path):
  *   1. Draft block-16 on DFlash2 + cross-slot NPU Top-16 lm_head + rank-256 selector tree

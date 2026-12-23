@@ -21,7 +21,11 @@ HEX_DIR          := $(BUILD)/hexagon
 SIM_DIR          := $(BUILD)/sim
 AND_DIR          := $(BUILD)/android
 
+ifeq ($(shell uname -s),Darwin)
+HOST_ARCH        ?= -mcpu=native -D_DARWIN_C_SOURCE
+else
 HOST_ARCH        ?= -march=native
+endif
 HOST_CFLAGS      ?= -std=c11 -O3 $(HOST_ARCH) -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude -DHEXREX_WITH_DFLASH2=1
 HOST_LDFLAGS     := -lm -lpthread -ldl
 
@@ -63,7 +67,7 @@ $(HEX_DIR)/libhexrex_dsp_skel.so: $(GEN_DIR)/hexrex_dsp_skel.c dsp/hexrex_skel.c
 	$(HEX_CC) -mv81 -G0 -fpic -shared -Wl,-Bsymbolic -Wl,-soname,libhexrex_dsp_skel.so \
 		-Wl,--no-threads -Wl,--build-id \
 		-o $@ $(HEX_DIR)/hexrex_dsp_skel.o $(HEX_DIR)/hexrex_hmx_kernels.o $(HEX_DIR)/hexrex_skel.o -lc
-	@echo "[HEXAGON v81] Built $@ ($$(stat -c%s $@) bytes)"
+	@echo "[HEXAGON v81] Built $@ ($$(wc -c < $@) bytes)"
 
 # ============================================================================
 # 3. Hexagon QuRT Simulator ELFs (executed on Qualcomm hexagon-sim)
@@ -276,35 +280,35 @@ $(AND_DIR)/hexrex-probe: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_probe.c host/h
 	$(ANDROID_CC) $(AND_CFLAGS) -Wno-deprecated-declarations \
 		$(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_probe.c host/hexrex_fastrpc.c \
 		-o $@ $(AND_LDFLAGS)
-	@echo "[ANDROID ARM64] Built $@ ($$(stat -c%s $@) bytes)"
+	@echo "[ANDROID ARM64] Built $@ ($$(wc -c < $@) bytes)"
 
 $(AND_DIR)/hexrex-quant: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_quant.c $(HOST_CORE_SRCS)
 	@mkdir -p $(AND_DIR)
 	$(ANDROID_CC) $(AND_CFLAGS) -Wno-deprecated-declarations \
 		$(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_quant.c $(HOST_CORE_SRCS) \
 		-o $@ $(AND_LDFLAGS)
-	@echo "[ANDROID ARM64] Built $@ ($$(stat -c%s $@) bytes)"
+	@echo "[ANDROID ARM64] Built $@ ($$(wc -c < $@) bytes)"
 
 $(AND_DIR)/hexrex-cli: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_cli.c $(HOST_LFM3_SRCS)
 	@mkdir -p $(AND_DIR)
 	$(ANDROID_CC) $(AND_CFLAGS) -DHEXREX_WITH_DFLASH2=1 -Wno-deprecated-declarations \
 		$(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_cli.c $(HOST_LFM3_SRCS) \
 		-o $@ $(AND_LDFLAGS)
-	@echo "[ANDROID ARM64] Built $@ ($$(stat -c%s $@) bytes)"
+	@echo "[ANDROID ARM64] Built $@ ($$(wc -c < $@) bytes)"
 
 $(AND_DIR)/hexrex-qwen4: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_qwen4_cli.c $(HOST_QWEN4_SRCS)
 	@mkdir -p $(AND_DIR)
 	$(ANDROID_CC) $(AND_CFLAGS) -Wno-deprecated-declarations \
 		$(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_qwen4_cli.c $(HOST_QWEN4_SRCS) \
 		-o $@ $(AND_LDFLAGS)
-	@echo "[ANDROID ARM64] Built $@ ($$(stat -c%s $@) bytes)"
+	@echo "[ANDROID ARM64] Built $@ ($$(wc -c < $@) bytes)"
 
 $(AND_DIR)/hexrex-server: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_server.c $(HOST_SERVER_SRCS)
 	@mkdir -p $(AND_DIR)
 	$(ANDROID_CC) $(AND_CFLAGS) -DHEXREX_WITH_DFLASH2=1 -Wno-deprecated-declarations \
 		$(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_server.c $(HOST_SERVER_SRCS) \
 		-o $@ $(AND_LDFLAGS)
-	@echo "[ANDROID ARM64] Built $@ ($$(stat -c%s $@) bytes)"
+	@echo "[ANDROID ARM64] Built $@ ($$(wc -c < $@) bytes)"
 
 test: host
 	./$(HOST_DIR)/hexrex-probe

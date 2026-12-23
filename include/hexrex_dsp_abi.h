@@ -73,6 +73,7 @@ typedef enum {
 #define HEXREX_FLAG_LM_DUAL_OUT       (1u << 24) /* LM_HEAD_TOPK_HVX: write logits->c_va AND topk->d_va */
 #define HEXREX_FLAG_LM_OUT_LSE        (1u << 25) /* LM_HEAD_TOPK_HVX (TOPK_ONLY): write exact logsumexp[M] to d_va */
 #define HEXREX_FLAG_LM_TOPK64         (1u << 26) /* LM_HEAD_TOPK_HVX (TOPK_ONLY): output hexrex_topk64_row_t[M] (K<=64) */
+#define HEXREX_FLAG_RESET_CONV7       (1u << 27) /* SHORTCONV7_HVX: clear the six history rows before a new sequence */
 
 #define HEXREX_LM_TOPK_MAX            16u
 #define HEXREX_LM_TOPK64_MAX          64u

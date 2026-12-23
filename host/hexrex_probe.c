@@ -8,6 +8,8 @@
  *   4. Custom HX4_V81 4-bit matmul (M=32 HMX & M=1 HVX) numerical parity
  *   5. Sustained thermal soak loop (reports throughput, peak RSS, SoC temp)
  */
+#define _POSIX_C_SOURCE 200809L
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -53,6 +55,171 @@ static void quantize_hx4_host(hx4_v81_tile_t *out, const float *w_nk, uint32_t N
     }
 }
 
+/* The short microbenchmark cannot detect a truncated HMX deep load.
+ * Exercise both real LFM3 inner dimensions. Each 32-wide tile contributes
+ * exactly one, including the last tile of the FFN down projection. */
+static int check_long_dot(hexrex_dsp_session_t *sess, uint32_t k) {
+    uint16_t *a = calloc(32u * k, sizeof(*a));
+    uint16_t *b = calloc(k * 32u, sizeof(*b));
+    uint16_t out[32 * 32] = {0};
+    int ok = 0;
+    if (a && b) {
+        for (uint32_t i = 0; i < k; i += 32u) {
+            for (uint32_t j = 0; j < 32u; ++j) {
+                a[j * k + i] = hexrex_f32_to_fp16(1.0f);
+                b[i * 32u + j] = hexrex_f32_to_fp16(1.0f);
+            }
+        }
+        uint64_t cycles = 0;
+        int rc = hexrex_sess_probe_hmx_fp16(sess, a, b, 32u, 32u, k, out, &cycles);
+        ok = rc == HEXREX_OK;
+        for (uint32_t i = 0; i < 32u * 32u; ++i) ok &= hexrex_fp16_to_f32(out[i]) == (float)(k / 32u);
+        printf("[PROBE LONG] K=%u rc=%d pcycles=%llu first=%.0f expected=%u %s\n", k, rc, (unsigned long long)cycles,
+               hexrex_fp16_to_f32(out[0]), k / 32u, ok ? "PASS" : "FAIL");
+    }
+    free(a);
+    free(b);
+    return ok;
+}
+
+/* Exercise the inference ring with multiple full DMA panels, a final 32-column
+ * panel and two rows in the second HMX tile. One-hot inputs make every
+ * expected value exactly representable, including the last column. */
+static int check_panels(hexrex_dsp_session_t *sess, uint32_t k, uint32_t n, bool hx4) {
+    const uint32_t m = 34u;
+    const size_t wb = hx4 ? (size_t)(k / 32u) * (n / 32u) * sizeof(hx4_v81_tile_t) : (size_t)k * n * sizeof(uint16_t);
+    const size_t ab = (size_t)m * (k + n) * sizeof(float);
+    int wfd = -1, afd = -1;
+    hx4_v81_tile_t *w = hexrex_sess_alloc_shared(sess, wb, &wfd);
+    float *a = hexrex_sess_alloc_shared(sess, ab, &afd);
+    int rc = HEXREX_ERR_INVALID;
+    uint32_t matched = 0;
+    hexrex_cpl_t cpl = {0};
+    if (w && a) {
+        memset(a, 0, ab);
+        for (uint32_t r = 0; r < m; ++r) a[r * k + r * (k - 1u) / (m - 1u)] = 1.0f;
+        if (hx4) {
+            for (uint32_t t = 0; t < n / 32u; ++t) {
+                for (uint32_t i = 0; i < k / 32u; ++i) {
+                    hx4_v81_tile_t *tile = w + t * (k / 32u) + i;
+                    memset(tile->qs, (i & 1u) ? 0x77 : 0x99, sizeof(tile->qs));
+                    for (uint32_t j = 0; j < 32u; ++j)
+                        tile->scales[j] = hexrex_f32_to_fp16((float)(t * 32u + j + 1u) / 1024.0f);
+                }
+            }
+        } else {
+            uint16_t *nk = (uint16_t *)w;
+            for (uint32_t j = 0; j < n; ++j) {
+                for (uint32_t i = 0; i < k; ++i) {
+                    float sign = (i & 32u) ? -1.0f : 1.0f;
+                    nk[j * k + i] = hexrex_f32_to_fp16(sign * (float)(j + 1u) / 1024.0f);
+                }
+            }
+        }
+        hexrex_sess_sync_dmabuf(sess, wfd, true);
+        rc = hexrex_sess_bind_ring(sess, w, wfd, wb, a, afd, ab);
+        if (rc == HEXREX_OK) {
+            hexrex_cmd_t cmd = {.opcode = hx4 ? HEXREX_OP_MATMUL_HX4_HMX : HEXREX_OP_LINEAR_F16_HVX,
+                                .flags = HEXREX_FLAG_ACT_F32,
+                                .m = m,
+                                .n = n,
+                                .k = k,
+                                .c_va = m * k * sizeof(float),
+                                .sync_in_bytes = m * k * sizeof(float),
+                                .sync_out_bytes = m * n * sizeof(float)};
+            rc = hexrex_sess_ring_exec_batch(sess, &cmd, &cpl, 1u);
+            hexrex_sess_unbind_ring(sess);
+            if (rc == HEXREX_OK) {
+                for (uint32_t r = 0; r < m; ++r) {
+                    const uint32_t i = r * (k - 1u) / (m - 1u) / 32u;
+                    const float sign = (i & 1u) ? -1.0f : 1.0f;
+                    for (uint32_t j = 0; j < n; ++j)
+                        matched += a[m * k + r * n + j] == sign * (float)(j + 1u) / 1024.0f;
+                }
+            }
+        }
+    }
+    if (a) hexrex_sess_free_shared(sess, a, ab);
+    if (w) hexrex_sess_free_shared(sess, w, wb);
+    printf("[PROBE %s RING] M=%u K=%u N=%u rc=%d pcycles=%llu exact=%u/%u %s\n", hx4 ? "HX4" : "FP16", m, k, n, rc,
+           (unsigned long long)cpl.pcycles, matched, m * n, matched == m * n ? "PASS" : "FAIL");
+    return matched == m * n;
+}
+
+/* Compare every byte, including cache positions outside the accepted path.
+ * Keep the source tree disjoint from the destination state. */
+typedef struct __attribute__((aligned(128))) {
+    hexrex_commit_tree_desc_t desc;
+    _Alignas(128) uint32_t conv[13][6][2048], bx[13][32][2048];
+    uint16_t kv[2][11][20][512], tree[2][11][32][512];
+} commit_test_t;
+
+static int check_commit(hexrex_dsp_session_t *sess) {
+    int wfd = -1, afd = -1, rc = HEXREX_ERR_NOMEM;
+    uint32_t passed = 0;
+    void *w = hexrex_sess_alloc_shared(sess, 4096u, &wfd);
+    commit_test_t *a = hexrex_sess_alloc_shared(sess, sizeof(*a), &afd);
+    commit_test_t *ref = NULL;
+    if (!w || !a || posix_memalign((void **)&ref, 128, sizeof(*ref))) goto done;
+    rc = hexrex_sess_bind_ring(sess, w, wfd, 4096u, a, afd, sizeof(*a));
+    if (rc != HEXREX_OK) goto done;
+
+    memset(a, 0, sizeof(*a));
+    hexrex_commit_tree_desc_t *desc = &a->desc;
+    desc->num_conv_layers = 13u;
+    desc->num_attn_layers = 11u;
+    desc->conv_dim = 2048u;
+    desc->kv_row_bytes = sizeof(a->kv[0][0][0]);
+    for (uint32_t l = 0; l < 13u; ++l) {
+        desc->conv_state_off[l] = (uint8_t *)a->conv[l] - (uint8_t *)a;
+        desc->tree_bx_off[l] = (uint8_t *)a->bx[l] - (uint8_t *)a;
+    }
+    for (uint32_t l = 0; l < 11u; ++l) {
+        desc->k_cache_off[l] = (uint8_t *)a->kv[0][l] - (uint8_t *)a;
+        desc->v_cache_off[l] = (uint8_t *)a->kv[1][l] - (uint8_t *)a;
+        desc->tree_k_off[l] = (uint8_t *)a->tree[0][l] - (uint8_t *)a;
+        desc->tree_v_off[l] = (uint8_t *)a->tree[1][l] - (uint8_t *)a;
+    }
+    uint32_t seed = 1u;
+    for (size_t i = offsetof(commit_test_t, conv); i < sizeof(*a); ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        ((uint8_t *)a)[i] = (uint8_t)(seed >> 24);
+    }
+    memcpy(ref, a, sizeof(*ref));
+    for (uint32_t count = 1u; count <= 16u; ++count) {
+        /* Alternate branches so previously written KV rows must also change. */
+        for (uint32_t i = 1u; i < count; ++i)
+            ref->desc.accepted_nodes[i] = desc->accepted_nodes[i] = 2u * i - (count & 1u);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t node = ref->desc.accepted_nodes[i];
+            for (uint32_t l = 0; l < 13u; ++l) {
+                size_t row = sizeof(ref->conv[l][0]);
+                memmove(ref->conv[l][0], ref->conv[l][1], 5u * row);
+                memcpy(ref->conv[l][5], ref->bx[l][node], row);
+            }
+            for (uint32_t t = 0; t < 2u; ++t)
+                for (uint32_t l = 0; l < 11u; ++l)
+                    memcpy(ref->kv[t][l][i + 3u], ref->tree[t][l][node], ref->desc.kv_row_bytes);
+        }
+        hexrex_cmd_t cmd = {.opcode = HEXREX_OP_COMMIT_TREE_HVX,
+                            .m = count,
+                            .aux0 = 3u,
+                            .sync_in_bytes = sizeof(*a),
+                            .sync_out_bytes = sizeof(*a)};
+        rc = hexrex_sess_ring_exec_batch(sess, &cmd, NULL, 1u);
+        if (rc != HEXREX_OK || memcmp(a, ref, sizeof(*a))) break;
+        ++passed;
+    }
+    hexrex_sess_unbind_ring(sess);
+done:
+    free(ref);
+    if (a) hexrex_sess_free_shared(sess, a, sizeof(*a));
+    if (w) hexrex_sess_free_shared(sess, w, 4096u);
+    printf("[PROBE COMMIT] Conv-7 + KV accepted lengths exact=%u/16 rc=%d %s\n", passed, rc,
+           passed == 16u ? "PASS" : "FAIL");
+    return passed == 16u;
+}
+
 int main(int argc, char **argv) {
     bool force_cpu = false;
     bool require_dsp = false;
@@ -96,6 +263,12 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (require_dsp && !hw.hmx_available) {
+        fprintf(stderr, "[FAIL] HMX unavailable on CDSP\n");
+        hexrex_sess_close(sess);
+        return 2;
+    }
+
     /* Test 1: FP16 HMX MatMul [32 x 256] x [256 x 128] */
     const uint32_t M = 32, K = 256, N = 128;
     uint16_t *A = (uint16_t *)calloc((size_t)M * K, sizeof(uint16_t));
@@ -109,6 +282,7 @@ int main(int argc, char **argv) {
     rc = hexrex_sess_probe_hmx_fp16(sess, A, B, M, N, K, C, &pcyc);
     double dt_ms = (hexrex_now_sec() - t0) * 1e3;
 
+    int ok = rc == HEXREX_OK;
     double dot = 0, na = 0, nb = 0, max_err = 0;
     for (uint32_t m = 0; m < M; ++m) {
         for (uint32_t n = 0; n < N; ++n) {
@@ -139,6 +313,7 @@ int main(int argc, char **argv) {
     for (int it = 0; it < soak_iters; ++it) {
         double s0 = hexrex_now_sec();
         rc = hexrex_sess_probe_hx4_matmul(sess, A, Whx4, M, N, K, Chx4, &pcyc);
+        ok &= rc == HEXREX_OK;
         double ms = (hexrex_now_sec() - s0) * 1e3;
         if (ms < best_ms) best_ms = ms;
         sum_ms += ms;
@@ -157,8 +332,19 @@ int main(int argc, char **argv) {
     }
     double cos_hx4 = dot / (sqrt(na) * sqrt(nb) + 1e-12);
     double gflops = (2.0 * M * N * K) / ((sum_ms / soak_iters) * 1e6);
-    printf("[PROBE HX4]  32x256x128 (%d iters): rc=%d avg=%.3f ms best=%.3f ms (%.2f GFLOP/s) cos_vs_fp32=%.6f\n",
-           soak_iters, rc, sum_ms / soak_iters, best_ms, gflops, cos_hx4);
+    printf("[PROBE HX4]  32x256x128 (%d iters): rc=%d avg=%.3f ms best=%.3f ms (%.2f GFLOP/s) pcycles=%llu "
+           "cos_vs_fp32=%.6f\n",
+           soak_iters, rc, sum_ms / soak_iters, best_ms, gflops, (unsigned long long)pcyc, cos_hx4);
+    ok &= check_long_dot(sess, 2048u);
+    ok &= check_long_dot(sess, 7680u);
+    if (hw.dsp_arch == 0x81u && hw.hmx_available) {
+        ok &= check_panels(sess, 2048u, 1056u, true);
+        ok &= check_panels(sess, 7680u, 288u, true);
+        ok &= check_panels(sess, 6144u, 160u, true);
+        ok &= check_panels(sess, 10240u, 96u, true);
+        ok &= check_panels(sess, 2048u, 352u, false);
+        ok &= check_commit(sess);
+    }
     printf("[MEM] Peak RSS (VmHWM): %.2f MiB | Final Temp: %.1f C\n", hexrex_get_peak_rss_bytes() / 1048576.0,
            hexrex_get_soc_temp_c());
 
@@ -169,5 +355,5 @@ int main(int argc, char **argv) {
     free(Whx4);
     free(Chx4);
     hexrex_sess_close(sess);
-    return (rc == HEXREX_OK && cos_fp16 > 0.9999 && cos_hx4 > 0.99) ? 0 : 1;
+    return (ok && cos_fp16 > 0.9999 && cos_hx4 > 0.99) ? 0 : 1;
 }

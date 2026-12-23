@@ -79,6 +79,31 @@ static int test_best_first_tree(void) {
         }
     }
     printf("[TEST_DFLASH2] Best-first tree builder (N=1,15,33,63): PASS\n");
+    /* The adaptive result must be a prefix of the same fixed tree. */
+    dflash2_tree_t fixed, adaptive;
+    dflash2_build_tree_from_lattice(42, 100u, 31u, cand, lpo, &fixed);
+    dflash2_build_fold8_tree(42, 100u, 63u, cand, lpo, &adaptive);
+    if (adaptive.num_rows != 32u) return 1;
+    for (uint32_t r = 0; r < adaptive.num_rows; ++r) {
+        if (adaptive.tokens[r] != fixed.tokens[r] || adaptive.depth[r] != fixed.depth[r] ||
+            adaptive.parent_idx[r] != fixed.parent_idx[r] || adaptive.pos_ids[r] != fixed.pos_ids[r])
+            return 1;
+    }
+    /* Uniform transitions keep the 16 children of the root. The next
+     * node has probability 1/256 and does not justify another row. */
+    for (uint32_t k = 0u; k < DF2_BLOCK - 1u; ++k)
+        for (uint32_t p = 0u; p < DF2_SEL_TOPK; ++p)
+            for (uint32_t c = 0u; c < DF2_SEL_TOPK; ++c) lpo[k][p][c] = -logf(16.f);
+    dflash2_build_fold8_tree(42, 100u, 31u, cand, lpo, &adaptive);
+    if (adaptive.num_rows != 17u) return 1;
+    for (uint32_t r = 1u; r < adaptive.num_rows; ++r)
+        if (adaptive.parent_idx[r] != 0 || adaptive.tokens[r] != cand[1][r - 1u]) return 1;
+    for (uint32_t c = 0u; c < DF2_SEL_TOPK; ++c) lpo[0][0][c] = -20.f;
+    dflash2_build_fold8_tree(42, 100u, 31u, cand, lpo, &adaptive);
+    if (adaptive.num_rows != 6u) return 1;
+    dflash2_build_fold8_tree(42, 100u, 2u, cand, lpo, &adaptive);
+    if (adaptive.num_rows != 3u) return 1;
+    printf("[TEST_DFLASH2] Adaptive Fold8 tree prefix, pruning and row limits: PASS\n");
     return 0;
 }
 
