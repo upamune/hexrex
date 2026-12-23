@@ -49,6 +49,7 @@ Bare-metal LLM inference on the Hexagon v81 NPU, written in C11.
 | `docs/PHASE0_HARDWARE_REPORT.md` | Primary-source CDSP Unsigned PD, HMX/HVX ISA & `hexagon-sim` verification report |
 | `docs/HX4_V81_FORMAT.md` | Exact 576 B `HX4_V81` / 384 B `HX2_V81` & `.hxr` binary specification |
 | [`docs/brand/`](docs/brand/) | Logos and design tokens ([JSON](docs/brand/tokens.json) · [CSS](docs/brand/tokens.css)) |
+| [`website/`](website/) | Landing page, interactive simulator benchmarks and local preview instructions |
 
 ---
 
