@@ -285,6 +285,69 @@ static int test_topk64_sampler_parity(void) {
     return 0;
 }
 
+static int test_opening_tree(void) {
+    int32_t prompt[] = {124894, 124899, 5922, 207, 22497, 75, 81, 22, 124900, 207, 124899, 63514, 207};
+    const uint32_t n = sizeof(prompt) / sizeof(prompt[0]);
+    dflash2_state_t ds = {.ctx_len = n};
+    dflash2_tree_t tree;
+    dflash2_prepare_vocab(&ds, prompt, n);
+    if (ds.opening_len) return 1;
+    ds.adaptive_tree = true;
+    dflash2_prepare_vocab(&ds, prompt, n);
+    if (ds.opening_len != 7u || ds.opening_pos != n) return 1;
+    if (dflash2_build_opening_tree(&ds, 42, 31u, &tree)) return 1;
+    ds.pending_ctx = 1;
+    if (dflash2_build_opening_tree(&ds, DF2_THINK_OPEN, 31u, &tree)) return 1;
+    ds.pending_ctx = 0;
+    ++ds.ctx_len;
+    if (dflash2_build_opening_tree(&ds, DF2_THINK_OPEN, 31u, &tree)) return 1;
+    --ds.ctx_len;
+    for (uint32_t cap = 1; cap <= DF2_FOLD8_MAX_NODES; ++cap) {
+        bool ok = dflash2_build_opening_tree(&ds, DF2_THINK_OPEN, cap, &tree);
+        if (ok != (cap >= 7u)) return 1;
+        if (!ok) continue;
+        if (tree.num_rows != (cap < 17u ? cap + 1u : 18u) || tree.tokens[0] != DF2_THINK_OPEN ||
+            tree.parent_idx[0] != -1 || tree.depth[0] || tree.pos_ids[0] != n || tree.tokens[4] != 5272 ||
+            memcmp(tree.tokens + 5, prompt + 5, 3 * sizeof(int32_t)))
+            return 1;
+        if (cap >= 14u && (tree.parent_idx[10] != 9 || tree.parent_idx[14] != 9 || tree.tokens[10] == tree.tokens[14]))
+            return 1;
+        for (uint32_t budget = 1; budget <= DF2_BLOCK; ++budget) {
+            dflash2_tree_t t = tree;
+            dflash2_limit_tree(&t, budget);
+            for (uint32_t r = 1; r < t.num_rows; ++r) {
+                int32_t parent = t.parent_idx[r];
+                if (parent < 0 || (uint32_t)parent >= r || t.depth[r] != t.depth[parent] + 1u || t.depth[r] >= budget ||
+                    t.pos_ids[r] != n + t.depth[r])
+                    return 1;
+            }
+        }
+    }
+
+    /* A new request must replace even an exact-length cache hit. */
+    prompt[4] = 55645;
+    prompt[7] = 123;
+    dflash2_prepare_vocab(&ds, prompt, n);
+    if (!dflash2_build_opening_tree(&ds, DF2_THINK_OPEN, 31u, &tree) || tree.num_rows != 8u || tree.tokens[4] != 4528 ||
+        tree.tokens[7] != 123)
+        return 1;
+    dflash2_state_reset(&ds);
+    if (ds.opening_len) return 1;
+    int32_t longer[32] = {0};
+    memcpy(longer, prompt, 8 * sizeof(int32_t));
+    memcpy(longer + 27, prompt + 8, 5 * sizeof(int32_t));
+    dflash2_prepare_vocab(&ds, longer, 32u);
+    if (ds.opening_len != DF2_BLOCK - 1u) return 1;
+    longer[25] = 124900;
+    dflash2_prepare_vocab(&ds, longer, 32u);
+    if (ds.opening_len) return 1;
+    prompt[4] = 999;
+    dflash2_prepare_vocab(&ds, prompt, n);
+    if (ds.opening_len) return 1;
+    printf("[TEST_DFLASH2] Prompt lookup, branch limits and request isolation: PASS\n");
+    return 0;
+}
+
 static int test_pending_context(void) {
     dflash2_state_t ds;
     dflash2_model_t dm = {0};
@@ -313,6 +376,7 @@ static int test_pending_context(void) {
 }
 
 int main(int argc, char **argv) {
+    if (test_opening_tree() != 0) return 1;
     if (test_pending_context() != 0) return 1;
     if (test_best_first_tree() != 0) return 1;
     if (test_topk64_sampler_parity() != 0) return 1;

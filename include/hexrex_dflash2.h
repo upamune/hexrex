@@ -113,6 +113,8 @@ typedef struct {
     uint32_t pending_ctx; /* Trailing rows of ctx_len still in buf_tap_pack. */
     bool adaptive_tree; /* Use the Fold8 cost model to stop expanding the tree. */
     uint32_t last_tree_nodes; /* Excludes the already verified anchor. */
+    uint32_t opening_pos, opening_len;
+    int32_t opening[DF2_BLOCK - 1u]; /* Request-local prompt lookup, excluding the anchor. */
     struct df2_vocab *vocab; /* Optional state-local draft projection. */
     uint8_t *acts_arena;
     size_t acts_bytes;
@@ -206,6 +208,8 @@ void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, ui
 /* Limit the tree to a single HMX tile and stop when another candidate
  * would lower predicted tokens per millisecond. */
 #define DF2_FOLD8_MAX_NODES 31u
+/* Optional first greedy tree for an adaptive single-turn request. */
+bool dflash2_build_opening_tree(const dflash2_state_t *ds, int32_t anchor_tok, uint32_t max_nodes, dflash2_tree_t *out);
 void dflash2_build_fold8_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t max_nodes,
                               const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                               const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree);

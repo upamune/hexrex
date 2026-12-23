@@ -334,10 +334,41 @@ static void df2_try_vocab(dflash2_state_t *ds, const dflash2_model_t *dm, const 
     fprintf(stderr, "[DFlash2] draft vocab=%u + prompt, target vocab=%u\n", v->rows, LFM3_VOCAB);
 }
 
+/* LFM3 often restates a single-turn instruction after <think>. Keep the
+ * verb transform and copy the remainder directly from this request. The
+ * two transforms had 31 and 4 full copies in 40 calibration prompts. */
+static void df2_prepare_opening(dflash2_state_t *ds, const int32_t *prompt, uint32_t n) {
+    static const int32_t head[] = {124894, 124899, 5922, 207}; /* BOS, im_start, user, newline */
+    static const int32_t tail[] = {124900, 207, 124899, 63514, 207}; /* im_end ... assistant */
+    static const int32_t lead[][5] = {
+        {22497, 2083, 1094, 310, 5272}, /* Write -> We need to write */
+        {55645, 2083, 1094, 310, 4528}, /* Implement -> We need to implement */
+    };
+    ds->opening_len = 0u;
+    if (!ds->adaptive_tree || !prompt || n < 13u || memcmp(prompt, head, sizeof(head)) ||
+        memcmp(prompt + n - 5u, tail, sizeof(tail)))
+        return;
+    for (size_t i = 0; i < sizeof(lead) / sizeof(lead[0]); ++i) {
+        if (prompt[4] != lead[i][0]) continue;
+        /* Reject embedded control tokens, including multi-turn history. */
+        for (uint32_t j = 5u; j < n - 5u; ++j)
+            if ((uint32_t)prompt[j] >= DF2_MASK_TOKEN) return;
+        uint32_t copy = n - 10u;
+        if (copy > DF2_BLOCK - 5u) copy = DF2_BLOCK - 5u;
+        memcpy(ds->opening, lead[i] + 1, 4u * sizeof(int32_t));
+        memcpy(ds->opening + 4, prompt + 5, copy * sizeof(int32_t));
+        ds->opening_len = 4u + copy;
+        ds->opening_pos = n;
+        return;
+    }
+}
+
 /* Use the complete current input, even on an exact server prefix hit.
  * Only the suffix beyond the static rows needs repacking and invalidation. */
 void dflash2_prepare_vocab(dflash2_state_t *ds, const int32_t *prompt, uint32_t n) {
-    df2_vocab_t *v = ds ? ds->vocab : NULL;
+    if (!ds) return;
+    df2_prepare_opening(ds, prompt, n);
+    df2_vocab_t *v = ds->vocab;
     if (!v) return;
     uint8_t seen[sizeof(v->selected)];
     memcpy(seen, v->selected, sizeof(seen));
@@ -525,6 +556,7 @@ void dflash2_state_reset(dflash2_state_t *ds) {
     ds->ctx_len = 0u;
     ds->pending_ctx = 0u;
     ds->last_tree_nodes = 0u;
+    ds->opening_len = 0u;
     if (ds->vocab) {
         ds->vocab->rows = DF2_BASE_ROWS;
         ds->vocab->dirty_bytes = 0u;
@@ -1453,6 +1485,46 @@ void dflash2_limit_tree(dflash2_tree_t *tree, uint32_t budget) {
     tree->num_rows = count;
 }
 
+bool dflash2_build_opening_tree(const dflash2_state_t *ds, int32_t anchor_tok, uint32_t max_nodes,
+                                dflash2_tree_t *out) {
+    if (!ds || !out || !ds->adaptive_tree || ds->pending_ctx || anchor_tok != DF2_THINK_OPEN ||
+        ds->ctx_len != ds->opening_pos || !ds->opening_len || ds->opening_len >= DF2_BLOCK ||
+        ds->opening_len > max_nodes)
+        return false;
+
+    const uint32_t n = ds->opening_len;
+    out->num_rows = n + 1u;
+    out->tokens[0] = anchor_tok;
+    memcpy(out->tokens + 1, ds->opening, n * sizeof(int32_t));
+    for (uint32_t r = 0; r <= n; ++r) {
+        out->parent_idx[r] = (int32_t)r - 1;
+        out->depth[r] = r;
+        out->pos_ids[r] = ds->ctx_len + r;
+    }
+    /* After a period, extend with the two frequent continuations of
+     * " The user". The branches share their first two rows. Both the
+     * copied span and these guesses require full target verification. */
+    if (out->tokens[n] == 22) {
+        static const int32_t suffix[][6] = {
+            {440, 4695, 20589, 34, 496, 22497}, /* The user asks: "Write */
+            {440, 4695, 4992, 1400, 23843, 6578}, /* The user didn't specify details */
+        };
+        for (uint32_t branch = 0; branch < 2u; ++branch) {
+            uint32_t start = branch ? 2u : 0u;
+            uint32_t parent = n + start;
+            for (uint32_t j = start; j < 6u && n + j + 1u < DF2_BLOCK && out->num_rows <= max_nodes; ++j) {
+                uint32_t r = out->num_rows++;
+                out->tokens[r] = suffix[branch][j];
+                out->parent_idx[r] = (int32_t)parent;
+                out->depth[r] = n + j + 1u;
+                out->pos_ids[r] = ds->ctx_len + out->depth[r];
+                parent = r;
+            }
+        }
+    }
+    return true;
+}
+
 int dflash2_step_greedy(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
                         int32_t anchor_tok, uint32_t tree_nodes, int32_t *out_tokens, uint32_t *out_num_tokens) {
     return dflash2_step_greedy_bounded(tm, ts, dm, ds, anchor_tok, tree_nodes, DF2_BLOCK, out_tokens, out_num_tokens);
@@ -1469,10 +1541,17 @@ int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const 
     if (remaining > ts->max_seq - ts->cur_pos) remaining = ts->max_seq - ts->cur_pos;
     if (remaining > ds->max_seq - ds->ctx_len) remaining = ds->max_seq - ds->ctx_len;
 
-    /* The first token after LFM3's <think> is a poor speculation point
-     * on Fold8. Feed the anchor through the target, including its taps.
-     * A single remaining output always needs just this one forward pass. */
-    if (remaining == 1u || ts->max_batch == 1u || (ds->adaptive_tree && anchor_tok == DF2_THINK_OPEN)) {
+    /* Siblings share a position. Limit rows by the verifier's batch
+     * capacity here and limit depth by the sequence budget below. */
+    if (!ts->max_batch) return HEXREX_ERR_INVALID;
+    if (tree_nodes >= ts->max_batch) tree_nodes = ts->max_batch - 1u;
+    if (tree_nodes > DF2_MAX_TREE_NODES) tree_nodes = DF2_MAX_TREE_NODES;
+    if (tree_nodes < 1u) tree_nodes = 1u;
+
+    dflash2_tree_t tree;
+    bool opening = ds->adaptive_tree && anchor_tok == DF2_THINK_OPEN;
+    if (remaining == 1u || ts->max_batch == 1u ||
+        (opening && !dflash2_build_opening_tree(ds, anchor_tok, tree_nodes, &tree))) {
         hexrex_topk_row_t next;
         int rc = lfm3_forward_seq_topk(tm, ts, &anchor_tok, 1u, true, 1u, &next);
         if (rc != HEXREX_OK) return rc;
@@ -1484,16 +1563,8 @@ int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const 
         return HEXREX_OK;
     }
 
-    /* Siblings share a position. Limit rows by the verifier's batch
-     * capacity here and limit depth by the sequence budget below. */
-    if (ts->max_batch < 2u) return HEXREX_ERR_INVALID;
-    if (tree_nodes >= ts->max_batch) tree_nodes = ts->max_batch - 1u;
-    if (tree_nodes > DF2_MAX_TREE_NODES) tree_nodes = DF2_MAX_TREE_NODES;
-    if (tree_nodes < 1u) tree_nodes = 1u;
-
-    /* 1. Draft best-first tree */
-    dflash2_tree_t tree;
-    int rc = dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, &tree);
+    /* 1. The opening and the learned draft use the same verification and dual commit. */
+    int rc = opening ? HEXREX_OK : dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, &tree);
     if (rc != HEXREX_OK) return rc;
 
     dflash2_limit_tree(&tree, remaining);
