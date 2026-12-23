@@ -145,14 +145,16 @@ At the start of a new sequence, the CDSP clears the six Conv-7 history rows befo
 
 ### Single-stream decode on the Fold8
 
-Commit `f40bedf` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
+Commit `13682bb` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
 
 | Prompt | Tokens per verification cycle | Cycles per run | First three runs (tok/s) | Repeat (tok/s) | Six-run tok/s |
 |---|---:|---:|---|---|---:|
-| C dot product | 3.97 | 32 | 143.40, 145.08, 144.72 | 146.88, 144.25, 144.07 | 144.73 |
-| Train journey | 7.47 | 17 | 257.55, 265.05, 264.56 | 264.89, 256.66, 263.82 | 262.04 |
+| C dot product | 3.97 | 32 | 152.15, 152.71, 153.86 | 152.82, 152.38, 153.69 | 152.94 |
+| Train journey | 7.47 | 17 | 278.36, 274.86, 278.54 | 274.47, 278.81, 277.05 | 277.01 |
 
-The train response quotes the problem statement, which helps the drafter predict longer spans. Only the train prompt exceeded 250 tok/s. All four batches started and ended at Android thermal status 0. The C prompt averaged 145.44 tok/s in `./fold8.sh --fast --adaptive-tree --download --bench-only`.
+The train response quotes the problem statement, which helps the drafter predict longer spans. Only the train prompt exceeded 250 tok/s. All four batches started and ended at Android thermal status 0. The C prompt averaged 153.73 tok/s in `./fold8.sh --fast --adaptive-tree --download --bench-only`.
+
+We isolated the DSP change by switching libraries between processes in new, old, old, new order. Each process ran the C prompt three times. The Android CLI and weights were identical, and all runs took 32 verification cycles. The six-run rate increased from 145.12 tok/s on `43469b4` to 152.33 tok/s on `13682bb`. Mean decode time fell from 875.12 to 833.70 ms. All 128 token IDs matched sequential greedy decoding. Android thermal status was 0 before and after each process. Clock speeds were free to vary.
 
 We measured the C prior with one instrumented CLI that can toggle the prior and the 0.85 marginal cost multiplier together. On the C prompt the rate rose from 141.50 to 144.82 tok/s (four runs each, two runs per process, off/on/on/off). The choice of coefficients used this prompt and eleven others. On eight additional C prompts, which were excluded from calibration and coefficient selection, six got faster. Each ran once per mode, alternating the order across prompts. Aggregate decode rose from 154.93 to 159.67 tok/s. All 128 token IDs agreed between modes on each prompt.
 
