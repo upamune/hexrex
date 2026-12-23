@@ -37,7 +37,9 @@ static inline void hexrex_l2fetch_tile(const void *addr, uint32_t nbytes) {
  * WITHOUT ever reading past the 576B tile struct boundary:
  * Loads bytes [448..575] via 1 vmemu and rotates by 64B so scales[0..31] sit in bytes 0..63! */
 static inline HVX_Vector hexrex_hvx_load_tile_scales_hf(const hx4_v81_tile_t *restrict tile) {
-    HVX_Vector v_tail = hexrex_vloadu((const uint8_t *)tile + 448u);
+    /* Keep this a separate load. Combining it with the preceding nibble
+     * loads can touch a vector past the end of the mapped weight buffer. */
+    HVX_Vector v_tail = *(const volatile hexrex_hvx_u_t *)((const uint8_t *)tile + 448u);
     return Q6_V_vror_VR(v_tail, 64);
 }
 
@@ -58,21 +60,32 @@ static inline HVX_Vector hexrex_hvx_scales_hf_to_sf(HVX_Vector v_sc_hf) {
  * the two nibbles, look up the FP16 values -8..7, then restore the
  * even/odd halves to adjacent lanes for the HMX weight layout.
  * ============================================================================ */
-static inline void hexrex_hvx_unpack_hx4_tile_to_hmx_fp16(uint8_t *restrict vtcm_wgt_crouton_2kb,
-                                                          const hx4_v81_tile_t *restrict tile) {
-    /* Duplicate each FP16 scale[n] into [s0, s0, s1, s1, ..., s31, s31] in 1 HVX shuffle */
-    HVX_Vector v_sc_raw = hexrex_hvx_load_tile_scales_hf(tile);
-    HVX_Vector v_scale_hf = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc_raw, v_sc_raw, -2));
+/* Direct input is a single 64-byte aligned tile. DMA input consists of
+ * two tiles in nine aligned vectors. The fifth vector straddles the first
+ * tile's scales and the next tile's first 64 bytes. Inline the choice so
+ * both tiles share one unrolled loop body in the caller. */
+typedef enum { HX4_DIRECT, HX4_FIRST, HX4_SECOND } hexrex_hx4_source_t;
+static inline __attribute__((always_inline)) void hexrex_hvx_expand_hx4(HVX_Vector *restrict dst, const void *src,
+                                                                        hexrex_hx4_source_t mode) {
+    const hx4_v81_tile_t *tile = src;
+    const HVX_Vector *pair = src;
+    const int odd = mode == HX4_SECOND;
+    HVX_Vector sc =
+        mode != HX4_DIRECT ? (odd ? Q6_V_vror_VR(pair[8], 64) : pair[4]) : hexrex_hvx_load_tile_scales_hf(tile);
+    HVX_Vector v_scale_hf = Q6_V_lo_W(Q6_W_vshuff_VVR(sc, sc, -2));
 
     static const uint16_t lut[64] __attribute__((aligned(128))) = {
         0xc800, 0xc800, 0xc700, 0xc700, 0xc600, 0xc600, 0xc500, 0xc500, 0xc400, 0xc400, 0xc200,
         0xc200, 0xc000, 0xc000, 0xbc00, 0xbc00, 0x0000, 0x0000, 0x3c00, 0x3c00, 0x4000, 0x4000,
         0x4200, 0x4200, 0x4400, 0x4400, 0x4500, 0x4500, 0x4600, 0x4600, 0x4700, 0x4700};
     HVX_Vector table = *(const HVX_Vector *)lut;
-    HVX_Vector *dst = (HVX_Vector *)vtcm_wgt_crouton_2kb;
 #pragma unroll
     for (uint32_t b = 0; b < 4u; ++b) {
-        HVX_Vector qs = hexrex_vloadu(tile->qs + b * 128u);
+        HVX_Vector qs;
+        if (mode != HX4_DIRECT)
+            qs = odd ? Q6_V_valign_VVR(pair[b + 5], pair[b + 4], 64) : pair[b];
+        else
+            qs = hexrex_vloadu(tile->qs + b * 128u);
         HVX_VectorPair pairs = Q6_W_vshuff_VVR(Q6_Vuh_vlsr_VuhR(qs, 4), qs, -1);
         HVX_VectorPair a = Q6_Wh_vlut16_VbVhR_nomatch(Q6_V_lo_W(pairs), table, 0);
         HVX_VectorPair c = Q6_Wh_vlut16_VbVhR_nomatch(Q6_V_hi_W(pairs), table, 0);
@@ -83,6 +96,10 @@ static inline void hexrex_hvx_unpack_hx4_tile_to_hmx_fp16(uint8_t *restrict vtcm
         dst[4u * b + 2u] = Q6_Vhf_vmpy_VhfVhf(Q6_V_lo_W(o23), v_scale_hf);
         dst[4u * b + 3u] = Q6_Vhf_vmpy_VhfVhf(Q6_V_hi_W(o23), v_scale_hf);
     }
+}
+
+static inline void hexrex_hvx_unpack_hx4_tile_to_hmx_fp16(uint8_t *restrict dst, const hx4_v81_tile_t *restrict tile) {
+    hexrex_hvx_expand_hx4((HVX_Vector *)dst, tile, HX4_DIRECT);
 }
 
 /* ============================================================================

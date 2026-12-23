@@ -218,7 +218,7 @@ static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
     int wfd = -1, afd = -1;
     hx4_v81_tile_t *w = hexrex_sess_alloc_shared(sess, 3u * wb, &wfd);
     float *a = hexrex_sess_alloc_shared(sess, ab, &afd);
-    const uint32_t sizes[] = {1, 2, 7, 16, 17, 31, 32};
+    const uint32_t sizes[] = {1, 2, 7, 16, 17, 19, 31, 32};
     uint32_t passed = 0u;
     int rc = HEXREX_ERR_INVALID;
     if (w && a) {
@@ -287,7 +287,11 @@ static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
                 rc = hexrex_sess_ring_exec_batch(sess, ops, NULL, 5u);
                 if (rc != HEXREX_OK) break;
                 if (memcmp(a + span, a + 2u * span, m * h * sizeof(float)) != 0) break;
-                if (m < 32u && (a[span + m * h] != 1.0f || a[2u * span + m * h] != -1.0f)) break;
+                /* A delayed output tile must not touch padding in any column. */
+                uint32_t j = m * h;
+                for (; j < span; ++j)
+                    if (a[span + j] != 1.0f || a[2u * span + j] != -1.0f) break;
+                if (j < span) break;
                 passed++;
             }
             hexrex_sess_unbind_ring(sess);
@@ -296,7 +300,7 @@ static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
     if (a) hexrex_sess_free_shared(sess, a, ab);
     if (w) hexrex_sess_free_shared(sess, w, 3u * wb);
     int ok = passed == sizeof(sizes) / sizeof(sizes[0]);
-    printf("[PROBE FFN] width=%u rows=1,2,7,16,17,31,32 exact=%u/7 rc=%d %s\n", width, passed, rc,
+    printf("[PROBE FFN] width=%u rows=1,2,7,16,17,19,31,32 exact=%u/8 rc=%d %s\n", width, passed, rc,
            ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -622,6 +626,10 @@ int main(int argc, char **argv) {
         ok &= check_panels(sess, 12u, 2048u, 352u, true);
         ok &= check_panels(sess, 17u, 2048u, 416u, true);
         ok &= check_panels(sess, 32u, 2048u, 1056u, true);
+        /* Odd final tiles and an unpaired output row on the short path. */
+        ok &= check_panels(sess, 19u, 7680u, 288u, true);
+        ok &= check_panels(sess, 19u, 6144u, 160u, true);
+        ok &= check_panels(sess, 19u, 2048u, 352u, false);
         ok &= check_panels(sess, 34u, 2048u, 1056u, true);
         ok &= check_panels(sess, 34u, 7680u, 288u, true);
         ok &= check_panels(sess, 34u, 6144u, 160u, true);

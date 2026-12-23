@@ -135,6 +135,23 @@ static void dsp_unpack_hx4_worker(uint32_t k0, uint32_t k1, void *arg) {
     }
 }
 
+static __attribute__((noinline)) void fold8_unpack_pairs(uint32_t count, const HVX_Vector *src, HVX_Vector *dst) {
+    for (uint32_t i = 0; i < count; ++i) {
+        hexrex_hvx_expand_hx4(dst + i * 32u, src + i * 9u, HX4_FIRST);
+        hexrex_hvx_expand_hx4(dst + i * 32u + 16u, src + i * 9u, HX4_SECOND);
+    }
+}
+
+static inline void fold8_unpack(uint8_t *dst, const uint8_t *src, uint32_t count, int staged) {
+    /* Aligned direct reads can use the same nine bounded loads as DMA. */
+    if (staged || ((uintptr_t)src & 127u) == 0u)
+        fold8_unpack_pairs(count, (const HVX_Vector *)src, (HVX_Vector *)dst);
+    else {
+        dsp_unpack_hx4_job_t job = {dst, (const hx4_v81_tile_t *)src, 0};
+        dsp_unpack_hx4_worker(0u, 2u * count, &job);
+    }
+}
+
 static inline void dsp_unpack_hx4_strip_parallel(uint8_t *wslot, const hx4_v81_tile_t *trow, uint32_t kt_cnt) {
     if (kt_cnt >= 32u && g_active_hvx_pool && g_active_hvx_pool->active_workers > 0u) {
         dsp_unpack_hx4_job_t ujob = {wslot, trow, 0};
@@ -162,14 +179,15 @@ static void dsp_pack_f16_wgt_worker(uint32_t kt0, uint32_t kt1, void *arg) {
 }
 
 /* Normal projections use at most one weight slot per panel. OUT holds
- * one FP16 result followed by the DMA queue. LM reduction uses MOE.
+ * two FP16 results followed by the DMA queue. LM reduction uses MOE.
  * A worker owns complete pairs of HX4 tiles (128-byte aligned) or complete
  * 32x2048 FP16 blocks, since each transpose reads all 32 input rows. */
-#define FOLD8_FP16_BLOCK (32u * 2048u * sizeof(uint16_t))
-#define FOLD8_FP16_GROUP 5u
+#define FOLD8_RESULT_BYTES (2u * 2048u)
+#define FOLD8_FP16_BLOCK   (32u * 2048u * sizeof(uint16_t))
+#define FOLD8_FP16_GROUP   5u
 _Static_assert(FOLD8_FP16_GROUP *FOLD8_FP16_BLOCK <= VTCM_SIZE_WGT_SLOT, "FP16 panel");
-_Static_assert(2048u + 2u * FOLD8_FP16_GROUP * FOLD8_FP16_BLOCK <= VTCM_SIZE_OUT, "FP16 staging");
-_Static_assert(2048u + 3u * (VTCM_SIZE_WGT_SLOT / 2048u) * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "HX4 staging");
+_Static_assert(FOLD8_RESULT_BYTES + 2u * FOLD8_FP16_GROUP * FOLD8_FP16_BLOCK <= VTCM_SIZE_OUT, "FP16 staging");
+_Static_assert(FOLD8_RESULT_BYTES + 3u * (VTCM_SIZE_WGT_SLOT / 2048u) * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "HX4 staging");
 _Static_assert(64u * 10240u * sizeof(uint16_t) <= VTCM_SIZE_ACT, "two activation tiles");
 
 /* Short 2048-wide projections can start HMX after two output tiles.
@@ -177,22 +195,18 @@ _Static_assert(64u * 10240u * sizeof(uint16_t) <= VTCM_SIZE_ACT, "two activation
  * seventh slot still belongs to the panel currently being unpacked. */
 #define FOLD8_SHORT_TILES 2u
 #define FOLD8_SHORT_DEPTH 7u
-_Static_assert(2048u + FOLD8_SHORT_DEPTH * FOLD8_SHORT_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT,
+_Static_assert(FOLD8_RESULT_BYTES + FOLD8_SHORT_DEPTH * FOLD8_SHORT_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT,
                "short HX4 staging");
 _Static_assert(FOLD8_SHORT_TILES * 64u * 2048u <= VTCM_SIZE_WGT_SLOT, "short HX4 panel");
-/* Four up tiles let four workers each apply SwiGLU to one completed tile. */
-#define FOLD8_FFN_TILES 4u
-_Static_assert(2048u + FOLD8_SHORT_DEPTH * FOLD8_FFN_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT,
+/* Six tiles let all HVX contexts process a SwiGLU tile. */
+#define FOLD8_FFN_TILES 6u
+_Static_assert(FOLD8_RESULT_BYTES + FOLD8_SHORT_DEPTH * FOLD8_FFN_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT,
                "FFN gate/up staging");
 _Static_assert(FOLD8_FFN_TILES * 64u * 2048u <= VTCM_SIZE_WGT_SLOT, "FFN gate/up panel");
 _Static_assert(6144u / 32u >= (FOLD8_SHORT_DEPTH - 1u) * FOLD8_FFN_TILES,
                "initial DMA submissions stay in the gate projection");
 _Static_assert((6144u / 32u) % FOLD8_FFN_TILES == 0u && (7680u / 32u) % FOLD8_FFN_TILES == 0u,
                "no panel may cross the gate/up boundary");
-/* FFN down uses the same queue with one 108 or 135 KiB tile per panel. */
-_Static_assert(2048u + FOLD8_SHORT_DEPTH * (7680u / 32u) * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "FFN down staging");
-_Static_assert((7680u / 32u) * 2048u <= VTCM_SIZE_WGT_SLOT, "FFN down panel");
-
 /* Each worker maintains its own queue of read-only DMA transfers.
  * Reuse a descriptor only after the corresponding packed panel has
  * been consumed. The expanded weight banks still alternate separately. */
@@ -225,7 +239,7 @@ static inline int fold8_ready(fold8_dma_slot_t *slot) {
 #define LM_BANK_BYTES   (LM_BANK_TILES * 64u * 2048u)
 _Static_assert(LM_GREEDY_TILES <= LM_BANK_TILES, "LM greedy panel");
 _Static_assert(2u * LM_BANK_BYTES + 64u * 2048u * sizeof(uint16_t) <= VTCM_OFF_OUT - VTCM_OFF_WGT_A, "LM VTCM");
-_Static_assert(2048u + 3u * LM_BANK_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "LM DMA staging");
+_Static_assert(FOLD8_RESULT_BYTES + 3u * LM_BANK_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "LM DMA staging");
 
 static void fold8_pack_input(const hexrex_vtcm_t *vtcm, uint8_t *act, const float *x, uint32_t rows, uint32_t K) {
     hexrex_hmx_init_identity_bias(hexrex_vtcm_bias_ptr(vtcm));
@@ -263,7 +277,7 @@ typedef struct {
     fold8_top1_t *top1;
     uint32_t rows, width, stride, kt, threads;
     int hx4, lm_head;
-    const void *up;
+    const void *up, *down;
     _Atomic uint32_t consumed;
     _Atomic uint32_t done[HEXREX_DSP_MAX_WORKERS];
 } fold8_product_job_t;
@@ -275,66 +289,62 @@ _Static_assert(2u * 32u * 7680u * sizeof(uint16_t) <= VTCM_SIZE_MOE, "FFN gate a
 _Static_assert(32u * 7680u * sizeof(uint16_t) <= FOLD8_FFN_INPUT, "FFN down input");
 _Static_assert(FOLD8_FFN_INPUT + 32u * 2048u * sizeof(uint16_t) <= VTCM_SIZE_ACT, "FFN shared input");
 
-static inline const uint8_t *fold8_source(const fold8_product_job_t *j, uint32_t tile, uint32_t split, uint32_t bytes) {
-    if (split && tile >= split) return (const uint8_t *)j->up + (tile - split) * bytes;
-    return (const uint8_t *)j->w + tile * bytes;
-}
-
 /* HMX stores interleaved pairs of rows, exactly the order consumed by
  * the next HMX activation load. Keep the FP32 SwiGLU and both FP16
  * rounding points of the four-command path. */
-static inline __attribute__((always_inline)) void fold8_glu(const fold8_product_job_t *j, uint32_t start,
-                                                            uint32_t count) {
+static inline __attribute__((always_inline)) void fold8_glu(const fold8_product_job_t *j, uint32_t n) {
     const HVX_Vector *gate = (const HVX_Vector *)hexrex_vtcm_moe_ptr(j->vtcm);
     const HVX_Vector *up = gate + (j->width / 32u) * 16u;
     HVX_Vector *dst = (HVX_Vector *)hexrex_vtcm_act_ptr(j->vtcm);
     const HVX_Vector one = Q6_V_vsplat_R(0x3c003c00);
     const uint32_t pairs = (j->rows + 1u) >> 1;
-    for (uint32_t n = start; n < start + count; n++) {
+
 #pragma unroll 2
-        for (uint32_t r = 0; r < pairs; r++) {
-            uint32_t i = n * 16u + r;
-            HVX_VectorPair g = Q6_Wqf32_vmpy_VhfVhf(gate[i], one);
-            HVX_VectorPair u = Q6_Wqf32_vmpy_VhfVhf(up[i], one);
-            HVX_Vector v0 = hexrex_hvx_swiglu_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(g)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(u)));
-            HVX_Vector v1 = hexrex_hvx_swiglu_f32(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(g)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(u)));
-            dst[i] = Q6_Vhf_equals_Wqf32(
-                Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(v1, Q6_V_vzero()), Q6_Vqf32_vadd_VsfVsf(v0, Q6_V_vzero())));
-        }
+    for (uint32_t r = 0; r < pairs; r++) {
+        uint32_t i = n * 16u + r;
+        HVX_VectorPair g = Q6_Wqf32_vmpy_VhfVhf(gate[i], one);
+        HVX_VectorPair u = Q6_Wqf32_vmpy_VhfVhf(up[i], one);
+        HVX_Vector v0 = hexrex_hvx_swiglu_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(g)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(u)));
+        HVX_Vector v1 = hexrex_hvx_swiglu_f32(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(g)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(u)));
+        dst[i] = Q6_Vhf_equals_Wqf32(
+            Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(v1, Q6_V_vzero()), Q6_Vqf32_vadd_VsfVsf(v0, Q6_V_vzero())));
     }
+}
+
+/* Start the next HMX tile before draining the previous result. Retire
+ * tiles in order so ties in the vocabulary projection keep the first ID. */
+static inline void fold8_store(const fold8_product_job_t *j, uint8_t *tile, uint32_t index) {
+    const uint8_t *src = tile + (index & 1u) * 2048u;
+    if (j->top1)
+        fold8_top1_update(j->top1, (const HVX_Vector *)src, index, j->rows);
+    else
+        hexrex_accum_out_vtcm_to_f32(j->out + index * 32u, src, j->rows, j->stride, 0);
 }
 
 /* One worker per contiguous stripe. The controller owns the HMX lock.
  * The next packed stripe can be fetched while the current stripe unpacks;
  * its expanded bank may be reused only after HMX has consumed it. */
-static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, uint32_t end, void *arg, int ffn) {
+static void fold8_run(uint32_t lane, uint32_t end, void *arg) {
     (void)end;
     fold8_product_job_t *j = arg;
     const hexrex_vtcm_t *vtcm = j->vtcm;
-    uint32_t kt = ffn ? 64u : j->kt, rows = j->rows;
-    const int hx4 = ffn || j->hx4;
+    uint32_t kt = j->kt, rows = j->rows;
+    const int hx4 = j->hx4;
     uint32_t lanes = j->threads > 1u ? j->threads - 1u : 1u;
     uint32_t tile_bytes = kt * 2048u;
     uint32_t group = hx4 ? VTCM_SIZE_WGT_SLOT / tile_bytes : FOLD8_FP16_GROUP;
-    const int lm = !ffn && j->lm_head && hx4 && kt == 64u;
+    const int lm = j->lm_head && hx4 && kt == 64u;
     /* The long LM projection sustains throughput with wider panels. */
     const int small = hx4 && kt == 64u && !lm && rows <= 32u;
-    /* A fused FFN leaves its down input in VTCM. Repeated LM slabs can
-     * also omit x, but keep their wide panels and separate activation area. */
-    const int down = !ffn && hx4 && !j->lm_head && !j->x && (kt == 192u || kt == 240u);
     if (small) group = FOLD8_SHORT_TILES;
-    if (ffn) group = FOLD8_FFN_TILES;
-    if (down) group = 1u;
     if (lm) group = j->top1 ? LM_GREEDY_TILES : LM_BANK_TILES;
-    uint32_t split = j->width / 32u;
-    uint32_t tiles = ffn ? 2u * split : split;
+    uint32_t tiles = j->width / 32u;
     uint32_t unit_bytes = hx4 ? 2u * HX4_TILE_BYTES : FOLD8_FP16_BLOCK;
     uint32_t units = hx4 ? kt / 2u : 1u;
     uint32_t chunk = group * units * unit_bytes;
     uint8_t *tile = hexrex_vtcm_out_ptr(vtcm);
     uint8_t *panel[2] = {hexrex_vtcm_wgt_a(vtcm), hexrex_vtcm_wgt_b(vtcm)};
     uint8_t *act = hexrex_vtcm_act_ptr(vtcm);
-    if (ffn) act += FOLD8_FFN_INPUT;
     if (lm) {
         panel[1] = panel[0] + LM_BANK_BYTES;
         act = panel[1] + LM_BANK_BYTES;
@@ -345,28 +355,22 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
      * The longer reductions leave less time to help on large LM batches. */
     uint32_t assist = 0u;
     if (j->threads == 6u) {
-        if (ffn)
-            assist = 19u;
-        else if (down)
-            assist = kt == 240u ? 10u : 8u;
-        else if (small)
+        if (small)
             assist = 4u;
         else if (lm && rows <= 16u)
             assist = 44u;
     }
     int worker = lane || j->threads == 1u || assist;
     uint32_t id = lane ? lane - 1u : 0u;
-    const int parallel_glu = ffn && j->threads == 6u;
-    const int glu_worker = parallel_glu && lane && id < FOLD8_FFN_TILES;
     /* A fast worker can start the last DMA while a slower worker still
      * unpacks the previous use of that bank. Never repartition a tail:
      * truncate each worker's own stripe to the remaining units. */
     const uint32_t shared = group * units - assist;
     const uint32_t lo = controller && assist ? shared : shared * id / lanes;
     const uint32_t limit = controller && assist ? group * units : shared * (id + 1u) / lanes;
-    const uint32_t depth = (small || down) ? FOLD8_SHORT_DEPTH : hx4 ? 3u : 2u;
+    const uint32_t depth = small ? FOLD8_SHORT_DEPTH : hx4 ? 3u : 2u;
     const uint32_t lead = depth - 1u;
-    uint8_t *stage = tile + 2048u;
+    uint8_t *stage = tile + FOLD8_RESULT_BYTES;
     fold8_dma_slot_t slots[FOLD8_SHORT_DEPTH];
     uint32_t read = 0u, tail = 0u;
     const int active = worker && lo < tiles * units;
@@ -387,7 +391,7 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
     for (uint32_t nt = 0; nt < tiles; nt += group) {
         uint32_t count = tiles - nt < group ? tiles - nt : group;
         if (worker && lo < count * units) {
-            const uint8_t *src = fold8_source(j, nt, ffn ? split : 0u, units * unit_bytes);
+            const uint8_t *src = (const uint8_t *)j->w + nt * units * unit_bytes;
             uint32_t n = count * units;
             uint32_t hi = n < limit ? n : limit;
             if (staged) staged = fold8_ready(&slots[read]);
@@ -398,7 +402,7 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
                     uint32_t last = rem < limit ? rem : limit;
                     uint32_t push = tail + 1u == depth ? 0u : tail + 1u;
                     fold8_submit(&slots[push], &slots[tail], stage + push * chunk + lo * unit_bytes,
-                                 fold8_source(j, next, ffn ? split : 0u, units * unit_bytes) + lo * unit_bytes,
+                                 (const uint8_t *)j->w + next * units * unit_bytes + lo * unit_bytes,
                                  (last - lo) * unit_bytes);
                     tail = push;
                 }
@@ -408,12 +412,8 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
             if (nt >= 2u * group) {
                 while (atomic_load_explicit(&j->consumed, memory_order_acquire) < nt - group) {}
             }
-            /* Reusing this bank implies HMX has stored the up panel from
-             * two iterations ago. Its gate and up results stay in MOE. */
-            if (glu_worker && nt >= split + 2u * group) fold8_glu(j, nt - split - 2u * group + id, 1u);
             if (hx4) {
-                dsp_unpack_hx4_job_t job = {panel[bank], (const hx4_v81_tile_t *)src, staged};
-                dsp_unpack_hx4_worker(2u * lo, 2u * hi, &job);
+                fold8_unpack(panel[bank] + lo * 4096u, src + lo * unit_bytes, hi - lo, staged);
             } else {
                 for (uint32_t i = lo; i < hi; ++i)
                     hexrex_pack_wgt_nk_fp16_to_vtcm(panel[bank] + i * unit_bytes,
@@ -425,14 +425,11 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
             for (uint32_t i = 0; i + 1u < j->threads; ++i)
                 while (atomic_load_explicit(&j->done[i], memory_order_acquire) <= nt) {}
             for (uint32_t t = 0; t < count; ++t) {
-                if (ffn) {
-                    uint8_t *dst = hexrex_vtcm_moe_ptr(vtcm) + (nt + t) * 2048u;
-                    hexrex_hmx_mpy_fp16_32x32(act, panel[bank] + t * tile_bytes, dst, hexrex_vtcm_bias_ptr(vtcm), kt);
-                    continue;
-                }
-                if (j->top1) {
-                    hexrex_hmx_mpy_fp16_32x32(act, panel[bank] + t * tile_bytes, tile, hexrex_vtcm_bias_ptr(vtcm), kt);
-                    fold8_top1_update(j->top1, (const HVX_Vector *)tile, nt + t, rows);
+                if (rows <= 32u) {
+                    uint32_t index = nt + t;
+                    hexrex_hmx_mpy_fp16_32x32(act, panel[bank] + t * tile_bytes, tile + (index & 1u) * 2048u,
+                                              hexrex_vtcm_bias_ptr(vtcm), kt);
+                    if (index) fold8_store(j, tile, index - 1u);
                     continue;
                 }
                 for (uint32_t m = 0; m < rows; m += 32u) {
@@ -443,28 +440,128 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
                 }
             }
             atomic_store_explicit(&j->consumed, nt + count, memory_order_release);
-            /* Workers may refill the expanded bank during this panel's SwiGLU. */
-            if (ffn && !parallel_glu && nt >= split) fold8_glu(j, nt - split, count);
         }
         bank ^= 1u;
     }
-    /* The final two panels have no subsequent bank reuse. Finish both
-     * before the pool joins and starts the down projection. */
-    if (glu_worker) {
-        while (atomic_load_explicit(&j->consumed, memory_order_acquire) < tiles) {}
-        fold8_glu(j, split - 2u * group + id, 1u);
-        fold8_glu(j, split - group + id, 1u);
-    }
+    if (controller && rows <= 32u && tiles) fold8_store(j, tile, tiles - 1u);
     /* Drain even if an incomplete descriptor forced direct reads. */
     if (active) (void)Q6_R_dmwait();
 }
 
-static void fold8_run(uint32_t lane, uint32_t end, void *arg) {
-    fold8_run_impl(lane, end, arg, 0);
+/* Gate, up and down use a single queue. One DMA unit is two HX4 tiles,
+ * or nine HVX vectors. Down panels are smaller than gate/up panels.
+ * Keep each thread inside its original slot even as the split changes. */
+#define FFN_PAIRS       (FOLD8_FFN_TILES * 32u)
+#define FFN_PAIR_BYTES  (2u * HX4_TILE_BYTES)
+#define FFN_STAGE_BYTES (FFN_PAIRS * FFN_PAIR_BYTES)
+_Static_assert(HEXREX_DSP_MAX_WORKERS == 5u && FOLD8_FFN_TILES == 6u, "Fold8 FFN partition");
+_Static_assert(FFN_PAIRS == 192u && FFN_PAIR_BYTES == 1152u, "Fold8 staging units");
+
+typedef struct {
+    uint32_t first, count;
+} fold8_stripe_t;
+
+static inline fold8_stripe_t fold8_stripe(uint32_t pairs, uint32_t assist, uint32_t id, uint32_t threads) {
+    if (threads == 6u && id == 5u) return (fold8_stripe_t){pairs - assist, assist};
+    if (threads == 6u) {
+        pairs -= assist;
+        threads--;
+    }
+    uint32_t first = pairs * id / threads;
+    return (fold8_stripe_t){first, pairs * (id + 1u) / threads - first};
+}
+
+static inline const uint8_t *fold8_ffn_src(const fold8_product_job_t *j, uint32_t i, uint32_t split,
+                                           uint32_t down_pairs, uint32_t gate_first, uint32_t down_first) {
+    if (i >= 2u * split)
+        return (const uint8_t *)j->down + ((i - 2u * split) * down_pairs + down_first) * FFN_PAIR_BYTES;
+    const uint8_t *weights = i < split ? j->w : j->up;
+    uint32_t offset = i < split ? i : i - split;
+    return weights + (offset * FFN_PAIRS + gate_first) * FFN_PAIR_BYTES;
+}
+
+static inline void fold8_glu_panel(const fold8_product_job_t *j, uint32_t panel, uint32_t id) {
+    for (uint32_t t = id; t < FOLD8_FFN_TILES; t += j->threads) fold8_glu(j, panel * FOLD8_FFN_TILES + t);
 }
 
 static void fold8_ffn_run(uint32_t lane, uint32_t end, void *arg) {
-    fold8_run_impl(lane, end, arg, 1);
+    (void)end;
+    fold8_product_job_t *j = arg;
+    const hexrex_vtcm_t *v = j->vtcm;
+    const uint32_t id = lane ? lane - 1u : j->threads - 1u;
+    const uint32_t split = j->width / (32u * FOLD8_FFN_TILES);
+    const uint32_t down_pairs = j->width / 64u, finish = 2u * split + 64u;
+    const fold8_stripe_t gate = fold8_stripe(FFN_PAIRS, 28u, id, j->threads);
+    const fold8_stripe_t down = fold8_stripe(down_pairs, down_pairs == 120u ? 10u : 6u, id, j->threads);
+    /* Match the source offset modulo 1 KiB. With six threads the five
+     * worker stripes shrink from 32/33 pairs to 22/18 and the controller
+     * from 28 to 10/6. Smaller pools have at least 14 spare pairs each. */
+    uint32_t pad = ((down.first - gate.first) & 7u) * FFN_PAIR_BYTES;
+    uint8_t *out = hexrex_vtcm_out_ptr(v);
+    uint8_t *input = hexrex_vtcm_act_ptr(v) + FOLD8_FFN_INPUT;
+    uint8_t *stage = out + FOLD8_RESULT_BYTES + gate.first * FFN_PAIR_BYTES;
+    fold8_dma_slot_t slots[FOLD8_SHORT_DEPTH];
+    const uint32_t lead = FOLD8_SHORT_DEPTH - 1u;
+    for (uint32_t i = 0; i < lead; i++) {
+        fold8_submit(&slots[i], i ? &slots[i - 1u] : NULL, stage + i * FFN_STAGE_BYTES,
+                     (const uint8_t *)j->w + i * FFN_STAGE_BYTES + gate.first * FFN_PAIR_BYTES,
+                     gate.count * FFN_PAIR_BYTES);
+    }
+    if (!lane) fold8_pack_input(v, input, j->x, j->rows, 2048u);
+    uint32_t read = 0, push = lead, tail = lead - 1u;
+    int staged = 1;
+    for (uint32_t i = 0; i < finish; i++) {
+        const int is_down = i >= 2u * split;
+        const fold8_stripe_t stripe = is_down ? down : gate;
+        if (staged) staged = fold8_ready(slots + read);
+        const uint8_t *src;
+        if (staged) {
+            uint32_t p = i + lead;
+            if (p < finish) {
+                const uint8_t *w = fold8_ffn_src(j, p, split, down_pairs, gate.first, down.first);
+                uint8_t *dst = stage + push * FFN_STAGE_BYTES + (p < 2u * split ? 0u : pad);
+                fold8_submit(slots + push, slots + tail, dst, w,
+                             FFN_PAIR_BYTES * (p < 2u * split ? gate.count : down.count));
+                tail = push;
+                push = push + 1u == FOLD8_SHORT_DEPTH ? 0u : push + 1u;
+            }
+            src = stage + read * FFN_STAGE_BYTES + (is_down ? pad : 0u);
+            read = read + 1u == FOLD8_SHORT_DEPTH ? 0u : read + 1u;
+        } else {
+            src = fold8_ffn_src(j, i, split, down_pairs, gate.first, down.first);
+        }
+        /* Reusing this bank means HMX has stored the result from i-2.
+         * Overlap the last two SwiGLU panels with the first down unpack. */
+        if (i >= 2u)
+            while (atomic_load_explicit(&j->consumed, memory_order_acquire) < i - 1u) {}
+        if (i >= split + 2u && i <= 2u * split) fold8_glu_panel(j, i - split - 2u, id);
+        uint8_t *bank = i & 1u ? hexrex_vtcm_wgt_b(v) : hexrex_vtcm_wgt_a(v);
+        fold8_unpack(bank + stripe.first * 4096u, src, stripe.count, staged);
+        if (i == 2u * split) {
+            while (atomic_load_explicit(&j->consumed, memory_order_acquire) < i) {}
+            fold8_glu_panel(j, split - 1u, id);
+        }
+        if (lane)
+            atomic_store_explicit(&j->done[id], i + 1u, memory_order_release);
+        else {
+            for (uint32_t k = 0; k + 1u < j->threads; k++)
+                while (atomic_load_explicit(&j->done[k], memory_order_acquire) <= i) {}
+            if (!is_down) {
+                for (uint32_t t = 0; t < FOLD8_FFN_TILES; ++t)
+                    hexrex_hmx_mpy_fp16_32x32(input, bank + t * 64u * 2048u,
+                                              hexrex_vtcm_moe_ptr(v) + (i * FOLD8_FFN_TILES + t) * 2048u,
+                                              hexrex_vtcm_bias_ptr(v), 64u);
+            } else {
+                uint32_t index = i - 2u * split;
+                hexrex_hmx_mpy_fp16_32x32(hexrex_vtcm_act_ptr(v), bank, out + (index & 1u) * 2048u,
+                                          hexrex_vtcm_bias_ptr(v), 2u * down_pairs);
+                if (index) fold8_store(j, out, index - 1u);
+            }
+            atomic_store_explicit(&j->consumed, i + 1u, memory_order_release);
+        }
+    }
+    if (!lane) fold8_store(j, out, 63u);
+    (void)Q6_R_dmwait();
 }
 
 static void fold8_product(const hexrex_vtcm_t *vtcm, const float *x, const void *w, float *out, uint32_t rows,
@@ -490,11 +587,17 @@ int hexrex_v81_ffn_hx4(const hexrex_vtcm_t *vtcm, const float *x, const void *ga
         (width != 6144u && width != 7680u))
         return HEXREX_ERR_INVALID;
     uint32_t threads = g_active_hvx_pool ? g_active_hvx_pool->active_workers + 1u : 1u;
-    fold8_product_job_t job = {
-        .vtcm = vtcm, .x = x, .w = gate, .up = up, .rows = rows, .width = width, .threads = threads};
+    fold8_product_job_t job = {.vtcm = vtcm,
+                               .x = x,
+                               .w = gate,
+                               .up = up,
+                               .down = down,
+                               .out = out,
+                               .stride = 2048u,
+                               .rows = rows,
+                               .width = width,
+                               .threads = threads};
     hexrex_dsp_pool_parallel_for(g_active_hvx_pool, threads, 1u, fold8_ffn_run, &job);
-    /* The activation and identity bias are already in VTCM. */
-    fold8_product(vtcm, NULL, down, out, rows, 2048u, 2048u, width >> 5, 1, 0);
     return HEXREX_OK;
 }
 
