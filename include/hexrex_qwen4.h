@@ -117,9 +117,19 @@ typedef struct {
     size_t expert_w2_bytes;
     size_t expert_slab_bytes;
 
-    /* Resident dense weights (allocated only for non-expert dense tensors when UFS-streaming!) */
-    uint8_t **dense_allocs;
-    uint32_t num_dense_allocs;
+    /* Resident dense weights DMA-BUF arena (packs non-expert dense tensors in UFS streaming mode) */
+    hexrex_dsp_session_t *dense_sess;
+    uint8_t *dense_arena;
+    size_t dense_bytes;
+    size_t dense_cursor;
+    int dense_fd;
+
+    /* Active contiguous weights arena for DSP SPSC ring (points to dense_arena or hxr.map_base) */
+    uint8_t *weights_arena;
+    size_t weights_bytes;
+    int weights_fd;
+    uint64_t inv_freq_off;
+    bool weights_ring_ready;
 
     hxr_tensor_t embed_tokens;
     hxr_tensor_t lm_head;
@@ -142,35 +152,66 @@ typedef struct {
     uint32_t cur_pos;
     int32_t prev_tok[2]; /* Rolling trigram history (t_{i-2}, t_{i-1}) for Engram 3-gram lookup */
 
-    /* Recurrent state for Gated DeltaNet layers:
-     *   - gdn_S[l]: [gdn_val_heads, gdn_head_dim, gdn_head_dim] FP32
-     *   - gdn_conv[l]: [gdn_conv_k - 1, qkv_dim] FP32 */
+    /* Contiguous 128B-aligned DMA-BUF activation + state + UFS expert staging arena */
+    hexrex_dsp_session_t *acts_sess;
+    uint8_t *acts_arena;
+    size_t acts_bytes;
+    int acts_fd;
+    bool dsp_ring_active;
+    bool needs_full_inval;
+    uint64_t off_u;
+    uint64_t off_norm;
+    uint64_t off_y;
+    uint64_t off_qkv;
+    uint64_t off_z;
+    uint64_t off_ba;
+    uint64_t off_gdn_out;
+    uint64_t off_attn_out;
+    uint64_t off_router;
+    uint64_t off_moe_acc;
+    uint64_t off_moe_h1;
+    uint64_t off_moe_h3;
+    uint64_t off_moe_out;
+    uint64_t off_engram_raw;
+    uint64_t off_engram_k;
+    uint64_t off_engram_v;
+    uint64_t off_expert_slabs;
+    uint64_t expert_slab_stride;
+    uint64_t off_gdn_desc[QWEN4_MAX_LAYERS];
+    uint64_t off_gqa_desc[QWEN4_MAX_LAYERS];
+    uint64_t off_gdn_S[QWEN4_MAX_LAYERS];
+    uint64_t off_gdn_conv[QWEN4_MAX_LAYERS];
+    uint64_t off_k_cache[QWEN4_MAX_LAYERS];
+    uint64_t off_v_cache[QWEN4_MAX_LAYERS];
+
+    /* Recurrent state for Gated DeltaNet layers (carved from acts_arena!) */
     float *gdn_S[QWEN4_MAX_LAYERS];
     float *gdn_conv[QWEN4_MAX_LAYERS];
 
-    /* KV cache for Full Attention layers: [max_seq, attn_kv_heads * attn_head_dim] FP32 */
+    /* KV cache for Full Attention layers: [max_seq, attn_kv_heads * attn_head_dim] FP32 (carved from acts_arena!) */
     float *k_cache[QWEN4_MAX_LAYERS];
     float *v_cache[QWEN4_MAX_LAYERS];
 
-    /* Reusable scratch buffers (zero per-step mallocs!) */
-    float *buf_streams;     /* [hc_count, H] */
+    /* Reusable scratch buffers (zero per-step mallocs; buf_u..buf_expert_slab carved from acts_arena!) */
+    float *buf_streams; /* [hc_count, H] */
     float *buf_streams_tmp; /* [hc_count, H] */
-    float *buf_u;           /* [H] */
-    float *buf_norm;        /* [H] */
-    float *buf_y;           /* [H] */
-    float *buf_qkv;         /* [max(gdn_qkv, attn_q+2*kv)] */
-    float *buf_z;           /* [val_dim] */
-    float *buf_ba;          /* [val_heads * 2] */
-    float *buf_gdn_out;     /* [val_dim] */
-    float *buf_router;      /* [num_experts] */
-    float *buf_moe_acc;     /* [H] */
-    float *buf_moe_h1;      /* [moe_inter] */
-    float *buf_moe_h3;      /* [moe_inter] */
-    float *buf_moe_out;     /* [H] */
-    float *buf_engram_raw;  /* [H] */
-    float *buf_engram_k;    /* [H] */
-    float *buf_engram_v;    /* [H] */
-    uint8_t *buf_expert_slab; /* [expert_slab_bytes] — mirrors VTCM staging slot! */
+    float *buf_u; /* [H] */
+    float *buf_norm; /* [H] */
+    float *buf_y; /* [H] */
+    float *buf_qkv; /* [max(gdn_qkv, attn_q+2*kv)] */
+    float *buf_z; /* [val_dim] */
+    float *buf_ba; /* [val_heads * 2] */
+    float *buf_gdn_out; /* [val_dim] */
+    float *buf_attn_out; /* [attn_q] */
+    float *buf_router; /* [num_experts] */
+    float *buf_moe_acc; /* [H] */
+    float *buf_moe_h1; /* [moe_inter] */
+    float *buf_moe_h3; /* [moe_inter] */
+    float *buf_moe_out; /* [H] */
+    float *buf_engram_raw; /* [H] */
+    float *buf_engram_k; /* [H] */
+    float *buf_engram_v; /* [H] */
+    uint8_t *buf_expert_slab; /* [QWEN4_MAX_TOP_K * expert_slab_stride] — UFS staging for VTCM MoE! */
 
     /* Live MoE / UFS telemetry */
     uint64_t experts_executed;

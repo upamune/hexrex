@@ -667,6 +667,128 @@ int main(void) {
     printf("[LFM3-L0-32] 11-Op Fused Conv+SwiGLU M=32 (HMX+HVX): h_cos=%.6f state_cos=%.6f pcycles=%llu\n",
            cos_l0_h_m32, cos_l0_cs_m32, (unsigned long long)cyc_l0_m32);
 
+    /* 6c. Multi-Arena Slot 1 (DFlash2-style concurrent arena) + DConv2 + COPY + COMMIT_TREE_HVX! */
+    static uint8_t w1_slab[32u * 1024u] __attribute__((aligned(128)));
+    static uint8_t a1_slab[64u * 1024u] __attribute__((aligned(128)));
+    memset(w1_slab, 0, sizeof(w1_slab));
+    memset(a1_slab, 0, sizeof(a1_slab));
+    g_fd_table[4] = w1_slab;
+    g_fd_table[5] = a1_slab;
+
+    /* Populate Slot 1 DConv2 test data (M=2, D=64, group=16, NG=4) */
+    const uint32_t dc_m = 2u, dc_d = 64u, dc_g = 16u, dc_ng = 4u;
+    const size_t s1_w_base = 0u;
+    const size_t s1_a_x = 0u, s1_a_kc = 2048u, s1_a_out = 4096u, s1_a_copy = 6144u;
+    const size_t s1_a_commit = 8192u, s1_a_cstate = 12288u, s1_a_tbx = 16384u;
+    const size_t s1_a_kcache = 20480u, s1_a_vcache = 24576u, s1_a_tk = 28672u, s1_a_tv = 32768u;
+    float *s1_base = (float *)(w1_slab + s1_w_base);
+    float *s1_x = (float *)(a1_slab + s1_a_x);
+    float *s1_kc = (float *)(a1_slab + s1_a_kc);
+    for (uint32_t i = 0u; i < 4u * dc_d; ++i) s1_base[i] = 0.25f + 0.001f * (float)i;
+    for (uint32_t i = 0u; i < dc_m * dc_d; ++i) s1_x[i] = 0.5f - 0.004f * (float)i;
+    for (uint32_t i = 0u; i < dc_m * 4u * dc_ng; ++i) s1_kc[i] = 0.1f * (float)((int)(i % 7u) - 3);
+
+    /* Populate Slot 1 COMMIT_TREE_HVX test data (commit 2 accepted nodes: 0, 2 into cur_pos=1) */
+    float *cs1 = (float *)(a1_slab + s1_a_cstate);
+    float *tbx1 = (float *)(a1_slab + s1_a_tbx);
+    uint16_t *tk1 = (uint16_t *)(a1_slab + s1_a_tk);
+    uint16_t *tv1 = (uint16_t *)(a1_slab + s1_a_tv);
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        for (uint32_t d = 0u; d < dc_d; ++d) cs1[r * dc_d + d] = (float)(100u + r);
+    }
+    for (uint32_t n = 0u; n < 4u; ++n) {
+        for (uint32_t d = 0u; d < dc_d; ++d) {
+            tbx1[n * dc_d + d] = (float)(200u + n);
+            tk1[n * dc_d + d] = (uint16_t)(300u + n);
+            tv1[n * dc_d + d] = (uint16_t)(400u + n);
+        }
+    }
+    hexrex_commit_tree_desc_t *cdesc = (hexrex_commit_tree_desc_t *)(a1_slab + s1_a_commit);
+    memset(cdesc, 0, sizeof(*cdesc));
+    cdesc->num_conv_layers = 1u;
+    cdesc->num_attn_layers = 1u;
+    cdesc->conv_dim = dc_d;
+    cdesc->kv_row_bytes = dc_d * (uint32_t)sizeof(uint16_t);
+    cdesc->conv_state_off[0] = s1_a_cstate;
+    cdesc->tree_bx_off[0] = s1_a_tbx;
+    cdesc->k_cache_off[0] = s1_a_kcache;
+    cdesc->v_cache_off[0] = s1_a_vcache;
+    cdesc->tree_k_off[0] = s1_a_tk;
+    cdesc->tree_v_off[0] = s1_a_tv;
+    cdesc->accepted_nodes[0] = 0u;
+    cdesc->accepted_nodes[1] = 2u;
+
+    const uint32_t slot1_f = HEXREX_FLAG_ARENA_SLOTS(1u, 1u);
+    hexrex_cmd_t s1_cmds[5];
+    memset(s1_cmds, 0, sizeof(s1_cmds));
+    /* 0: BIND_ARENA slot 1 */
+    s1_cmds[0].opcode = HEXREX_OP_BIND_ARENA;
+    s1_cmds[0].aux0 = 1u;
+    s1_cmds[0].aux1 = 4u;
+    s1_cmds[0].m = 5u;
+    s1_cmds[0].b_va = sizeof(w1_slab);
+    s1_cmds[0].c_va = sizeof(a1_slab);
+    /* 1: DCONV2_HVX on slot 1 (full inval first, skip flush) */
+    s1_cmds[1].opcode = HEXREX_OP_DCONV2_HVX;
+    s1_cmds[1].flags = slot1_f | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+    s1_cmds[1].m = dc_m;
+    s1_cmds[1].k = dc_d;
+    s1_cmds[1].aux0 = dc_g;
+    s1_cmds[1].a_va = s1_a_x;
+    s1_cmds[1].d_va = s1_a_kc;
+    s1_cmds[1].b_va = s1_w_base;
+    s1_cmds[1].c_va = s1_a_out;
+    /* 2: COPY_HVX on slot 1 (copy s1_a_out -> s1_a_copy with surgical flush) */
+    s1_cmds[2].opcode = HEXREX_OP_COPY_HVX;
+    s1_cmds[2].flags = slot1_f | HEXREX_FLAG_SKIP_CACHE_INVAL;
+    s1_cmds[2].m = dc_m;
+    s1_cmds[2].k = dc_d * (uint32_t)sizeof(float);
+    s1_cmds[2].a_va = s1_a_out;
+    s1_cmds[2].c_va = s1_a_copy;
+    s1_cmds[2].sync_out_bytes = dc_m * dc_d * (uint32_t)sizeof(float);
+    /* 3: COMMIT_TREE_HVX on slot 1 (commit 2 accepted nodes at cur_pos=1, full flush to host) */
+    s1_cmds[3].opcode = HEXREX_OP_COMMIT_TREE_HVX;
+    s1_cmds[3].flags = slot1_f | HEXREX_FLAG_SKIP_CACHE_INVAL;
+    s1_cmds[3].m = 2u;
+    s1_cmds[3].aux0 = 1u;
+    s1_cmds[3].a_va = s1_a_commit;
+    /* 4: UNBIND_ARENA slot 1 (leaving slot 0 untouched!) */
+    s1_cmds[4].opcode = HEXREX_OP_UNBIND_ARENA;
+    s1_cmds[4].aux0 = 1u;
+
+    uint64_t cyc_slot1 = 0u;
+    for (int i = 0; i < 5; ++i) {
+        s1_cmds[i].seq = ++seq;
+        while (!hexrex_ring_sq_push(shm, &s1_cmds[i])) sched_yield();
+        hexrex_cpl_t cpl;
+        while (!hexrex_ring_cq_pop(shm, &cpl)) sched_yield();
+        if (cpl.seq != s1_cmds[i].seq || cpl.status != HEXREX_OK) {
+            printf("[FAIL] Slot 1 multi-arena op %d failed: status=%d\n", i, (int)cpl.status);
+            return 12;
+        }
+        cyc_slot1 += cpl.pcycles;
+    }
+
+    /* Verify Slot 1 DConv2 + COPY_HVX + COMMIT_TREE_HVX results bit-accurately */
+    const float *got_cp = (const float *)(a1_slab + s1_a_copy);
+    float s1_dc_err = 0.0f;
+    for (uint32_t m = 0u; m < dc_m; ++m) {
+        for (uint32_t d = 0u; d < dc_d; ++d) {
+            uint32_t g = d / dc_g;
+            float ref = (s1_base[d] + s1_kc[m * 4u * dc_ng + g]) * s1_x[m * dc_d + d];
+            if (m > 0u) ref += (s1_base[dc_d + d] + s1_kc[m * 4u * dc_ng + dc_ng + g]) * s1_x[(m - 1u) * dc_d + d];
+            float e = fabsf(got_cp[m * dc_d + d] - ref);
+            if (e > s1_dc_err) s1_dc_err = e;
+        }
+    }
+    const uint16_t *kc1 = (const uint16_t *)(a1_slab + s1_a_kcache);
+    const uint16_t *vc1 = (const uint16_t *)(a1_slab + s1_a_vcache);
+    bool commit_ok =
+        (cs1[0] == 102.0f && cs1[3u * dc_d] == 105.0f && cs1[4u * dc_d] == 200.0f && cs1[5u * dc_d] == 202.0f &&
+         kc1[1u * dc_d] == 300u && kc1[2u * dc_d] == 302u && vc1[1u * dc_d] == 400u && vc1[2u * dc_d] == 402u);
+    printf("[SKEL-SLOT1] Multi-Arena Slot1 BIND+DConv2+COPY+COMMIT_TREE+UNBIND: dc_err=%.7f commit=%s pcycles=%llu\n",
+           s1_dc_err, commit_ok ? "EXACT" : "FAIL", (unsigned long long)cyc_slot1);
+
     /* Shutdown live ring worker cleanly */
     hexrex_cmd_t stop_cmd;
     memset(&stop_cmd, 0, sizeof(stop_cmd));
@@ -676,8 +798,8 @@ int main(void) {
     pthread_join(th_ring, NULL);
 
     if (warg.rc != AEE_SUCCESS || !(cos_l0_h_m1 >= 0.9999) || !(cos_l0_cs_m1 >= 0.9999) || !(cos_l0_h_m32 >= 0.9999) ||
-        !(cos_l0_cs_m32 >= 0.9999)) {
-        printf("[FAIL] Real LFM3-1.7B Full Layer-0 11-op SPSC ring parity failed!\n");
+        !(cos_l0_cs_m32 >= 0.9999) || s1_dc_err > 1e-5f || !commit_ok) {
+        printf("[FAIL] Real LFM3-1.7B Full Layer-0 / Multi-Arena Slot 1 SPSC ring parity failed!\n");
         return 13;
     }
 

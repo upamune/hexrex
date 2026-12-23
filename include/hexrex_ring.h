@@ -44,7 +44,9 @@ typedef struct __attribute__((aligned(128))) {
     uint64_t e_va;          /* Optional 5th buffer (scales / gate / expert_weights) */
     float fparam0;       /* Scalar float param (e.g., eps, scale) */
     float fparam1;       /* Scalar float param (e.g., theta) */
-    uint32_t reserved[10];
+    uint32_t sync_in_bytes;  /* Optional surgical DCACHE inval range from a_va (0 = full arena) */
+    uint32_t sync_out_bytes; /* Optional surgical DCACHE flush range from c_va (0 = full arena) */
+    uint32_t reserved[8];
 } hexrex_cmd_t;
 
 _Static_assert(sizeof(hexrex_cmd_t) == 128, "hexrex_cmd_t must be 128 bytes");

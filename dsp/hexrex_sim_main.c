@@ -47,6 +47,18 @@ extern int hexrex_v81_gdn_hmx_chunk32(const hexrex_vtcm_t *vtcm, const uint16_t 
                                       const uint16_t *v_fp16, const float *decay_g, const float *beta, float *state_f32,
                                       float *out_f32);
 
+extern int hexrex_v81_linear_f32_f32_hvx(const float *x_f32, const float *w_f32, float *y_f32, uint32_t M, uint32_t N,
+                                         uint32_t K);
+
+extern int hexrex_v81_moe_vtcm_fused_expert_f32(const hexrex_vtcm_t *vtcm, const float *x_in_f32,
+                                                const float *w_gate_f32, const float *w_up_f32, const float *w_down_f32,
+                                                float router_weight, float *y_accum_f32, uint32_t H, uint32_t I);
+
+extern int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M,
+                                   uint32_t cur_pos, uint32_t pos0, uint32_t flags);
+
+extern int hexrex_v81_gdn_step_hvx(const hexrex_gdn_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M);
+
 static uint32_t rng_state = 0x12345678u;
 static float rand_sym(float scale) {
     rng_state = rng_state * 1664525u + 1013904223u;
@@ -525,16 +537,541 @@ int main(void) {
                (unsigned)total_hvx, (unsigned long long)c1_m, (unsigned)total_hvx, (unsigned long long)cm_m,
                (double)c1_m / (double)(cm_m ? cm_m : 1u), max_diff_m);
 
-        hexrex_v81_set_active_pool(NULL);
-        hexrex_dsp_pool_release_hvx(&pool);
-        hexrex_dsp_pool_destroy(&pool);
-
         if (rc != 0 || max_diff_g > 1e-6f || max_diff_m > 1e-6f) {
             printf("[FAIL] Multi-HVX parallel parity failed!\n");
+            hexrex_v81_set_active_pool(NULL);
+            hexrex_dsp_pool_release_hvx(&pool);
+            hexrex_dsp_pool_destroy(&pool);
             if (hmx_ok) qurt_hmx_unlock();
             if (hvx_rc == QURT_EOK) qurt_hvx_unlock();
             return 8;
         }
+
+        /* 9. New Hexagon v81 6x HVX-128B Full-Model Offload Kernels Gate!
+         *    9A: GQA Attention (LFM3 Causal+Sliding+Gate, DFlash2 Bidir+Interleaved, Tree+KV_F32)
+         *    9B: Qwen4 Gated DeltaNet (6x HVX parallel over val_heads, 1T vs MT)
+         *    9C: DFlash2 Dynamic Conv-2, LFM3 ShortConv-7 Tree, FP32 Linear & FP32 VTCM MoE */
+        {
+            static uint8_t s_w[160u * 1024u] __attribute__((aligned(128)));
+            static uint8_t s_a[320u * 1024u] __attribute__((aligned(128)));
+            memset(s_w, 0, sizeof(s_w));
+            memset(s_a, 0, sizeof(s_a));
+
+            /* ---- 9A-1: LFM3 Causal + Sliding(W=8) + Sigmoid Gate + FP16 KV (1T vs 6T) ---- */
+            {
+                const uint32_t H = 16u, KVH = 4u, D = 64u, M = 4u, cur_pos = 6u, win = 8u;
+                const uint32_t gqa = H / KVH;
+                const float eps = 1e-5f, scale = 1.0f / sqrtf((float)D);
+                const size_t w_qn = 0u, w_kn = 256u, w_inv = 512u;
+                const size_t a_q = 0u, a_k = 16384u, a_v = 24576u, a_gate = 32768u, a_out = 40960u;
+                const size_t a_kc = 65536u, a_vc = 98304u;
+
+                float *qn = (float *)(s_w + w_qn);
+                float *kn = (float *)(s_w + w_kn);
+                float *inv = (float *)(s_w + w_inv);
+                for (uint32_t d = 0u; d < D; ++d) {
+                    qn[d] = 0.85f + 0.005f * (float)d;
+                    kn[d] = 0.90f + 0.004f * (float)d;
+                }
+                for (uint32_t i = 0u; i < D / 2u; ++i) {
+                    inv[i] = powf(10000.0f, -2.0f * (float)i / (float)D);
+                }
+
+                static float q_orig[4u * 16u * 64u], k_orig[4u * 4u * 64u], v_orig[4u * 4u * 64u], g_orig[4u * 16u];
+                static uint16_t kc_init[16u * 4u * 64u], vc_init[16u * 4u * 64u];
+                static float out_1t[4u * 16u * 64u], out_mt[4u * 16u * 64u], out_ref[4u * 16u * 64u];
+                for (uint32_t i = 0u; i < M * H * D; ++i) q_orig[i] = rand_sym(0.5f);
+                for (uint32_t i = 0u; i < M * KVH * D; ++i) {
+                    k_orig[i] = rand_sym(0.5f);
+                    v_orig[i] = rand_sym(0.5f);
+                }
+                for (uint32_t i = 0u; i < M * H; ++i) g_orig[i] = rand_sym(1.5f);
+                for (uint32_t i = 0u; i < cur_pos * KVH * D; ++i) {
+                    kc_init[i] = hexrex_f32_to_fp16(rand_sym(0.4f));
+                    vc_init[i] = hexrex_f32_to_fp16(rand_sym(0.4f));
+                }
+
+                hexrex_gqa_desc_t gd;
+                memset(&gd, 0, sizeof(gd));
+                gd.q_off = a_q;
+                gd.k_off = a_k;
+                gd.v_off = a_v;
+                gd.gate_off = a_gate;
+                gd.out_off = a_out;
+                gd.k_cache_off = a_kc;
+                gd.v_cache_off = a_vc;
+                gd.q_norm_w_off = w_qn;
+                gd.k_norm_w_off = w_kn;
+                gd.inv_freq_w_off = w_inv;
+                gd.num_heads = H;
+                gd.num_kv_heads = KVH;
+                gd.head_dim = D;
+                gd.sliding_win = win;
+                gd.norm_eps = eps;
+                gd.attn_scale = scale;
+
+                /* 1-HVX run */
+                memcpy(s_a + a_q, q_orig, sizeof(q_orig));
+                memcpy(s_a + a_k, k_orig, sizeof(k_orig));
+                memcpy(s_a + a_v, v_orig, sizeof(v_orig));
+                memcpy(s_a + a_gate, g_orig, sizeof(g_orig));
+                memcpy(s_a + a_kc, kc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                memcpy(s_a + a_vc, vc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                hexrex_v81_set_active_pool(NULL);
+                uint64_t g1_0 = qurt_get_core_pcycles();
+                rc |= hexrex_v81_gqa_attn_hvx(&gd, s_w, s_a, M, cur_pos, cur_pos, HEXREX_FLAG_ATTN_HAS_GATE);
+                uint64_t g1_1 = qurt_get_core_pcycles();
+                memcpy(out_1t, s_a + a_out, sizeof(out_1t));
+
+                /* Multi-HVX run */
+                memcpy(s_a + a_q, q_orig, sizeof(q_orig));
+                memcpy(s_a + a_k, k_orig, sizeof(k_orig));
+                memcpy(s_a + a_v, v_orig, sizeof(v_orig));
+                memcpy(s_a + a_gate, g_orig, sizeof(g_orig));
+                memcpy(s_a + a_kc, kc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                memcpy(s_a + a_vc, vc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                hexrex_v81_set_active_pool(&pool);
+                uint64_t gm_0 = qurt_get_core_pcycles();
+                rc |= hexrex_v81_gqa_attn_hvx(&gd, s_w, s_a, M, cur_pos, cur_pos, HEXREX_FLAG_ATTN_HAS_GATE);
+                uint64_t gm_1 = qurt_get_core_pcycles();
+                memcpy(out_mt, s_a + a_out, sizeof(out_mt));
+
+                /* Scalar FP32 reference */
+                static uint16_t kc_ref[16u * 4u * 64u], vc_ref[16u * 4u * 64u];
+                memcpy(kc_ref, kc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                memcpy(vc_ref, vc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                for (uint32_t m = 0u; m < M; ++m) {
+                    uint32_t pos = cur_pos + m;
+                    for (uint32_t kh = 0u; kh < KVH; ++kh) {
+                        float kv_tmp[64];
+                        const float *src = k_orig + (m * KVH + kh) * D;
+                        float ss = 0.0f;
+                        for (uint32_t d = 0u; d < D; ++d) ss += src[d] * src[d];
+                        float invr = 1.0f / sqrtf(ss / (float)D + eps);
+                        for (uint32_t d = 0u; d < D; ++d) kv_tmp[d] = src[d] * invr * kn[d];
+                        for (uint32_t i = 0u; i < D / 2u; ++i) {
+                            float ang = (float)pos * inv[i];
+                            float c = cosf(ang), s = sinf(ang);
+                            float x0 = kv_tmp[i], x1 = kv_tmp[i + D / 2u];
+                            kv_tmp[i] = x0 * c - x1 * s;
+                            kv_tmp[i + D / 2u] = x1 * c + x0 * s;
+                        }
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            kc_ref[(pos * KVH + kh) * D + d] = hexrex_f32_to_fp16(kv_tmp[d]);
+                            vc_ref[(pos * KVH + kh) * D + d] = hexrex_f32_to_fp16(v_orig[(m * KVH + kh) * D + d]);
+                        }
+                    }
+                    uint32_t start = (pos + 1u > win) ? (pos + 1u - win) : 0u;
+                    for (uint32_t h = 0u; h < H; ++h) {
+                        float qv[64];
+                        const float *src = q_orig + (m * H + h) * D;
+                        float ss = 0.0f;
+                        for (uint32_t d = 0u; d < D; ++d) ss += src[d] * src[d];
+                        float invr = 1.0f / sqrtf(ss / (float)D + eps);
+                        for (uint32_t d = 0u; d < D; ++d) qv[d] = src[d] * invr * qn[d];
+                        for (uint32_t i = 0u; i < D / 2u; ++i) {
+                            float ang = (float)pos * inv[i];
+                            float c = cosf(ang), s = sinf(ang);
+                            float x0 = qv[i], x1 = qv[i + D / 2u];
+                            qv[i] = x0 * c - x1 * s;
+                            qv[i + D / 2u] = x1 * c + x0 * s;
+                        }
+                        uint32_t kh = h / gqa;
+                        float scores[16], mx = -1e30f;
+                        for (uint32_t t = start; t <= pos; ++t) {
+                            float dot = 0.0f;
+                            for (uint32_t d = 0u; d < D; ++d) {
+                                dot += qv[d] * hexrex_fp16_to_f32(kc_ref[(t * KVH + kh) * D + d]);
+                            }
+                            scores[t] = dot * scale;
+                            if (scores[t] > mx) mx = scores[t];
+                        }
+                        float se = 0.0f;
+                        for (uint32_t t = start; t <= pos; ++t) {
+                            scores[t] = expf(scores[t] - mx);
+                            se += scores[t];
+                        }
+                        float gate = 1.0f / (1.0f + expf(-g_orig[m * H + h]));
+                        float *oh = out_ref + (m * H + h) * D;
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            float acc = 0.0f;
+                            for (uint32_t t = start; t <= pos; ++t) {
+                                acc += scores[t] * hexrex_fp16_to_f32(vc_ref[(t * KVH + kh) * D + d]);
+                            }
+                            oh[d] = acc * (gate / se);
+                        }
+                    }
+                }
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                float diff_1m = 0.0f;
+                for (uint32_t i = 0u; i < M * H * D; ++i) {
+                    dot += (double)out_mt[i] * out_ref[i];
+                    na += (double)out_mt[i] * out_mt[i];
+                    nb += (double)out_ref[i] * out_ref[i];
+                    float d = fabsf(out_1t[i] - out_mt[i]);
+                    if (d > diff_1m) diff_1m = d;
+                }
+                double cos_gqa = dot / (sqrt(na) * sqrt(nb) + 1e-12);
+                uint64_t cg1 = g1_1 - g1_0, cgm = gm_1 - gm_0;
+                printf("[V81-HVX GQA]     (%u HVX) Sliding+Gate M=4 H=16 D=64: 1T=%llu -> %uT=%llu (%.2fx) cos=%.6f "
+                       "1vM=%.7f\n",
+                       (unsigned)total_hvx, (unsigned long long)cg1, (unsigned)total_hvx, (unsigned long long)cgm,
+                       (double)cg1 / (double)(cgm ? cgm : 1u), cos_gqa, diff_1m);
+                if (rc != 0 || !(cos_gqa >= 0.9999) || diff_1m > 1e-5f) {
+                    printf("[FAIL] V81-HVX GQA Sliding+Gate failed!\n");
+                    return 9;
+                }
+
+                /* ---- 9A-2: DFlash2 Bidirectional + Interleaved RoPE + FP16 KV ---- */
+                gd.sliding_win = 0u;
+                memcpy(s_a + a_q, q_orig, sizeof(q_orig));
+                memcpy(s_a + a_k, k_orig, sizeof(k_orig));
+                memcpy(s_a + a_v, v_orig, sizeof(v_orig));
+                memcpy(s_a + a_kc, kc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                memcpy(s_a + a_vc, vc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                rc |= hexrex_v81_gqa_attn_hvx(&gd, s_w, s_a, M, cur_pos, cur_pos,
+                                              HEXREX_FLAG_ATTN_BIDIR | HEXREX_FLAG_ROPE_INTERLEAVED);
+                memcpy(out_mt, s_a + a_out, sizeof(out_mt));
+
+                /* Scalar reference for Bidirectional + Interleaved RoPE */
+                memcpy(kc_ref, kc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                memcpy(vc_ref, vc_init, cur_pos * KVH * D * sizeof(uint16_t));
+                static float k_blk_ref[4u * 4u * 64u];
+                for (uint32_t m = 0u; m < M; ++m) {
+                    uint32_t pos = cur_pos + m;
+                    for (uint32_t kh = 0u; kh < KVH; ++kh) {
+                        float *kv_dst = k_blk_ref + (m * KVH + kh) * D;
+                        const float *src = k_orig + (m * KVH + kh) * D;
+                        float ss = 0.0f;
+                        for (uint32_t d = 0u; d < D; ++d) ss += src[d] * src[d];
+                        float invr = 1.0f / sqrtf(ss / (float)D + eps);
+                        for (uint32_t d = 0u; d < D; ++d) kv_dst[d] = src[d] * invr * kn[d];
+                        for (uint32_t i = 0u; i < D / 2u; ++i) {
+                            float ang = (float)pos * inv[i];
+                            float c = cosf(ang), s = sinf(ang);
+                            float x0 = kv_dst[2u * i], x1 = kv_dst[2u * i + 1u];
+                            kv_dst[2u * i] = x0 * c - x1 * s;
+                            kv_dst[2u * i + 1u] = x1 * c + x0 * s;
+                        }
+                    }
+                }
+                for (uint32_t m = 0u; m < M; ++m) {
+                    uint32_t pos = cur_pos + m;
+                    for (uint32_t h = 0u; h < H; ++h) {
+                        float qv[64];
+                        const float *src = q_orig + (m * H + h) * D;
+                        float ss = 0.0f;
+                        for (uint32_t d = 0u; d < D; ++d) ss += src[d] * src[d];
+                        float invr = 1.0f / sqrtf(ss / (float)D + eps);
+                        for (uint32_t d = 0u; d < D; ++d) qv[d] = src[d] * invr * qn[d];
+                        for (uint32_t i = 0u; i < D / 2u; ++i) {
+                            float ang = (float)pos * inv[i];
+                            float c = cosf(ang), s = sinf(ang);
+                            float x0 = qv[2u * i], x1 = qv[2u * i + 1u];
+                            qv[2u * i] = x0 * c - x1 * s;
+                            qv[2u * i + 1u] = x1 * c + x0 * s;
+                        }
+                        uint32_t kh = h / gqa;
+                        float scores[16], mx = -1e30f;
+                        for (uint32_t t = 0u; t < cur_pos + M; ++t) {
+                            float dot_s = 0.0f;
+                            if (t < cur_pos) {
+                                for (uint32_t d = 0u; d < D; ++d)
+                                    dot_s += qv[d] * hexrex_fp16_to_f32(kc_ref[(t * KVH + kh) * D + d]);
+                            } else {
+                                uint32_t bm = t - cur_pos;
+                                for (uint32_t d = 0u; d < D; ++d) dot_s += qv[d] * k_blk_ref[(bm * KVH + kh) * D + d];
+                            }
+                            scores[t] = dot_s * scale;
+                            if (scores[t] > mx) mx = scores[t];
+                        }
+                        float se = 0.0f;
+                        for (uint32_t t = 0u; t < cur_pos + M; ++t) {
+                            scores[t] = expf(scores[t] - mx);
+                            se += scores[t];
+                        }
+                        float *oh = out_ref + (m * H + h) * D;
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            float acc = 0.0f;
+                            for (uint32_t t = 0u; t < cur_pos + M; ++t) {
+                                float vv = (t < cur_pos) ? hexrex_fp16_to_f32(vc_ref[(t * KVH + kh) * D + d])
+                                                         : v_orig[((t - cur_pos) * KVH + kh) * D + d];
+                                acc += scores[t] * vv;
+                            }
+                            oh[d] = acc / se;
+                        }
+                    }
+                }
+                dot = na = nb = 0.0;
+                for (uint32_t i = 0u; i < M * H * D; ++i) {
+                    dot += (double)out_mt[i] * out_ref[i];
+                    na += (double)out_mt[i] * out_mt[i];
+                    nb += (double)out_ref[i] * out_ref[i];
+                }
+                double cos_bidir = dot / (sqrt(na) * sqrt(nb) + 1e-12);
+                printf("[V81-HVX BIDIR]   DFlash2 Bidir+InterleavedRoPE M=4 H=16 D=64: cos=%.6f\n", cos_bidir);
+                if (rc != 0 || !(cos_bidir >= 0.9999)) {
+                    printf("[FAIL] V81-HVX DFlash2 Bidirectional GQA failed!\n");
+                    return 9;
+                }
+            }
+
+            /* ---- 9B: Qwen4 Gated DeltaNet Step (6x HVX parallel over val_heads, 1T vs MT) ---- */
+            {
+                const uint32_t KH = 2u, VH = 6u, D = 64u, CK = 4u, M = 2u;
+                const uint32_t key_dim = KH * D, val_dim = VH * D, qkv_dim = 2u * key_dim + val_dim;
+                const float eps = 1e-6f, qsc = 1.0f / sqrtf((float)D);
+                const size_t w_cw = 0u, w_al = 16384u, w_dt = 16640u, w_nw = 16896u;
+                const size_t a_qkv = 0u, a_z = 8192u, a_ba = 16384u, a_out = 20480u, a_cs = 28672u, a_S = 49152u;
+
+                float *cw = (float *)(s_w + w_cw);
+                float *al = (float *)(s_w + w_al);
+                float *dt = (float *)(s_w + w_dt);
+                float *nw = (float *)(s_w + w_nw);
+                for (uint32_t i = 0u; i < qkv_dim * CK; ++i) cw[i] = rand_sym(0.3f);
+                for (uint32_t vh = 0u; vh < VH; ++vh) {
+                    al[vh] = -1.2f + 0.1f * (float)vh;
+                    dt[vh] = -0.3f + 0.05f * (float)vh;
+                }
+                for (uint32_t d = 0u; d < D; ++d) nw[d] = 0.9f + 0.003f * (float)d;
+
+                static float qkv_in[2u * (2u * 128u + 384u)], z_in[2u * 384u], ba_in[2u * 12u];
+                static float cs_in[3u * (2u * 128u + 384u)], S_in[6u * 64u * 64u];
+                static float out_1t[2u * 384u], out_mt[2u * 384u], out_ref[2u * 384u];
+                static float S_ref[6u * 64u * 64u], cs_ref[3u * (2u * 128u + 384u)];
+                for (uint32_t i = 0u; i < M * qkv_dim; ++i) qkv_in[i] = rand_sym(0.4f);
+                for (uint32_t i = 0u; i < M * val_dim; ++i) z_in[i] = rand_sym(0.5f);
+                for (uint32_t i = 0u; i < M * 2u * VH; ++i) ba_in[i] = rand_sym(0.5f);
+                for (uint32_t i = 0u; i < (CK - 1u) * qkv_dim; ++i) cs_in[i] = rand_sym(0.2f);
+                for (uint32_t i = 0u; i < VH * D * D; ++i) S_in[i] = rand_sym(0.05f);
+
+                hexrex_gdn_desc_t gdn;
+                memset(&gdn, 0, sizeof(gdn));
+                gdn.qkv_off = a_qkv;
+                gdn.z_off = a_z;
+                gdn.ba_off = a_ba;
+                gdn.out_off = a_out;
+                gdn.state_s_off = a_S;
+                gdn.conv_st_off = a_cs;
+                gdn.conv_w_off = w_cw;
+                gdn.a_log_w_off = w_al;
+                gdn.dt_bias_w_off = w_dt;
+                gdn.norm_w_off = w_nw;
+                gdn.key_heads = KH;
+                gdn.val_heads = VH;
+                gdn.head_dim = D;
+                gdn.conv_k = CK;
+                gdn.norm_eps = eps;
+                gdn.q_scale = qsc;
+
+                /* 1-HVX run */
+                memcpy(s_a + a_qkv, qkv_in, sizeof(qkv_in));
+                memcpy(s_a + a_z, z_in, sizeof(z_in));
+                memcpy(s_a + a_ba, ba_in, sizeof(ba_in));
+                memcpy(s_a + a_cs, cs_in, sizeof(cs_in));
+                memcpy(s_a + a_S, S_in, sizeof(S_in));
+                hexrex_v81_set_active_pool(NULL);
+                uint64_t d1_0 = qurt_get_core_pcycles();
+                rc |= hexrex_v81_gdn_step_hvx(&gdn, s_w, s_a, M);
+                uint64_t d1_1 = qurt_get_core_pcycles();
+                memcpy(out_1t, s_a + a_out, sizeof(out_1t));
+
+                /* Multi-HVX run */
+                memcpy(s_a + a_qkv, qkv_in, sizeof(qkv_in));
+                memcpy(s_a + a_z, z_in, sizeof(z_in));
+                memcpy(s_a + a_ba, ba_in, sizeof(ba_in));
+                memcpy(s_a + a_cs, cs_in, sizeof(cs_in));
+                memcpy(s_a + a_S, S_in, sizeof(S_in));
+                hexrex_v81_set_active_pool(&pool);
+                uint64_t dm_0 = qurt_get_core_pcycles();
+                rc |= hexrex_v81_gdn_step_hvx(&gdn, s_w, s_a, M);
+                uint64_t dm_1 = qurt_get_core_pcycles();
+                memcpy(out_mt, s_a + a_out, sizeof(out_mt));
+
+                /* Scalar FP32 reference */
+                memcpy(cs_ref, cs_in, sizeof(cs_in));
+                memcpy(S_ref, S_in, sizeof(S_in));
+                for (uint32_t m = 0u; m < M; ++m) {
+                    static float conv_o[2u * 128u + 384u];
+                    const float *qr = qkv_in + m * qkv_dim;
+                    for (uint32_t c = 0u; c < qkv_dim; ++c) {
+                        float acc = 0.0f;
+                        for (uint32_t s = 0u; s < CK - 1u; ++s) acc += cs_ref[s * qkv_dim + c] * cw[c * CK + s];
+                        acc += qr[c] * cw[c * CK + (CK - 1u)];
+                        for (uint32_t s = 0u; s + 1u < CK - 1u; ++s)
+                            cs_ref[s * qkv_dim + c] = cs_ref[(s + 1u) * qkv_dim + c];
+                        cs_ref[(CK - 2u) * qkv_dim + c] = qr[c];
+                        conv_o[c] = acc / (1.0f + expf(-acc));
+                    }
+                    for (uint32_t kh = 0u; kh < KH; ++kh) {
+                        float *qh = conv_o + kh * D;
+                        float *khh = conv_o + key_dim + kh * D;
+                        float sq = 0.0f, sk = 0.0f;
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            sq += qh[d] * qh[d];
+                            sk += khh[d] * khh[d];
+                        }
+                        float iq = qsc / sqrtf(sq + 1e-6f), ik = 1.0f / sqrtf(sk + 1e-6f);
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            qh[d] *= iq;
+                            khh[d] *= ik;
+                        }
+                    }
+                    const uint32_t gqa = VH / KH;
+                    for (uint32_t vh = 0u; vh < VH; ++vh) {
+                        uint32_t kh = vh / gqa;
+                        const float *qh = conv_o + kh * D;
+                        const float *khh = conv_o + key_dim + kh * D;
+                        const float *vhv = conv_o + 2u * key_dim + vh * D;
+                        const float *zv = z_in + m * val_dim + vh * D;
+                        float beta = 1.0f / (1.0f + expf(-ba_in[m * 2u * VH + vh]));
+                        float ax = ba_in[m * 2u * VH + VH + vh] + dt[vh];
+                        float sp = (ax > 20.0f) ? ax : logf(1.0f + expf(ax));
+                        float dec = expf(-expf(al[vh]) * sp);
+                        float *Sh = S_ref + vh * D * D;
+                        float pred[64] = {0};
+                        for (uint32_t dk = 0u; dk < D; ++dk) {
+                            for (uint32_t dv = 0u; dv < D; ++dv) {
+                                Sh[dk * D + dv] *= dec;
+                                pred[dv] += Sh[dk * D + dv] * khh[dk];
+                            }
+                        }
+                        float oh[64] = {0};
+                        for (uint32_t dk = 0u; dk < D; ++dk) {
+                            for (uint32_t dv = 0u; dv < D; ++dv) {
+                                Sh[dk * D + dv] += khh[dk] * beta * (vhv[dv] - pred[dv]);
+                                oh[dv] += Sh[dk * D + dv] * qh[dk];
+                            }
+                        }
+                        float ss = 0.0f;
+                        for (uint32_t d = 0u; d < D; ++d) ss += oh[d] * oh[d];
+                        float invr = 1.0f / sqrtf(ss / (float)D + eps);
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            float zs = zv[d] / (1.0f + expf(-zv[d]));
+                            out_ref[m * val_dim + vh * D + d] = oh[d] * invr * nw[d] * zs;
+                        }
+                    }
+                }
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                float diff_1m = 0.0f;
+                for (uint32_t i = 0u; i < M * val_dim; ++i) {
+                    dot += (double)out_mt[i] * out_ref[i];
+                    na += (double)out_mt[i] * out_mt[i];
+                    nb += (double)out_ref[i] * out_ref[i];
+                    float d = fabsf(out_1t[i] - out_mt[i]);
+                    if (d > diff_1m) diff_1m = d;
+                }
+                double cos_gdn = dot / (sqrt(na) * sqrt(nb) + 1e-12);
+                uint64_t cd1 = d1_1 - d1_0, cdm = dm_1 - dm_0;
+                printf("[V81-HVX GDN]     (%u HVX) VH=6 D=64 M=2: 1T=%llu -> %uT=%llu (%.2fx) cos=%.6f 1vM=%.7f\n",
+                       (unsigned)total_hvx, (unsigned long long)cd1, (unsigned)total_hvx, (unsigned long long)cdm,
+                       (double)cd1 / (double)(cdm ? cdm : 1u), cos_gdn, diff_1m);
+                if (rc != 0 || !(cos_gdn >= 0.9999) || diff_1m > 1e-5f) {
+                    printf("[FAIL] V81-HVX Gated DeltaNet failed!\n");
+                    return 9;
+                }
+            }
+
+            /* ---- 9C: DConv2 + ShortConv-7 Tree + FP32 Linear & FP32 VTCM MoE ---- */
+            {
+                /* DConv2 (M=4, D=64, group=16, input + output_add) */
+                const uint32_t M = 4u, D = 64u, G = 16u, NG = 4u;
+                static float dc_x[4u * 64u], dc_kc[4u * 16u], dc_base[4u * 64u];
+                static float dc_out[4u * 64u], dc_ref[4u * 64u];
+                for (uint32_t i = 0u; i < M * D; ++i) dc_x[i] = rand_sym(0.5f);
+                for (uint32_t i = 0u; i < M * 4u * NG; ++i) dc_kc[i] = rand_sym(0.2f);
+                for (uint32_t i = 0u; i < 4u * D; ++i) dc_base[i] = rand_sym(0.3f);
+                hexrex_hvx_dconv2_block(dc_x, dc_kc, dc_base, dc_out, M, D, G, 0);
+                hexrex_hvx_dconv2_block(dc_x, dc_kc, dc_base, dc_out, M, D, G, 1);
+                float max_dc_err = 0.0f;
+                for (uint32_t m = 0u; m < M; ++m) {
+                    for (uint32_t d = 0u; d < D; ++d) {
+                        uint32_t g = d / G;
+                        float v0 = (dc_base[d] + dc_kc[m * 4u * NG + g]) * dc_x[m * D + d];
+                        if (m > 0u) v0 += (dc_base[D + d] + dc_kc[m * 4u * NG + NG + g]) * dc_x[(m - 1u) * D + d];
+                        float v1 = (dc_base[2u * D + d] + dc_kc[m * 4u * NG + 2u * NG + g]) * dc_x[m * D + d];
+                        if (m > 0u)
+                            v1 += (dc_base[3u * D + d] + dc_kc[m * 4u * NG + 3u * NG + g]) * dc_x[(m - 1u) * D + d];
+                        dc_ref[m * D + d] = v0 + v1;
+                        float e = fabsf(dc_out[m * D + d] - dc_ref[m * D + d]);
+                        if (e > max_dc_err) max_dc_err = e;
+                    }
+                }
+
+                /* ShortConv-7 Tree (4 nodes: parent = {-1, 0, 0, 1}, D=64) */
+                static float sc_bcx[4u * 3u * 64u], sc_w[7u * 64u], sc_st[6u * 64u];
+                static float sc_bx[4u * 64u], sc_y[4u * 64u];
+                const int32_t par[4] = {-1, 0, 0, 1};
+                for (uint32_t i = 0u; i < 4u * 3u * D; ++i) sc_bcx[i] = rand_sym(0.4f);
+                for (uint32_t i = 0u; i < 7u * D; ++i) sc_w[i] = rand_sym(0.3f);
+                for (uint32_t i = 0u; i < 6u * D; ++i) sc_st[i] = rand_sym(0.2f);
+                hexrex_hvx_lfm3_shortconv7_tree(sc_y, sc_bcx, sc_w, sc_st, sc_bx, par, 4u, D);
+                float max_sc_err = 0.0f;
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const float *B = sc_bcx + r * 3u * D, *C = B + D, *X = C + D;
+                    int32_t taps[6];
+                    int32_t cur = par[r];
+                    int cb = 0;
+                    for (int k = 5; k >= 0; --k) {
+                        if (cur >= 0) {
+                            taps[k] = cur;
+                            cur = par[cur];
+                        } else {
+                            taps[k] = -(1 + (5 - cb));
+                            cb++;
+                        }
+                    }
+                    for (uint32_t d = 0u; d < D; ++d) {
+                        float acc = (B[d] * X[d]) * sc_w[6u * D + d];
+                        for (int k = 0; k < 6; ++k) {
+                            float tv = (taps[k] >= 0)
+                                           ? (sc_bcx[taps[k] * 3u * D + d] * sc_bcx[taps[k] * 3u * D + 2u * D + d])
+                                           : sc_st[(-taps[k] - 1) * D + d];
+                            acc += tv * sc_w[k * D + d];
+                        }
+                        float e = fabsf(sc_y[r * D + d] - C[d] * acc);
+                        if (e > max_sc_err) max_sc_err = e;
+                    }
+                }
+
+                /* FP32 VTCM MoE (H=64, I=64) */
+                static float mf_x[64], mf_wg[64 * 64], mf_wu[64 * 64], mf_wd[64 * 64], mf_y[64];
+                for (uint32_t i = 0u; i < 64u; ++i) mf_x[i] = rand_sym(0.5f);
+                for (uint32_t i = 0u; i < 64u * 64u; ++i) {
+                    mf_wg[i] = rand_sym(0.3f);
+                    mf_wu[i] = rand_sym(0.3f);
+                    mf_wd[i] = rand_sym(0.3f);
+                }
+                memset(mf_y, 0, sizeof(mf_y));
+                rc |= hexrex_v81_moe_vtcm_fused_expert_f32(&vtcm, mf_x, mf_wg, mf_wu, mf_wd, 0.5f, mf_y, 64u, 64u);
+                float max_mf_err = 0.0f;
+                float mf_mid[64];
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    float g = 0.0f, u = 0.0f;
+                    for (uint32_t h = 0u; h < 64u; ++h) {
+                        g += mf_x[h] * mf_wg[i * 64u + h];
+                        u += mf_x[h] * mf_wu[i * 64u + h];
+                    }
+                    mf_mid[i] = (g / (1.0f + expf(-g))) * u;
+                }
+                for (uint32_t h = 0u; h < 64u; ++h) {
+                    float r = 0.0f;
+                    for (uint32_t i = 0u; i < 64u; ++i) r += mf_mid[i] * mf_wd[h * 64u + i];
+                    float e = fabsf(mf_y[h] - 0.5f * r);
+                    if (e > max_mf_err) max_mf_err = e;
+                }
+                printf("[V81-HVX OPS]     DConv2_err=%.7f ShortConv7Tree_err=%.7f MoE_F32_err=%.7f\n", max_dc_err,
+                       max_sc_err, max_mf_err);
+                if (rc != 0 || max_dc_err > 1e-5f || max_sc_err > 1e-5f || max_mf_err > 1e-4f) {
+                    printf("[FAIL] V81-HVX DConv2 / ShortConv7Tree / MoE_F32 failed!\n");
+                    return 9;
+                }
+            }
+        }
+
+        hexrex_v81_set_active_pool(NULL);
+        hexrex_dsp_pool_release_hvx(&pool);
+        hexrex_dsp_pool_destroy(&pool);
     }
 
     if (hmx_ok) qurt_hmx_unlock();

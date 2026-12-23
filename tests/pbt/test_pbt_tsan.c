@@ -208,26 +208,35 @@ static int test_ufs_tsan(void) {
 static int test_ring_session_tsan(void) {
     hexrex_dsp_session_t *sess = NULL;
     if (hexrex_sess_open(&sess, true) != HEXREX_OK) return 1;
-    int w_fd = -1, a_fd = -1;
-    void *w_buf = hexrex_sess_alloc_shared(sess, 4096u, &w_fd);
-    void *a_buf = hexrex_sess_alloc_shared(sess, 4096u, &a_fd);
-    if (!w_buf || !a_buf) {
+    int w0_fd = -1, a0_fd = -1, w1_fd = -1, a1_fd = -1;
+    void *w0_buf = hexrex_sess_alloc_shared(sess, 4096u, &w0_fd);
+    void *a0_buf = hexrex_sess_alloc_shared(sess, 4096u, &a0_fd);
+    void *w1_buf = hexrex_sess_alloc_shared(sess, 4096u, &w1_fd);
+    void *a1_buf = hexrex_sess_alloc_shared(sess, 4096u, &a1_fd);
+    if (!w0_buf || !a0_buf || !w1_buf || !a1_buf) {
         hexrex_sess_close(sess);
         return 1;
     }
-    float *wf = (float *)w_buf;
-    float *af = (float *)a_buf;
+    float *wf0 = (float *)w0_buf;
+    float *af0 = (float *)a0_buf;
+    float *wf1 = (float *)w1_buf;
+    float *af1 = (float *)a1_buf;
     for (uint32_t i = 0; i < 64u; ++i) {
-        wf[i] = 1.0f;
-        af[i] = 0.5f + 0.01f * (float)i;
+        wf0[i] = 1.0f;
+        af0[i] = 0.5f + 0.01f * (float)i;
+        wf1[i] = 0.8f;
+        af1[i] = -0.25f + 0.02f * (float)i;
     }
 
+    const uint32_t f0 = HEXREX_FLAG_ARENA_SLOTS(0u, 0u);
+    const uint32_t f1 = HEXREX_FLAG_ARENA_SLOTS(1u, 1u);
     for (int round = 0; round < 8; ++round) {
-        if (hexrex_sess_bind_ring(sess, w_buf, w_fd, 4096u, a_buf, a_fd, 4096u) != HEXREX_OK) return 1;
-        hexrex_cmd_t cmds[4];
+        if (hexrex_sess_bind_arena(sess, 0u, w0_buf, w0_fd, 4096u, a0_buf, a0_fd, 4096u) != HEXREX_OK) return 1;
+        if (hexrex_sess_bind_arena(sess, 1u, w1_buf, w1_fd, 4096u, a1_buf, a1_fd, 4096u) != HEXREX_OK) return 1;
+        hexrex_cmd_t cmds[6];
         memset(cmds, 0, sizeof(cmds));
         cmds[0] = (hexrex_cmd_t){.opcode = HEXREX_OP_RMSNORM_HVX,
-                                 .flags = HEXREX_FLAG_SKIP_CACHE_FLUSH,
+                                 .flags = f0 | HEXREX_FLAG_SKIP_CACHE_FLUSH,
                                  .m = 1u,
                                  .n = 64u,
                                  .k = 64u,
@@ -235,30 +244,48 @@ static int test_ring_session_tsan(void) {
                                  .b_va = 0u,
                                  .c_va = 512u,
                                  .fparam0 = 1e-5f};
-        cmds[1] = (hexrex_cmd_t){.opcode = HEXREX_OP_SWIGLU_HVX,
-                                 .flags = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH,
+        cmds[1] = (hexrex_cmd_t){.opcode = HEXREX_OP_RMSNORM_HVX,
+                                 .flags = f1 | HEXREX_FLAG_SKIP_CACHE_FLUSH,
+                                 .m = 1u,
+                                 .n = 64u,
+                                 .k = 64u,
+                                 .a_va = 0u,
+                                 .b_va = 0u,
+                                 .c_va = 512u,
+                                 .fparam0 = 1e-5f};
+        cmds[2] = (hexrex_cmd_t){.opcode = HEXREX_OP_SWIGLU_HVX,
+                                 .flags = f0 | HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH,
                                  .m = 1u,
                                  .n = 64u,
                                  .k = 64u,
                                  .a_va = 512u,
                                  .b_va = 512u,
                                  .c_va = 1024u};
-        cmds[2] = (hexrex_cmd_t){.opcode = HEXREX_OP_RESIDUAL_ADD_HVX,
-                                 .flags = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH,
+        cmds[3] = (hexrex_cmd_t){.opcode = HEXREX_OP_COPY_HVX,
+                                 .flags = f1 | HEXREX_FLAG_SKIP_CACHE_INVAL,
+                                 .m = 1u,
+                                 .k = 64u * (uint32_t)sizeof(float),
+                                 .a_va = 512u,
+                                 .c_va = 1024u};
+        cmds[4] = (hexrex_cmd_t){.opcode = HEXREX_OP_RESIDUAL_ADD_HVX,
+                                 .flags = f0 | HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH,
                                  .m = 1u,
                                  .n = 64u,
                                  .k = 64u,
                                  .a_va = 1024u,
                                  .c_va = 0u};
-        cmds[3] = (hexrex_cmd_t){.opcode = HEXREX_OP_NOP, .flags = HEXREX_FLAG_SKIP_CACHE_INVAL};
-        if (hexrex_sess_ring_exec_batch(sess, cmds, NULL, 4u) != HEXREX_OK) return 1;
-        hexrex_sess_unbind_ring(sess);
+        cmds[5] = (hexrex_cmd_t){.opcode = HEXREX_OP_NOP, .flags = f0 | HEXREX_FLAG_SKIP_CACHE_INVAL};
+        if (hexrex_sess_ring_exec_batch(sess, cmds, NULL, 6u) != HEXREX_OK) return 1;
+        hexrex_sess_unbind_arena(sess, 1u);
+        hexrex_sess_unbind_arena(sess, 0u);
     }
 
-    hexrex_sess_free_shared(sess, a_buf, 4096u);
-    hexrex_sess_free_shared(sess, w_buf, 4096u);
+    hexrex_sess_free_shared(sess, a1_buf, 4096u);
+    hexrex_sess_free_shared(sess, w1_buf, 4096u);
+    hexrex_sess_free_shared(sess, a0_buf, 4096u);
+    hexrex_sess_free_shared(sess, w0_buf, 4096u);
     hexrex_sess_close(sess);
-    printf("[TSAN-4] FastRPC bound-arena ring bind/batch/unbind (8 rounds x 4 ops): PASS\n");
+    printf("[TSAN-4] FastRPC Multi-Arena Slot0+Slot1 bind/interleaved-batch/unbind (8 rounds x 6 ops): PASS\n");
     return 0;
 }
 

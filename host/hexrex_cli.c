@@ -131,7 +131,7 @@ int main(int argc, char **argv) {
     bool use_draft = false;
     if (draft_path) {
         if (dflash2_model_load(&draft, draft_path, dsp) != HEXREX_OK ||
-            dflash2_state_alloc(&dstate, (uint32_t)max_seq) != HEXREX_OK) {
+            dflash2_state_alloc_for_model(&dstate, &draft, (uint32_t)max_seq) != HEXREX_OK) {
             fprintf(stderr, "[ERROR] Failed to load DFlash2 drafter: %s\n", draft_path);
             return 1;
         }
@@ -218,10 +218,11 @@ int main(int argc, char **argv) {
             fprintf(stderr,
                     "[HEXREX DFLASH2 run=%d] prompt=%d gen=%d | prefill=%.2f tok/s (%.1f ms) | "
                     "decode=%.2f tok/s (%.1f ms) | accept=%.2f tok/cycle (tree=%d) | "
-                    "PeakRSS=%.2f MiB | Temp=%.1f C\n",
+                    "ring_ops=%llu | PeakRSS=%.2f MiB | Temp=%.1f C\n",
                     run, n_prompt, n_gen, n_prompt / (pre_sec > 1e-9 ? pre_sec : 1e-9), pre_sec * 1e3,
                     (n_gen > 1 ? (n_gen - 1) : 1) / (dec_sec > 1e-9 ? dec_sec : 1e-9), dec_sec * 1e3, mean_accept,
-                    tree_nodes, hexrex_get_peak_rss_bytes() / 1048576.0, hexrex_get_soc_temp_c());
+                    tree_nodes, (unsigned long long)hexrex_sess_get_ring_ops(dsp),
+                    hexrex_get_peak_rss_bytes() / 1048576.0, hexrex_get_soc_temp_c());
         } else
 #endif
         {
@@ -256,10 +257,11 @@ int main(int argc, char **argv) {
 
             fprintf(stderr,
                     "[HEXREX LFM3 run=%d] prompt=%d gen=%d | prefill=%.2f tok/s (%.1f ms) | "
-                    "decode=%.2f tok/s (%.1f ms) | PeakRSS=%.2f MiB | Temp=%.1f C\n",
+                    "decode=%.2f tok/s (%.1f ms) | ring_ops=%llu | PeakRSS=%.2f MiB | Temp=%.1f C\n",
                     run, n_prompt, n_gen, n_prompt / (pre_sec > 1e-9 ? pre_sec : 1e-9), pre_sec * 1e3,
                     (n_gen > 1 ? (n_gen - 1) : 1) / (dec_sec > 1e-9 ? dec_sec : 1e-9), dec_sec * 1e3,
-                    hexrex_get_peak_rss_bytes() / 1048576.0, hexrex_get_soc_temp_c());
+                    (unsigned long long)hexrex_sess_get_ring_ops(dsp), hexrex_get_peak_rss_bytes() / 1048576.0,
+                    hexrex_get_soc_temp_c());
         }
 
         if (run == 0) {

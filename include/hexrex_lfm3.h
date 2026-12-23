@@ -81,10 +81,13 @@ typedef struct {
     float inv_freq_full[LFM3_HEAD_DIM / 2];
     float inv_freq_sliding[LFM3_HEAD_DIM / 2];
 
-    /* Pre-transposed [7, 2048] FP32 conv weights appended inside hxr.map_base tail
-     * for zero-copy Hexagon v81 HVX SHORTCONV7_HVX execution */
+    /* Pre-transposed [7, 2048] FP32 conv weights + RoPE inv_freq appended inside hxr.map_base tail
+     * for zero-copy Hexagon v81 HVX execution */
     uint64_t conv_w_tap_off[LFM3_NUM_LAYERS];
+    uint64_t inv_freq_full_off;
+    uint64_t inv_freq_sliding_off;
     bool weights_ring_ready;
+    bool all_layers_ring_ready;
 } lfm3_model_t;
 
 typedef struct {
@@ -97,6 +100,8 @@ typedef struct {
     size_t acts_bytes;
     int acts_fd;
     bool dsp_ring_active;
+    bool needs_full_inval;
+    uint64_t off_tree_meta;
     uint64_t off_h;
     uint64_t off_norm;
     uint64_t off_op;
@@ -104,12 +109,25 @@ typedef struct {
     uint64_t off_q;
     uint64_t off_k;
     uint64_t off_v;
+    uint64_t off_gate;
     uint64_t off_ffn1;
     uint64_t off_ffn3;
+    uint64_t off_tap_hidden;
+    uint64_t off_commit_desc;
+    uint64_t off_gqa_desc[LFM3_NUM_LAYERS];
     uint64_t off_conv_state[LFM3_NUM_LAYERS];
+    uint64_t off_tree_bx[LFM3_NUM_LAYERS];
+    uint64_t off_k_cache[LFM3_NUM_LAYERS];
+    uint64_t off_v_cache[LFM3_NUM_LAYERS];
+    uint64_t off_tree_k[LFM3_NUM_LAYERS];
+    uint64_t off_tree_v[LFM3_NUM_LAYERS];
+
+    hexrex_tree_meta_t *tree_meta;
+    hexrex_commit_tree_desc_t *commit_desc;
 
     /* Per-layer KV cache (only allocated for the 11 attention layers):
-     * Stored in FP16 for 2x bandwidth efficiency: [max_seq, 4, 128] */
+     * Stored in FP16 for 2x bandwidth efficiency: [max_seq, 4, 128]
+     * Carved out of acts_arena for zero-copy CDSP GQA_ATTN_HVX! */
     uint16_t *k_cache[LFM3_NUM_LAYERS];
     uint16_t *v_cache[LFM3_NUM_LAYERS];
 
@@ -118,13 +136,13 @@ typedef struct {
      * Carved out of acts_arena for zero-copy CDSP SHORTCONV7_HVX. */
     float *conv_state[LFM3_NUM_LAYERS];
 
-    /* Scratch buffers for tree verification (up to max_batch = 64 rows!) */
+    /* Scratch buffers for tree verification (up to max_batch = 64 rows, carved from acts_arena!) */
     uint32_t max_batch;
     float *tree_bx[LFM3_NUM_LAYERS];    /* [max_batch, 2048] saved B*x for O(1) path commit */
-    uint16_t *tree_k[LFM3_NUM_LAYERS];     /* [max_batch, 512] saved K for O(1) path commit */
-    uint16_t *tree_v[LFM3_NUM_LAYERS];     /* [max_batch, 512] saved V for O(1) path commit */
+    uint16_t *tree_k[LFM3_NUM_LAYERS];  /* [max_batch, 512] saved K for O(1) path commit */
+    uint16_t *tree_v[LFM3_NUM_LAYERS];  /* [max_batch, 512] saved V for O(1) path commit */
 
-    /* Captured tap hidden states for DFlash2: [max_batch, 5 * 2048] */
+    /* Captured tap hidden states for DFlash2: [max_batch, 5 * 2048] (carved from acts_arena!) */
     float *tap_hidden;
 
     /* Reusable forward scratch buffers (buf_h..buf_ffn3 carved from acts_arena!) */

@@ -163,7 +163,7 @@ int main(int argc, char **argv) {
             "[HEXREX QWEN4-MoE] layers=%u experts=%u(top-%u) ufs_stream=%d | "
             "prefill=%.2f tok/s (%.1f ms) | decode=%.2f tok/s (%.1f ms) | "
             "expert_exec=%llu ufs_hit=%.1f%% ufs_read=%.2f MiB | "
-            "engram_lookups=%llu engram_read=%.2f MiB | PeakRSS=%.2f MiB\n",
+            "engram_lookups=%llu engram_read=%.2f MiB | ring_ops=%llu | PeakRSS=%.2f MiB\n",
             model.num_layers, model.num_experts, model.experts_per_tok, (int)model.ufs_streaming,
             n_prompt / (pre_sec > 1e-9 ? pre_sec : 1e-9), pre_sec * 1e3,
             (n_gen > 1 ? (n_gen - 1) : 1) / (dec_sec > 1e-9 ? dec_sec : 1e-9), dec_sec * 1e3,
@@ -172,7 +172,7 @@ int main(int argc, char **argv) {
             model.has_expert_cache ? (model.expert_cache.bytes_read / 1048576.0) : 0.0,
             (unsigned long long)state.engram_lookups,
             model.has_engram_ufs ? (model.engram_ufs.bytes_read / 1048576.0) : 0.0,
-            hexrex_get_peak_rss_bytes() / 1048576.0);
+            (unsigned long long)hexrex_sess_get_ring_ops(dsp), hexrex_get_peak_rss_bytes() / 1048576.0);
 
     free(logits);
     free(gen);

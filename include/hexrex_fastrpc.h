@@ -42,9 +42,15 @@ uint64_t hexrex_sess_get_ring_ops(const hexrex_dsp_session_t *sess);
 void *hexrex_sess_alloc_shared(hexrex_dsp_session_t *sess, size_t bytes, int *out_fd);
 void hexrex_sess_free_shared(hexrex_dsp_session_t *sess, void *ptr, size_t bytes);
 
-/* Bind contiguous weights + activations arenas and start the persistent CDSP SPSC ring worker.
- * After binding, command VA fields (a_va, b_va, c_va, d_va, e_va) are byte offsets inside
- * acts_base / weights_base identically on both real Hexagon v81 CDSP and host loopback. */
+/* Bind contiguous weights + activations arenas into slot (0..HEXREX_MAX_ARENAS-1) on the
+ * persistent CDSP SPSC ring worker (uses fastrpc_mmap(FASTRPC_MAP_FD) on Android CDSP so
+ * multiple models such as LFM3 target + DFlash2 drafter coexist with zero ring restart!).
+ * Slot 0 is the default arena used by hexrex_sess_bind_ring(). */
+int hexrex_sess_bind_arena(hexrex_dsp_session_t *sess, uint32_t slot, const void *weights_base, int weights_fd,
+                           uint64_t weights_bytes, void *acts_base, int acts_fd, uint64_t acts_bytes);
+void hexrex_sess_unbind_arena(hexrex_dsp_session_t *sess, uint32_t slot);
+bool hexrex_sess_is_arena_bound(const hexrex_dsp_session_t *sess, uint32_t slot);
+
 int hexrex_sess_bind_ring(hexrex_dsp_session_t *sess, const void *weights_base, int weights_fd, uint64_t weights_bytes,
                           void *acts_base, int acts_fd, uint64_t acts_bytes);
 void hexrex_sess_unbind_ring(hexrex_dsp_session_t *sess);

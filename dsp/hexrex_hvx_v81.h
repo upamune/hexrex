@@ -462,5 +462,314 @@ static inline void hexrex_hvx_lfm3_shortconv7_step(float *restrict out_y, const 
     }
 }
 
+/* ============================================================================
+ * 6. Zero-libm High-Accuracy Scalar Math for Hexagon CDSP ROM Compatibility
+ *    (zero UND dependencies on libm expf/cosf/sinf/sqrtf/log1pf!)
+ * ============================================================================ */
+static inline float hexrex_dsp_rsqrtf(float x) {
+    if (x <= 0.0f) return 0.0f;
+    union {
+        float f;
+        uint32_t u;
+    } g;
+    g.f = x;
+    g.u = 0x5f375a86u - (g.u >> 1);
+    float y = g.f;
+    y = y * (1.5f - 0.5f * x * y * y);
+    y = y * (1.5f - 0.5f * x * y * y);
+    y = y * (1.5f - 0.5f * x * y * y);
+    return y;
+}
+
+static inline float hexrex_dsp_expf(float x) {
+    if (x <= -87.0f) return 0.0f;
+    if (x >= 88.0f) x = 88.0f;
+    float kf_raw = x * 1.4426950408889634f;
+    int32_t k = (int32_t)(kf_raw + (kf_raw >= 0.0f ? 0.5f : -0.5f));
+    if (k < -126) return 0.0f;
+    if (k > 127) k = 127;
+    float kf = (float)k;
+    /* Cody-Waite split of ln(2): 0.693359375 - 2.12194440e-4 */
+    float r = (x - kf * 0.693359375f) + kf * 2.12194440e-4f;
+    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.0083333338f))));
+    union {
+        float f;
+        uint32_t u;
+    } s;
+    s.u = (uint32_t)(k + 127) << 23;
+    return p * s.f;
+}
+
+static inline float hexrex_dsp_log1p_expf(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return hexrex_dsp_expf(x);
+    float y = 1.0f + hexrex_dsp_expf(x);
+    union {
+        float f;
+        uint32_t u;
+    } v;
+    v.f = y;
+    int32_t e = (int32_t)((v.u >> 23) & 0xFFu) - 127;
+    v.u = (v.u & 0x007FFFFFu) | 0x3F800000u;
+    float m = v.f;
+    if (m > 1.41421356f) {
+        m *= 0.5f;
+        e += 1;
+    }
+    float t = (m - 1.0f) / (m + 1.0f);
+    float t2 = t * t;
+    float ln_m = 2.0f * t * (1.0f + t2 * (0.33333334f + t2 * (0.20000000f + t2 * 0.14285715f)));
+    return (float)e * 0.6931471805599453f + ln_m;
+}
+
+static inline void hexrex_dsp_sincosf(float x, float *out_c, float *out_s) {
+    /* 4-part Cody-Waite reduction by pi/2: exact for |q| <= 262,144 (pos <= 400,000) */
+    float qf_raw = x * 0.6366197723675814f;
+    int32_t q = (int32_t)(qf_raw + (qf_raw >= 0.0f ? 0.5f : -0.5f));
+    float qf = (float)q;
+    float r = (((x - qf * 1.5625f) - qf * 0.00823974609375f) - qf * 5.626678466796875e-5f) - qf * 3.139164787e-7f;
+    float r2 = r * r;
+    float s = r * (1.0f + r2 * (-0.16666667f + r2 * (0.0083333338f + r2 * (-0.00019841270f))));
+    float c = 1.0f + r2 * (-0.5f + r2 * (0.041666668f + r2 * (-0.0013888889f + r2 * 2.4801587e-5f)));
+    switch (q & 3) {
+    case 0:
+        *out_c = c;
+        *out_s = s;
+        break;
+    case 1:
+        *out_c = -s;
+        *out_s = c;
+        break;
+    case 2:
+        *out_c = -c;
+        *out_s = -s;
+        break;
+    default:
+        *out_c = s;
+        *out_s = -c;
+        break;
+    }
+}
+
+/* ============================================================================
+ * 7. HVX-128B Dot/AXPY/Conversion Primitives + Tree ShortConv-7 + DFlash2 DConv-2
+ * ============================================================================ */
+static inline float hexrex_hvx_reduce_sum_sf_inline(HVX_Vector v_sf) {
+    v_sf = hexrex_hvx_vadd_sf_ror(v_sf, 64);
+    v_sf = hexrex_hvx_vadd_sf_ror(v_sf, 32);
+    v_sf = hexrex_hvx_vadd_sf_ror(v_sf, 16);
+    v_sf = hexrex_hvx_vadd_sf_ror(v_sf, 8);
+    v_sf = hexrex_hvx_vadd_sf_ror(v_sf, 4);
+    float partial[32] __attribute__((aligned(128)));
+    *(HVX_Vector *)partial = v_sf;
+    return partial[0];
+}
+
+static inline float hexrex_hvx_dot_f32_f16(const float *restrict a, const uint16_t *restrict b, uint32_t dim) {
+    const HVX_Vector v_one_hf = Q6_V_vsplat_R(0x3C003C00);
+    HVX_Vector v_acc = Q6_V_vzero();
+    uint32_t i = 0u;
+    for (; i + 64u <= dim; i += 64u) {
+        HVX_Vector vb_hf = hexrex_vloadu(b + i);
+        HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(vb_hf, v_one_hf);
+        HVX_Vector v_ev = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
+        HVX_Vector v_od = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+        HVX_VectorPair seq = Q6_W_vshuff_VVR(v_od, v_ev, -4);
+        v_acc = Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(seq), hexrex_vloadu(a + i)), v_acc));
+        v_acc = Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(seq), hexrex_vloadu(a + i + 32u)), v_acc));
+    }
+    float s = hexrex_hvx_reduce_sum_sf_inline(v_acc);
+    for (; i < dim; ++i) s += a[i] * hexrex_fp16_to_f32(b[i]);
+    return s;
+}
+
+static inline void hexrex_hvx_axpy_f32_f16(float *restrict dst, float w, const uint16_t *restrict b, uint32_t dim) {
+    const HVX_Vector v_one_hf = Q6_V_vsplat_R(0x3C003C00);
+    const HVX_Vector vw = hexrex_hvx_splat_f32(w);
+    uint32_t i = 0u;
+    for (; i + 64u <= dim; i += 64u) {
+        HVX_Vector vb_hf = hexrex_vloadu(b + i);
+        HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(vb_hf, v_one_hf);
+        HVX_Vector v_ev = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
+        HVX_Vector v_od = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+        HVX_VectorPair seq = Q6_W_vshuff_VVR(v_od, v_ev, -4);
+        HVX_Vector d0 = hexrex_vloadu(dst + i);
+        HVX_Vector d1 = hexrex_vloadu(dst + i + 32u);
+        hexrex_vstoreu(dst + i,
+                       Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vw, Q6_V_lo_W(seq)), d0)));
+        hexrex_vstoreu(dst + i + 32u,
+                       Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vw, Q6_V_hi_W(seq)), d1)));
+    }
+    for (; i < dim; ++i) dst[i] += w * hexrex_fp16_to_f32(b[i]);
+}
+
+static inline float hexrex_hvx_dot_f32_f32(const float *restrict a, const float *restrict b, uint32_t dim) {
+    HVX_Vector v_acc = Q6_V_vzero();
+    uint32_t i = 0u;
+    for (; i + 32u <= dim; i += 32u) {
+        v_acc = Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(hexrex_vloadu(a + i), hexrex_vloadu(b + i)), v_acc));
+    }
+    float s = hexrex_hvx_reduce_sum_sf_inline(v_acc);
+    for (; i < dim; ++i) s += a[i] * b[i];
+    return s;
+}
+
+static inline void hexrex_hvx_axpy_f32_f32(float *restrict dst, float w, const float *restrict b, uint32_t dim) {
+    const HVX_Vector vw = hexrex_hvx_splat_f32(w);
+    uint32_t i = 0u;
+    for (; i + 32u <= dim; i += 32u) {
+        HVX_Vector vd = hexrex_vloadu(dst + i);
+        hexrex_vstoreu(dst + i,
+                       Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vw, hexrex_vloadu(b + i)), vd)));
+    }
+    for (; i < dim; ++i) dst[i] += w * b[i];
+}
+
+static inline void hexrex_hvx_scale_f32(float *restrict dst, float scale, uint32_t dim) {
+    const HVX_Vector vs = hexrex_hvx_splat_f32(scale);
+    uint32_t i = 0u;
+    for (; i + 32u <= dim; i += 32u) {
+        hexrex_vstoreu(dst + i, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hexrex_vloadu(dst + i), vs)));
+    }
+    for (; i < dim; ++i) dst[i] *= scale;
+}
+
+/* Vectorized FP32 -> sequential FP16 conversion (64 elements per HVX store!) */
+static inline void hexrex_hvx_f32_to_fp16_row(uint16_t *restrict dst, const float *restrict src, uint32_t dim) {
+    const HVX_Vector v_zero = Q6_V_vzero();
+    uint32_t i = 0u;
+    for (; i + 64u <= dim; i += 64u) {
+        HVX_Vector v0 = hexrex_vloadu(src + i);
+        HVX_Vector v1 = hexrex_vloadu(src + i + 32u);
+        HVX_VectorPair de = Q6_W_vdeal_VVR(v1, v0, -4);
+        HVX_Vector q_ev = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(de), v_zero);
+        HVX_Vector q_od = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(de), v_zero);
+        hexrex_vstoreu(dst + i, Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q_od, q_ev)));
+    }
+    for (; i < dim; ++i) dst[i] = hexrex_f32_to_fp16(src[i]);
+}
+
+/* Pure HVX-128B LFM3 Tree-Aware Width-7 Gated ShortConv (D % 32 == 0) */
+static inline void hexrex_hvx_lfm3_shortconv7_tree(float *restrict y_all, const float *restrict bcx_all,
+                                                   const float *restrict w_tap_major, const float *restrict state_6xD,
+                                                   float *restrict tree_bx, const int32_t *restrict parent_idx,
+                                                   uint32_t rows, uint32_t dim) {
+    const uint32_t nvecs = dim >> 5;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float *B = bcx_all + (size_t)r * (3u * dim);
+        const float *X = B + 2u * dim;
+        float *bx_dst = tree_bx + (size_t)r * dim;
+        for (uint32_t v = 0u; v < nvecs; ++v) {
+            const uint32_t off = v << 5;
+            hexrex_vstoreu(bx_dst + off,
+                           Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hexrex_vloadu(B + off), hexrex_vloadu(X + off))));
+        }
+    }
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float *C = bcx_all + (size_t)r * (3u * dim) + dim;
+        const float *bx0 = tree_bx + (size_t)r * dim;
+        float *y = y_all + (size_t)r * dim;
+        const float *taps[6];
+        int32_t cur = parent_idx[r];
+        int cache_back = 0;
+        for (int k = 5; k >= 0; --k) {
+            if (cur >= 0) {
+                taps[k] = tree_bx + (size_t)cur * dim;
+                cur = parent_idx[cur];
+            } else {
+                int cs_idx = 5 - cache_back;
+                taps[k] = (cs_idx >= 0) ? (state_6xD + (size_t)cs_idx * dim) : NULL;
+                cache_back++;
+            }
+        }
+        for (uint32_t v = 0u; v < nvecs; ++v) {
+            const uint32_t off = v << 5;
+            HVX_Vector v_acc =
+                Q6_Vqf32_vmpy_VsfVsf(hexrex_vloadu(bx0 + off), hexrex_vloadu(w_tap_major + 6u * dim + off));
+            for (int k = 0; k < 6; ++k) {
+                if (taps[k]) {
+                    v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(
+                        v_acc, Q6_Vqf32_vmpy_VsfVsf(hexrex_vloadu(taps[k] + off),
+                                                    hexrex_vloadu(w_tap_major + (size_t)k * dim + off)));
+                }
+            }
+            HVX_Vector v_conv = Q6_Vsf_equals_Vqf32(v_acc);
+            hexrex_vstoreu(y + off, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hexrex_vloadu(C + off), v_conv)));
+        }
+    }
+}
+
+/* Pure HVX-128B DFlash2 Block-Local 2-Tap Dynamic Conv (group_sz=16, D % 32 == 0) */
+static inline void hexrex_hvx_dconv2_block(const float *restrict x, const float *restrict kc,
+                                           const float *restrict base, float *restrict out, uint32_t M, uint32_t D,
+                                           uint32_t group_sz, int output_add) {
+    const uint32_t ng = D / group_sz;
+    const uint32_t kc_stride = 4u * ng;
+    const float *b0 = output_add ? (base + 2u * D) : base;
+    const float *b1 = output_add ? (base + 3u * D) : (base + D);
+    const uint32_t k_off = output_add ? (2u * ng) : 0u;
+
+    if (group_sz == 16u && (D & 31u) == 0u) {
+        const uint32_t nvecs = D >> 5;
+        for (uint32_t m = 0u; m < M; ++m) {
+            const float *k0 = kc + (size_t)m * kc_stride + k_off;
+            const float *k1 = k0 + ng;
+            const float *x0 = x + (size_t)m * D;
+            const float *x1 = (m > 0u) ? (x + (size_t)(m - 1u) * D) : NULL;
+            float *dst = out + (size_t)m * D;
+            for (uint32_t v = 0u; v < nvecs; ++v) {
+                const uint32_t off = v << 5;
+                const uint32_t g0 = v << 1;
+                const uint32_t g1 = g0 + 1u;
+                HVX_Vector vk0 = Q6_V_valign_VVR(hexrex_hvx_splat_f32(k0[g1]), hexrex_hvx_splat_f32(k0[g0]), 64);
+                HVX_Vector vw0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(hexrex_vloadu(b0 + off), vk0));
+                HVX_Vector v_acc = Q6_Vqf32_vmpy_VsfVsf(vw0, hexrex_vloadu(x0 + off));
+                if (x1) {
+                    HVX_Vector vk1 = Q6_V_valign_VVR(hexrex_hvx_splat_f32(k1[g1]), hexrex_hvx_splat_f32(k1[g0]), 64);
+                    HVX_Vector vw1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(hexrex_vloadu(b1 + off), vk1));
+                    v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(v_acc, Q6_Vqf32_vmpy_VsfVsf(vw1, hexrex_vloadu(x1 + off)));
+                }
+                if (output_add) {
+                    v_acc = Q6_Vqf32_vadd_Vqf32Vsf(v_acc, hexrex_vloadu(dst + off));
+                }
+                hexrex_vstoreu(dst + off, Q6_Vsf_equals_Vqf32(v_acc));
+            }
+        }
+    } else {
+        for (uint32_t m = 0u; m < M; ++m) {
+            const float *k0 = kc + (size_t)m * kc_stride + k_off;
+            const float *k1 = k0 + ng;
+            const float *x0 = x + (size_t)m * D;
+            const float *x1 = (m > 0u) ? (x + (size_t)(m - 1u) * D) : NULL;
+            float *dst = out + (size_t)m * D;
+            for (uint32_t i = 0u; i < D; ++i) {
+                uint32_t g = i / group_sz;
+                float val = (b0[i] + k0[g]) * x0[i];
+                if (x1) val += (b1[i] + k1[g]) * x1[i];
+                if (output_add) {
+                    dst[i] += val;
+                } else {
+                    dst[i] = val;
+                }
+            }
+        }
+    }
+}
+
+/* Pure HVX-128B Elementwise Scaled Residual Add: dst[i] += scale * src[i] */
+static inline void hexrex_hvx_scaled_add_f32(float *dst, const float *src, float scale, uint32_t count) {
+    const HVX_Vector vs = hexrex_hvx_splat_f32(scale);
+    uint32_t i = 0u;
+    for (; i + 32u <= count; i += 32u) {
+        HVX_Vector vd = hexrex_vloadu(dst + i);
+        hexrex_vstoreu(
+            dst + i, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vs, hexrex_vloadu(src + i)), vd)));
+    }
+    for (; i < count; ++i) dst[i] += scale * src[i];
+}
+
 #endif /* __hexagon__ */
 #endif /* HEXREX_HVX_V81_H */

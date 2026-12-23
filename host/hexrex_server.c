@@ -1175,7 +1175,7 @@ int main(int argc, char **argv) {
     }
     if (draft_path) {
         if (dflash2_model_load(&ctx.draft, draft_path, ctx.dsp) != HEXREX_OK ||
-            dflash2_state_alloc(&ctx.dstate, (uint32_t)max_seq) != HEXREX_OK) {
+            dflash2_state_alloc_for_model(&ctx.dstate, &ctx.draft, (uint32_t)max_seq) != HEXREX_OK) {
             fprintf(stderr, "[ERROR] Failed to load DFlash2 drafter: %s\n", draft_path);
             return 1;
         }

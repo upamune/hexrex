@@ -83,8 +83,11 @@ typedef struct {
 
     dflash2_layer_w_t layers[DF2_NUM_LAYERS];
 
-    /* Precomputed interleaved RoPE frequencies [64] */
+    /* Precomputed interleaved RoPE frequencies [64] + DMA-BUF tail offset */
     float inv_freq[DF2_HEAD_DIM / 2];
+    uint64_t inv_freq_off;
+    bool weights_ring_ready;
+    bool all_layers_ring_ready;
 } dflash2_model_t;
 
 /* Best-first draft tree structure (row 0 = root anchor, rows 1..num_nodes = drafted nodes) */
@@ -96,15 +99,45 @@ typedef struct {
     uint32_t depth[DF2_MAX_TREE_NODES + 1];
 } dflash2_tree_t;
 
+#define DF2_DSP_ARENA_SLOT 1u
+
 typedef struct {
     uint32_t max_seq;
     uint32_t ctx_len; /* Committed context positions in drafter KV cache (matches target cur_pos) */
 
-    /* Per-layer KV cache: [max_seq + DF2_BLOCK, 4 * 128] FP16 */
+    /* Contiguous 128B-aligned DMA-BUF activation + KV arena bound to Arena Slot 1 */
+    hexrex_dsp_session_t *acts_sess;
+    uint8_t *acts_arena;
+    size_t acts_bytes;
+    int acts_fd;
+    bool dsp_ring_active;
+    bool needs_full_inval;
+    uint64_t off_tap_pack;
+    uint64_t off_ctx_y;
+    uint64_t off_ctx_x;
+    uint64_t off_ctx_k;
+    uint64_t off_ctx_v;
+    uint64_t off_h;
+    uint64_t off_x;
+    uint64_t off_xc;
+    uint64_t off_kc;
+    uint64_t off_q;
+    uint64_t off_k;
+    uint64_t off_v;
+    uint64_t off_o;
+    uint64_t off_ff1;
+    uint64_t off_ff3;
+    uint64_t off_hp;
+    uint64_t off_gqa_ctx_desc[DF2_NUM_LAYERS];
+    uint64_t off_gqa_blk_desc[DF2_NUM_LAYERS];
+    uint64_t off_k_cache[DF2_NUM_LAYERS];
+    uint64_t off_v_cache[DF2_NUM_LAYERS];
+
+    /* Per-layer KV cache: [max_seq + DF2_BLOCK + 8, 4 * 128] FP16 (carved from acts_arena!) */
     uint16_t *k_cache[DF2_NUM_LAYERS];
     uint16_t *v_cache[DF2_NUM_LAYERS];
 
-    /* Scratch buffers for context projection & block-16 forward */
+    /* Scratch buffers for context projection & block-16 forward (carved from acts_arena!) */
     float *buf_ctx_y;     /* [64, 2048] */
     float *buf_ctx_x;     /* [64, 2048] */
     float *buf_ctx_k;     /* [64, 512] */
@@ -130,6 +163,7 @@ int dflash2_model_load(dflash2_model_t *dm, const char *hxr_path, hexrex_dsp_ses
 void dflash2_model_free(dflash2_model_t *dm);
 
 int dflash2_state_alloc(dflash2_state_t *ds, uint32_t max_seq);
+int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm, uint32_t max_seq);
 void dflash2_state_reset(dflash2_state_t *ds);
 void dflash2_state_free(dflash2_state_t *ds);
 

@@ -316,6 +316,280 @@ static int test_bound_arena_fused_batch(void) {
     return 0;
 }
 
+static int test_multi_arena_full_opcodes(void) {
+    hexrex_dsp_session_t *sess = NULL;
+    if (hexrex_sess_open(&sess, true) != HEXREX_OK) return 1;
+
+    const size_t w0_sz = 64u * 1024u, a0_sz = 128u * 1024u;
+    const size_t w1_sz = 64u * 1024u, a1_sz = 128u * 1024u;
+    int w0_fd = -1, a0_fd = -1, w1_fd = -1, a1_fd = -1;
+    uint8_t *w0 = (uint8_t *)hexrex_sess_alloc_shared(sess, w0_sz, &w0_fd);
+    uint8_t *a0 = (uint8_t *)hexrex_sess_alloc_shared(sess, a0_sz, &a0_fd);
+    uint8_t *w1 = (uint8_t *)hexrex_sess_alloc_shared(sess, w1_sz, &w1_fd);
+    uint8_t *a1 = (uint8_t *)hexrex_sess_alloc_shared(sess, a1_sz, &a1_fd);
+    if (!w0 || !a0 || !w1 || !a1) {
+        hexrex_sess_close(sess);
+        return 2;
+    }
+
+    if (hexrex_sess_bind_arena(sess, 0u, w0, w0_fd, w0_sz, a0, a0_fd, a0_sz) != HEXREX_OK ||
+        hexrex_sess_bind_arena(sess, 1u, w1, w1_fd, w1_sz, a1, a1_fd, a1_sz) != HEXREX_OK ||
+        !hexrex_sess_is_arena_bound(sess, 0u) || !hexrex_sess_is_arena_bound(sess, 1u)) {
+        hexrex_sess_close(sess);
+        return 3;
+    }
+
+    /* Slot 0: LINEAR_F32_HVX (1x32x32) + MOE_VTCM_FUSED|WEIGHTS_IN_ACTS|WGT_F32|ZERO_ACCUM (H=32, I=32) + COMMIT_TREE */
+    const uint32_t H = 32u, I = 32u;
+    const size_t s0_a_x = 0u, s0_a_lin = 1024u, s0_a_moe_y = 2048u;
+    const size_t s0_a_wg = 4096u, s0_a_wu = 8192u, s0_a_wd = 12288u;
+    const size_t s0_a_commit = 16384u, s0_a_cs = 20480u, s0_a_tbx = 24576u;
+    const size_t s0_a_kc = 28672u, s0_a_vc = 32768u, s0_a_tk = 36864u, s0_a_tv = 40960u;
+
+    float *w0_lin = (float *)slab_ptr(w0, 0u);
+    float *a0_x = (float *)slab_ptr(a0, s0_a_x);
+    float *a0_wg = (float *)slab_ptr(a0, s0_a_wg);
+    float *a0_wu = (float *)slab_ptr(a0, s0_a_wu);
+    float *a0_wd = (float *)slab_ptr(a0, s0_a_wd);
+    for (uint32_t i = 0u; i < H; ++i) a0_x[i] = 0.25f + 0.01f * (float)i;
+    for (uint32_t i = 0u; i < H * H; ++i) {
+        w0_lin[i] = sinf((float)(i + 1u) * 0.13f) * 0.2f;
+        a0_wg[i] = cosf((float)(i + 2u) * 0.11f) * 0.2f;
+        a0_wu[i] = sinf((float)(i + 3u) * 0.17f) * 0.2f;
+        a0_wd[i] = cosf((float)(i + 5u) * 0.19f) * 0.2f;
+    }
+
+    float *cs0 = (float *)slab_ptr(a0, s0_a_cs);
+    float *tbx0 = (float *)slab_ptr(a0, s0_a_tbx);
+    uint16_t *tk0 = (uint16_t *)slab_ptr(a0, s0_a_tk);
+    uint16_t *tv0 = (uint16_t *)slab_ptr(a0, s0_a_tv);
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        for (uint32_t d = 0u; d < H; ++d) cs0[r * H + d] = (float)(10u + r);
+    }
+    for (uint32_t n = 0u; n < 4u; ++n) {
+        for (uint32_t d = 0u; d < H; ++d) {
+            tbx0[n * H + d] = (float)(50u + n);
+            tk0[n * H + d] = (uint16_t)(70u + n);
+            tv0[n * H + d] = (uint16_t)(90u + n);
+        }
+    }
+    hexrex_commit_tree_desc_t *cd = (hexrex_commit_tree_desc_t *)slab_ptr(a0, s0_a_commit);
+    memset(cd, 0, sizeof(*cd));
+    cd->num_conv_layers = 1u;
+    cd->num_attn_layers = 1u;
+    cd->conv_dim = H;
+    cd->kv_row_bytes = H * (uint32_t)sizeof(uint16_t);
+    cd->conv_state_off[0] = s0_a_cs;
+    cd->tree_bx_off[0] = s0_a_tbx;
+    cd->k_cache_off[0] = s0_a_kc;
+    cd->v_cache_off[0] = s0_a_vc;
+    cd->tree_k_off[0] = s0_a_tk;
+    cd->tree_v_off[0] = s0_a_tv;
+    cd->accepted_nodes[0] = 1u;
+    cd->accepted_nodes[1] = 3u;
+
+    /* Slot 1: DCONV2_HVX + COPY_HVX + GQA_ATTN_HVX (Bidir+Interleaved) + GDN_STEP_HVX */
+    const size_t s1_a_x = 0u, s1_a_kc = 2048u, s1_a_dc = 4096u, s1_a_cp = 6144u;
+    const size_t s1_a_gqa_d = 8192u, s1_a_q = 10240u, s1_a_k = 14336u, s1_a_v = 18432u, s1_a_go = 22528u;
+    const size_t s1_a_kcache = 26624u, s1_a_vcache = 34816u;
+    const size_t s1_a_gdn_d = 43008u, s1_a_qkv = 45056u, s1_a_z = 53248u, s1_a_ba = 57344u;
+    const size_t s1_a_gdn_o = 59392u, s1_a_gdn_cs = 63488u, s1_a_gdn_S = 71680u;
+    const size_t s1_w_dc = 0u, s1_w_qn = 2048u, s1_w_kn = 2560u, s1_w_inv = 3072u;
+    const size_t s1_w_cw = 4096u, s1_w_al = 12288u, s1_w_dt = 12544u, s1_w_nw = 12800u;
+
+    float *w1_dc = (float *)slab_ptr(w1, s1_w_dc);
+    float *w1_qn = (float *)slab_ptr(w1, s1_w_qn);
+    float *w1_kn = (float *)slab_ptr(w1, s1_w_kn);
+    float *w1_inv = (float *)slab_ptr(w1, s1_w_inv);
+    float *w1_cw = (float *)slab_ptr(w1, s1_w_cw);
+    float *w1_al = (float *)slab_ptr(w1, s1_w_al);
+    float *w1_dt = (float *)slab_ptr(w1, s1_w_dt);
+    float *w1_nw = (float *)slab_ptr(w1, s1_w_nw);
+    for (uint32_t i = 0u; i < 4u * 32u; ++i) w1_dc[i] = 0.2f + 0.002f * (float)i;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        w1_qn[i] = 1.0f;
+        w1_kn[i] = 1.0f;
+        w1_nw[i] = 1.0f;
+    }
+    for (uint32_t i = 0u; i < 16u; ++i) w1_inv[i] = powf(10000.0f, -2.0f * (float)i / 32.0f);
+    for (uint32_t i = 0u; i < 128u * 4u; ++i) w1_cw[i] = 0.2f;
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        w1_al[i] = -1.0f;
+        w1_dt[i] = 0.0f;
+    }
+
+    float *a1_x = (float *)slab_ptr(a1, s1_a_x);
+    float *a1_kc = (float *)slab_ptr(a1, s1_a_kc);
+    float *a1_q = (float *)slab_ptr(a1, s1_a_q);
+    float *a1_k = (float *)slab_ptr(a1, s1_a_k);
+    float *a1_v = (float *)slab_ptr(a1, s1_a_v);
+    float *a1_qkv = (float *)slab_ptr(a1, s1_a_qkv);
+    float *a1_z = (float *)slab_ptr(a1, s1_a_z);
+    float *a1_ba = (float *)slab_ptr(a1, s1_a_ba);
+    for (uint32_t i = 0u; i < 2u * 32u; ++i) a1_x[i] = 0.5f - 0.01f * (float)i;
+    for (uint32_t i = 0u; i < 2u * 8u; ++i) a1_kc[i] = 0.1f;
+    for (uint32_t i = 0u; i < 2u * 2u * 32u; ++i) a1_q[i] = 0.1f * sinf((float)(i + 1u));
+    for (uint32_t i = 0u; i < 2u * 1u * 32u; ++i) {
+        a1_k[i] = 0.1f * cosf((float)(i + 1u));
+        a1_v[i] = 0.2f * sinf((float)(i + 2u));
+    }
+    for (uint32_t i = 0u; i < 128u; ++i) a1_qkv[i] = 0.2f * sinf((float)(i + 1u));
+    for (uint32_t i = 0u; i < 64u; ++i) a1_z[i] = 0.3f;
+    for (uint32_t i = 0u; i < 4u; ++i) a1_ba[i] = 0.25f;
+
+    hexrex_gqa_desc_t *gd = (hexrex_gqa_desc_t *)slab_ptr(a1, s1_a_gqa_d);
+    memset(gd, 0, sizeof(*gd));
+    gd->q_off = s1_a_q;
+    gd->k_off = s1_a_k;
+    gd->v_off = s1_a_v;
+    gd->out_off = s1_a_go;
+    gd->k_cache_off = s1_a_kcache;
+    gd->v_cache_off = s1_a_vcache;
+    gd->q_norm_w_off = s1_w_qn;
+    gd->k_norm_w_off = s1_w_kn;
+    gd->inv_freq_w_off = s1_w_inv;
+    gd->num_heads = 2u;
+    gd->num_kv_heads = 1u;
+    gd->head_dim = 32u;
+    gd->norm_eps = 1e-5f;
+    gd->attn_scale = 1.0f / sqrtf(32.0f);
+
+    hexrex_gdn_desc_t *gdn = (hexrex_gdn_desc_t *)slab_ptr(a1, s1_a_gdn_d);
+    memset(gdn, 0, sizeof(*gdn));
+    gdn->qkv_off = s1_a_qkv;
+    gdn->z_off = s1_a_z;
+    gdn->ba_off = s1_a_ba;
+    gdn->out_off = s1_a_gdn_o;
+    gdn->state_s_off = s1_a_gdn_S;
+    gdn->conv_st_off = s1_a_gdn_cs;
+    gdn->conv_w_off = s1_w_cw;
+    gdn->a_log_w_off = s1_w_al;
+    gdn->dt_bias_w_off = s1_w_dt;
+    gdn->norm_w_off = s1_w_nw;
+    gdn->key_heads = 1u;
+    gdn->val_heads = 2u;
+    gdn->head_dim = 32u;
+    gdn->conv_k = 4u;
+    gdn->norm_eps = 1e-6f;
+    gdn->q_scale = 1.0f / sqrtf(32.0f);
+
+    /* Interleave Slot 0 and Slot 1 ops in ONE single batch! */
+    const uint32_t f0 = HEXREX_FLAG_ARENA_SLOTS(0u, 0u);
+    const uint32_t f1 = HEXREX_FLAG_ARENA_SLOTS(1u, 1u);
+    hexrex_cmd_t cmds[7];
+    memset(cmds, 0, sizeof(cmds));
+    cmds[0] = (hexrex_cmd_t){.opcode = HEXREX_OP_LINEAR_F32_HVX,
+                             .flags = f0,
+                             .m = 1u,
+                             .n = H,
+                             .k = H,
+                             .a_va = s0_a_x,
+                             .b_va = 0u,
+                             .c_va = s0_a_lin};
+    cmds[1] = (hexrex_cmd_t){.opcode = HEXREX_OP_DCONV2_HVX,
+                             .flags = f1,
+                             .m = 2u,
+                             .k = 32u,
+                             .aux0 = 16u,
+                             .a_va = s1_a_x,
+                             .d_va = s1_a_kc,
+                             .b_va = s1_w_dc,
+                             .c_va = s1_a_dc};
+    cmds[2] = (hexrex_cmd_t){.opcode = HEXREX_OP_MOE_VTCM_FUSED,
+                             .flags = f0 | HEXREX_FLAG_WEIGHTS_IN_ACTS | HEXREX_FLAG_WGT_F32 | HEXREX_FLAG_ZERO_ACCUM,
+                             .m = 1u,
+                             .n = I,
+                             .k = H,
+                             .a_va = s0_a_x,
+                             .b_va = s0_a_wg,
+                             .d_va = s0_a_wu,
+                             .e_va = s0_a_wd,
+                             .c_va = s0_a_moe_y,
+                             .fparam0 = 0.5f};
+    cmds[3] = (hexrex_cmd_t){.opcode = HEXREX_OP_COPY_HVX,
+                             .flags = f1,
+                             .m = 2u,
+                             .k = 32u * (uint32_t)sizeof(float),
+                             .a_va = s1_a_dc,
+                             .c_va = s1_a_cp};
+    cmds[4] = (hexrex_cmd_t){.opcode = HEXREX_OP_GQA_ATTN_HVX,
+                             .flags = f1 | HEXREX_FLAG_ATTN_BIDIR | HEXREX_FLAG_ROPE_INTERLEAVED,
+                             .m = 2u,
+                             .aux0 = 0u,
+                             .aux1 = 0u,
+                             .a_va = s1_a_gqa_d};
+    cmds[5] = (hexrex_cmd_t){.opcode = HEXREX_OP_GDN_STEP_HVX, .flags = f1, .m = 1u, .a_va = s1_a_gdn_d};
+    cmds[6] =
+        (hexrex_cmd_t){.opcode = HEXREX_OP_COMMIT_TREE_HVX, .flags = f0, .m = 2u, .aux0 = 1u, .a_va = s0_a_commit};
+
+    int rc = hexrex_sess_ring_exec_batch(sess, cmds, NULL, 7u);
+    uint64_t nops = hexrex_sess_get_ring_ops(sess);
+
+    /* Check Slot 0 linear + MoE + tree commit, and Slot 1 copy + non-NaN GQA & GDN outputs */
+    float lin_err = 0.0f;
+    const float *got_lin = (const float *)slab_cptr(a0, s0_a_lin);
+    for (uint32_t n = 0u; n < H; ++n) {
+        float acc = 0.0f;
+        for (uint32_t k = 0u; k < H; ++k) acc += a0_x[k] * w0_lin[n * H + k];
+        float d = fabsf(got_lin[n] - acc);
+        if (d > lin_err) lin_err = d;
+    }
+    float moe_err = 0.0f;
+    const float *got_moe = (const float *)slab_cptr(a0, s0_a_moe_y);
+    float mid[32];
+    for (uint32_t i = 0u; i < I; ++i) {
+        float g = 0.0f, u = 0.0f;
+        for (uint32_t h = 0u; h < H; ++h) {
+            g += a0_x[h] * a0_wg[i * H + h];
+            u += a0_x[h] * a0_wu[i * H + h];
+        }
+        mid[i] = hexrex_silu_f32(g) * u;
+    }
+    for (uint32_t h = 0u; h < H; ++h) {
+        float acc = 0.0f;
+        for (uint32_t i = 0u; i < I; ++i) acc += mid[i] * a0_wd[h * I + i];
+        float d = fabsf(got_moe[h] - 0.5f * acc);
+        if (d > moe_err) moe_err = d;
+    }
+    const uint16_t *kc0 = (const uint16_t *)slab_cptr(a0, s0_a_kc);
+    const uint16_t *vc0 = (const uint16_t *)slab_cptr(a0, s0_a_vc);
+    bool commit_ok = (cs0[0] == 12.0f && cs0[4u * H] == 51.0f && cs0[5u * H] == 53.0f && kc0[1u * H] == 71u &&
+                      kc0[2u * H] == 73u && vc0[1u * H] == 91u && vc0[2u * H] == 93u);
+    const float *got_dc = (const float *)slab_cptr(a1, s1_a_dc);
+    const float *got_cp = (const float *)slab_cptr(a1, s1_a_cp);
+    const float *got_go = (const float *)slab_cptr(a1, s1_a_go);
+    const float *got_gd = (const float *)slab_cptr(a1, s1_a_gdn_o);
+    bool s1_ok = true;
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        if (!isfinite(got_dc[i]) || !isfinite(got_cp[i]) || fabsf(got_dc[i] - got_cp[i]) > 0.0f) s1_ok = false;
+    }
+    for (uint32_t i = 0u; i < 2u * 2u * 32u; ++i) {
+        if (!isfinite(got_go[i])) s1_ok = false;
+    }
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        if (!isfinite(got_gd[i])) s1_ok = false;
+    }
+
+    hexrex_sess_unbind_arena(sess, 1u);
+    bool slot0_still_bound = hexrex_sess_is_arena_bound(sess, 0u) && !hexrex_sess_is_arena_bound(sess, 1u);
+    hexrex_sess_unbind_arena(sess, 0u);
+    hexrex_sess_free_shared(sess, a1, a1_sz);
+    hexrex_sess_free_shared(sess, w1, w1_sz);
+    hexrex_sess_free_shared(sess, a0, a0_sz);
+    hexrex_sess_free_shared(sess, w0, w0_sz);
+    hexrex_sess_close(sess);
+
+    if (rc != HEXREX_OK || nops != 7ull || lin_err > 1e-5f || moe_err > 1e-5f || !commit_ok || !s1_ok ||
+        !slot0_still_bound) {
+        fprintf(stderr,
+                "[FAIL] Multi-arena 7-op batch failed: rc=%d nops=%llu lin=%.6f moe=%.6f commit=%d s1=%d s0=%d\n", rc,
+                (unsigned long long)nops, lin_err, moe_err, (int)commit_ok, (int)s1_ok, (int)slot0_still_bound);
+        return 4;
+    }
+    printf("[TEST_RING] Multi-Arena Slot0+Slot1 7-op batch (F32/MoE/DConv2/Copy/GQA/GDN/Commit): PASS!\n");
+    return 0;
+}
+
 int main(void) {
     hexrex_ring_shm_t *shm = NULL;
     if (posix_memalign((void **)&shm, 128, sizeof(hexrex_ring_shm_t)) != 0) return 1;
@@ -379,5 +653,8 @@ int main(void) {
 
     /* Test 3: Bound-arena 12-op fused Conv+SwiGLU ring batch */
     if (test_bound_arena_fused_batch() != 0) return 5;
+
+    /* Test 4: Multi-arena Slot 0 + Slot 1 full-opcode batch */
+    if (test_multi_arena_full_opcodes() != 0) return 6;
     return 0;
 }

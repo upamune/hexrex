@@ -50,14 +50,26 @@ extern int hexrex_v81_matmul_hx4_f32_hmx(const hexrex_vtcm_t *vtcm, const float 
 extern int hexrex_v81_linear_f16_f32_hvx(const float *x_f32, const uint16_t *w_f16, float *y_f32, uint32_t M,
                                          uint32_t N, uint32_t K);
 
+extern int hexrex_v81_linear_f32_f32_hvx(const float *x_f32, const float *w_f32, float *y_f32, uint32_t M, uint32_t N,
+                                         uint32_t K);
+
 extern int hexrex_v81_moe_vtcm_fused_expert(const hexrex_vtcm_t *vtcm, const float *x_in_f32,
                                             const hx4_v81_tile_t *w_gate_hx4, const hx4_v81_tile_t *w_up_hx4,
                                             const hx4_v81_tile_t *w_down_hx4, float router_weight,
                                             float *y_accum_vtcm_f32, uint32_t H, uint32_t I);
 
+extern int hexrex_v81_moe_vtcm_fused_expert_f32(const hexrex_vtcm_t *vtcm, const float *x_in_f32,
+                                                const float *w_gate_f32, const float *w_up_f32, const float *w_down_f32,
+                                                float router_weight, float *y_accum_f32, uint32_t H, uint32_t I);
+
 extern int hexrex_v81_gdn_hmx_chunk32(const hexrex_vtcm_t *vtcm, const uint16_t *q_fp16, const uint16_t *k_fp16,
                                       const uint16_t *v_fp16, const float *decay_g, const float *beta, float *state_f32,
                                       float *out_f32);
+
+extern int hexrex_v81_gqa_attn_hvx(const hexrex_gqa_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M,
+                                   uint32_t cur_pos, uint32_t pos0, uint32_t flags);
+
+extern int hexrex_v81_gdn_step_hvx(const hexrex_gdn_desc_t *desc, const uint8_t *w_base, uint8_t *a_base, uint32_t M);
 
 typedef struct {
     void *power_ctx;
@@ -299,6 +311,44 @@ AEEResult hexrex_dsp_probe_hx4_matmul(remote_handle64 h, const uint16_t *a_fp16,
     return (rc == HEXREX_OK) ? AEE_SUCCESS : AEE_EFAILED;
 }
 
+static void skel_commit_tree_path(const hexrex_commit_tree_desc_t *desc, uint8_t *acts_base, uint32_t num_accept,
+                                  uint32_t cur_pos) {
+    const uint32_t dim = desc->conv_dim;
+    const size_t row_bytes = (size_t)dim * sizeof(float);
+    for (uint32_t i = 0u; i < desc->num_conv_layers; ++i) {
+        float *cstate = (float *)(acts_base + desc->conv_state_off[i]);
+        const float *tbx = (const float *)(acts_base + desc->tree_bx_off[i]);
+        if (num_accept >= 6u) {
+            for (uint32_t k = 0u; k < 6u; ++k) {
+                uint32_t node = desc->accepted_nodes[num_accept - 6u + k];
+                memcpy(cstate + (size_t)k * dim, tbx + (size_t)node * dim, row_bytes);
+            }
+        } else {
+            uint32_t keep = 6u - num_accept;
+            for (uint32_t k = 0u; k < keep; ++k) {
+                memcpy(cstate + (size_t)k * dim, cstate + (size_t)(k + num_accept) * dim, row_bytes);
+            }
+            for (uint32_t k = 0u; k < num_accept; ++k) {
+                uint32_t node = desc->accepted_nodes[k];
+                memcpy(cstate + (size_t)(keep + k) * dim, tbx + (size_t)node * dim, row_bytes);
+            }
+        }
+    }
+    const size_t kv_bytes = desc->kv_row_bytes;
+    for (uint32_t i = 0u; i < desc->num_attn_layers; ++i) {
+        uint8_t *kc = acts_base + desc->k_cache_off[i];
+        uint8_t *vc = acts_base + desc->v_cache_off[i];
+        const uint8_t *tk = acts_base + desc->tree_k_off[i];
+        const uint8_t *tv = acts_base + desc->tree_v_off[i];
+        for (uint32_t k = 0u; k < num_accept; ++k) {
+            uint32_t node = desc->accepted_nodes[k];
+            uint32_t dst_pos = cur_pos + k;
+            memcpy(kc + (size_t)dst_pos * kv_bytes, tk + (size_t)node * kv_bytes, kv_bytes);
+            memcpy(vc + (size_t)dst_pos * kv_bytes, tv + (size_t)node * kv_bytes, kv_bytes);
+        }
+    }
+}
+
 static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t *weights_base, uint8_t *acts_base,
                         hexrex_cpl_t *cpl) {
     memset(cpl, 0, sizeof(*cpl));
@@ -306,24 +356,26 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
     uint64_t c0 = qurt_get_core_pcycles();
     int rc = HEXREX_OK;
 
+    uint8_t *w_eff = (cmd->flags & HEXREX_FLAG_WEIGHTS_IN_ACTS) ? acts_base : weights_base;
+
     switch (cmd->opcode) {
     case HEXREX_OP_NOP:
         rc = HEXREX_OK;
         break;
     case HEXREX_OP_MATMUL_FP16_HMX:
         rc = hexrex_v81_matmul_fp16_hmx(&ctx->vtcm, (const uint16_t *)(acts_base + cmd->a_va),
-                                        (const uint16_t *)(weights_base + cmd->b_va),
-                                        (uint16_t *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+                                        (const uint16_t *)(w_eff + cmd->b_va), (uint16_t *)(acts_base + cmd->c_va),
+                                        cmd->m, cmd->n, cmd->k);
         break;
     case HEXREX_OP_MATMUL_HX4_HMX:
     case HEXREX_OP_GEMV_HX4_HVX:
         if (cmd->flags & HEXREX_FLAG_ACT_F32) {
             rc = hexrex_v81_matmul_hx4_f32_hmx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
-                                               (const hx4_v81_tile_t *)(weights_base + cmd->b_va),
+                                               (const hx4_v81_tile_t *)(w_eff + cmd->b_va),
                                                (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
         } else {
             rc = hexrex_v81_matmul_hx4_hmx(&ctx->vtcm, (const uint16_t *)(acts_base + cmd->a_va),
-                                           (const hx4_v81_tile_t *)(weights_base + cmd->b_va),
+                                           (const hx4_v81_tile_t *)(w_eff + cmd->b_va),
                                            (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
         }
         break;
@@ -331,7 +383,7 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
         const uint32_t dim = cmd->k;
         const float *in_p = (const float *)(acts_base + cmd->a_va);
-        const float *w_p = (const float *)(weights_base + cmd->b_va);
+        const float *w_p = (const float *)(w_eff + cmd->b_va);
         float *out_p = (float *)(acts_base + cmd->c_va);
         if (cmd->flags & HEXREX_FLAG_FUSE_RESIDUAL) {
             for (uint32_t r = 0u; r < rows; ++r) {
@@ -349,13 +401,19 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
         const uint32_t dim = cmd->k;
         const float *bcx_all = (const float *)(acts_base + cmd->a_va);
-        const float *w_tap = (const float *)(weights_base + cmd->b_va);
+        const float *w_tap = (const float *)(w_eff + cmd->b_va);
         float *y_all = (float *)(acts_base + cmd->c_va);
         float *state_6xD = (float *)(acts_base + cmd->d_va);
-        for (uint32_t r = 0u; r < rows; ++r) {
-            const float *bcx = bcx_all + (size_t)r * (3u * dim);
-            hexrex_hvx_lfm3_shortconv7_step(y_all + (size_t)r * dim, bcx, bcx + dim, bcx + 2u * dim, w_tap, state_6xD,
-                                            dim);
+        if (cmd->flags & HEXREX_FLAG_TREE_VERIFY) {
+            const hexrex_tree_meta_t *tm = (const hexrex_tree_meta_t *)(acts_base + cmd->aux0);
+            hexrex_hvx_lfm3_shortconv7_tree(y_all, bcx_all, w_tap, state_6xD, (float *)(acts_base + cmd->e_va),
+                                            tm->parent_idx, rows, dim);
+        } else {
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const float *bcx = bcx_all + (size_t)r * (3u * dim);
+                hexrex_hvx_lfm3_shortconv7_step(y_all + (size_t)r * dim, bcx, bcx + dim, bcx + 2u * dim, w_tap,
+                                                state_6xD, dim);
+            }
         }
         break;
     }
@@ -369,20 +427,70 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
     case HEXREX_OP_RESIDUAL_ADD_HVX: {
         const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
         const uint32_t total = rows * cmd->k;
-        hexrex_hvx_residual_add_f32((float *)(acts_base + cmd->c_va), (const float *)(acts_base + cmd->a_va), total);
+        if (cmd->flags & HEXREX_FLAG_SCALE_ADD) {
+            hexrex_hvx_scaled_add_f32((float *)(acts_base + cmd->c_va), (const float *)(acts_base + cmd->a_va),
+                                      cmd->fparam0, total);
+        } else {
+            hexrex_hvx_residual_add_f32((float *)(acts_base + cmd->c_va), (const float *)(acts_base + cmd->a_va),
+                                        total);
+        }
         break;
     }
     case HEXREX_OP_LINEAR_F16_HVX:
-        rc = hexrex_v81_linear_f16_f32_hvx((const float *)(acts_base + cmd->a_va),
-                                           (const uint16_t *)(weights_base + cmd->b_va),
+        rc =
+            hexrex_v81_linear_f16_f32_hvx((const float *)(acts_base + cmd->a_va), (const uint16_t *)(w_eff + cmd->b_va),
+                                          (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+        break;
+    case HEXREX_OP_LINEAR_F32_HVX:
+        rc = hexrex_v81_linear_f32_f32_hvx((const float *)(acts_base + cmd->a_va), (const float *)(w_eff + cmd->b_va),
                                            (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
         break;
-    case HEXREX_OP_MOE_VTCM_FUSED:
-        rc = hexrex_v81_moe_vtcm_fused_expert(
-            &ctx->vtcm, (const float *)(acts_base + cmd->a_va), (const hx4_v81_tile_t *)(weights_base + cmd->b_va),
-            (const hx4_v81_tile_t *)(weights_base + cmd->d_va), (const hx4_v81_tile_t *)(weights_base + cmd->e_va),
-            cmd->fparam0, (float *)(acts_base + cmd->c_va), cmd->k, cmd->n);
+    case HEXREX_OP_GQA_ATTN_HVX:
+        rc = hexrex_v81_gqa_attn_hvx((const hexrex_gqa_desc_t *)(acts_base + cmd->a_va), w_eff, acts_base, cmd->m,
+                                     cmd->aux0, cmd->aux1, cmd->flags);
         break;
+    case HEXREX_OP_DCONV2_HVX:
+        hexrex_hvx_dconv2_block((const float *)(acts_base + cmd->a_va), (const float *)(acts_base + cmd->d_va),
+                                (const float *)(w_eff + cmd->b_va), (float *)(acts_base + cmd->c_va), cmd->m, cmd->k,
+                                cmd->aux0 ? cmd->aux0 : 16u, (cmd->flags & HEXREX_FLAG_FUSE_RESIDUAL) != 0u);
+        break;
+    case HEXREX_OP_GDN_STEP_HVX:
+        rc = hexrex_v81_gdn_step_hvx((const hexrex_gdn_desc_t *)(acts_base + cmd->a_va), w_eff, acts_base,
+                                     (cmd->m > 0u) ? cmd->m : 1u);
+        break;
+    case HEXREX_OP_COPY_HVX: {
+        const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
+        const uint32_t row_bytes = cmd->k;
+        const uint32_t src_stride = cmd->aux0 ? cmd->aux0 : row_bytes;
+        const uint32_t dst_stride = cmd->aux1 ? cmd->aux1 : row_bytes;
+        const uint8_t *src = acts_base + cmd->a_va;
+        uint8_t *dst = acts_base + cmd->c_va;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            memcpy(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, row_bytes);
+        }
+        break;
+    }
+    case HEXREX_OP_COMMIT_TREE_HVX:
+        skel_commit_tree_path((const hexrex_commit_tree_desc_t *)(acts_base + cmd->a_va), acts_base, cmd->m, cmd->aux0);
+        break;
+    case HEXREX_OP_MOE_VTCM_FUSED: {
+        float *y_acc = (float *)(acts_base + cmd->c_va);
+        if (cmd->flags & HEXREX_FLAG_ZERO_ACCUM) {
+            memset(y_acc, 0, (size_t)cmd->k * sizeof(float));
+        }
+        if (cmd->flags & HEXREX_FLAG_WGT_F32) {
+            rc = hexrex_v81_moe_vtcm_fused_expert_f32(
+                &ctx->vtcm, (const float *)(acts_base + cmd->a_va), (const float *)(w_eff + cmd->b_va),
+                (const float *)(w_eff + cmd->d_va), (const float *)(w_eff + cmd->e_va), cmd->fparam0, y_acc, cmd->k,
+                cmd->n);
+        } else {
+            rc = hexrex_v81_moe_vtcm_fused_expert(
+                &ctx->vtcm, (const float *)(acts_base + cmd->a_va), (const hx4_v81_tile_t *)(w_eff + cmd->b_va),
+                (const hx4_v81_tile_t *)(w_eff + cmd->d_va), (const hx4_v81_tile_t *)(w_eff + cmd->e_va), cmd->fparam0,
+                y_acc, cmd->k, cmd->n);
+        }
+        break;
+    }
     case HEXREX_OP_GDN_HMX_CHUNK:
         rc = hexrex_v81_gdn_hmx_chunk32(
             &ctx->vtcm, (const uint16_t *)(acts_base + cmd->a_va), (const uint16_t *)(acts_base + cmd->b_va),
@@ -418,21 +526,89 @@ static void skel_pool_deactivate(hexrex_skel_ctx_t *ctx, int owned) {
     }
 }
 
+typedef struct {
+    int32_t w_fd;
+    int32_t a_fd;
+    uint8_t *w_va;
+    uint8_t *a_va;
+    uint64_t w_bytes;
+    uint64_t a_bytes;
+} skel_arena_t;
+
+static void skel_arena_unbind(skel_arena_t *ar) {
+    if (ar->a_va) {
+        HAP_mmap_put(ar->a_fd);
+        ar->a_va = NULL;
+    }
+    if (ar->w_va) {
+        HAP_mmap_put(ar->w_fd);
+        ar->w_va = NULL;
+    }
+    ar->w_fd = -1;
+    ar->a_fd = -1;
+    ar->w_bytes = 0u;
+    ar->a_bytes = 0u;
+}
+
+static int skel_arena_bind(skel_arena_t *ar, int32_t w_fd, uint64_t w_bytes, int32_t a_fd, uint64_t a_bytes) {
+    skel_arena_unbind(ar);
+    void *wv = NULL;
+    void *av = NULL;
+    if (w_fd >= 0 && w_bytes > 0u) {
+        if (HAP_mmap_get(w_fd, &wv, NULL) != 0 || !wv) return HEXREX_ERR_NOMEM;
+    }
+    if (a_fd >= 0 && a_bytes > 0u) {
+        if (HAP_mmap_get(a_fd, &av, NULL) != 0 || !av) {
+            if (wv) HAP_mmap_put(w_fd);
+            return HEXREX_ERR_NOMEM;
+        }
+    }
+    ar->w_fd = w_fd;
+    ar->a_fd = a_fd;
+    ar->w_va = (uint8_t *)wv;
+    ar->a_va = (uint8_t *)av;
+    ar->w_bytes = w_bytes;
+    ar->a_bytes = a_bytes;
+    return HEXREX_OK;
+}
+
+static void skel_cache_clean_range(uint8_t *base, uint64_t arena_bytes, uint64_t off, uint32_t len,
+                                   qurt_mem_cache_op_t op) {
+    if (!base || arena_bytes == 0u) return;
+    if (len > 0u && off < arena_bytes) {
+        uint64_t start = off & ~63ull;
+        uint64_t end = (off + (uint64_t)len + 63ull) & ~63ull;
+        if (end > arena_bytes) end = arena_bytes;
+        if (end > start) {
+            qurt_mem_cache_clean((qurt_addr_t)(base + start), (qurt_size_t)(end - start), op, QURT_MEM_DCACHE);
+            return;
+        }
+    }
+    qurt_mem_cache_clean((qurt_addr_t)base, (qurt_size_t)arena_bytes, op, QURT_MEM_DCACHE);
+}
+
 AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t shm_bytes, int32_t weights_fd,
                                      uint64_t weights_bytes, int32_t acts_fd, uint64_t acts_bytes) {
     hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)(uintptr_t)h;
     if (!ctx || shm_bytes < sizeof(hexrex_ring_shm_t)) return AEE_EBADPARM;
 
-    void *shm_va = NULL, *w_va = NULL, *a_va = NULL;
+    void *shm_va = NULL;
     if (HAP_mmap_get(shm_fd, &shm_va, NULL) != 0 || !shm_va) return AEE_ENOMEMORY;
-    if (weights_fd >= 0 && weights_bytes > 0) (void)HAP_mmap_get(weights_fd, &w_va, NULL);
-    if (acts_fd >= 0 && acts_bytes > 0) (void)HAP_mmap_get(acts_fd, &a_va, NULL);
+
+    skel_arena_t arenas[HEXREX_MAX_ARENAS];
+    for (uint32_t s = 0u; s < HEXREX_MAX_ARENAS; ++s) {
+        memset(&arenas[s], 0, sizeof(arenas[s]));
+        arenas[s].w_fd = -1;
+        arenas[s].a_fd = -1;
+    }
+    if ((weights_fd >= 0 && weights_bytes > 0u) || (acts_fd >= 0 && acts_bytes > 0u)) {
+        (void)skel_arena_bind(&arenas[0], weights_fd, weights_bytes, acts_fd, acts_bytes);
+    }
 
     skel_coproc_guard_t g;
     int coproc_rc = skel_coproc_acquire(ctx, &g, ctx->hmx_available != 0);
     if (coproc_rc != HEXREX_OK) {
-        if (a_va) HAP_mmap_put(acts_fd);
-        if (w_va) HAP_mmap_put(weights_fd);
+        skel_arena_unbind(&arenas[0]);
         HAP_mmap_put(shm_fd);
         return AEE_ERESOURCENOTFOUND;
     }
@@ -462,16 +638,39 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
         if (!hexrex_ring_sq_pop(shm, &cmd)) continue;
         if (cmd.opcode == HEXREX_OP_SHUTDOWN) break;
 
-        /* Invalidate activation slice only when host produced fresh inputs (skip inside fused DSP layer batches!) */
-        if (a_va && acts_bytes > 0 && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_INVAL)) {
-            qurt_mem_cache_clean((qurt_addr_t)a_va, (qurt_size_t)acts_bytes, QURT_MEM_CACHE_INVALIDATE,
-                                 QURT_MEM_DCACHE);
-        }
         hexrex_cpl_t cpl;
-        dispatch_cmd(ctx, &cmd, (uint8_t *)w_va, (uint8_t *)a_va, &cpl);
-        if (a_va && acts_bytes > 0 && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_FLUSH)) {
-            qurt_mem_cache_clean((qurt_addr_t)a_va, (qurt_size_t)acts_bytes, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+        memset(&cpl, 0, sizeof(cpl));
+        cpl.seq = cmd.seq;
+
+        if (cmd.opcode == HEXREX_OP_BIND_ARENA) {
+            if (cmd.aux0 < HEXREX_MAX_ARENAS) {
+                cpl.status = skel_arena_bind(&arenas[cmd.aux0], (int32_t)cmd.aux1, cmd.b_va, (int32_t)cmd.m, cmd.c_va);
+            } else {
+                cpl.status = HEXREX_ERR_INVALID;
+            }
+        } else if (cmd.opcode == HEXREX_OP_UNBIND_ARENA) {
+            if (cmd.aux0 < HEXREX_MAX_ARENAS) {
+                skel_arena_unbind(&arenas[cmd.aux0]);
+                cpl.status = HEXREX_OK;
+            } else {
+                cpl.status = HEXREX_ERR_INVALID;
+            }
+        } else {
+            const uint32_t a_slot = HEXREX_CMD_ACTS_SLOT(cmd.flags);
+            const uint32_t w_slot = HEXREX_CMD_WGT_SLOT(cmd.flags);
+            uint8_t *a_va = arenas[a_slot].a_va;
+            uint64_t a_bytes = arenas[a_slot].a_bytes;
+            uint8_t *w_va = arenas[w_slot].w_va;
+
+            if (a_va && a_bytes > 0u && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_INVAL)) {
+                skel_cache_clean_range(a_va, a_bytes, cmd.a_va, cmd.sync_in_bytes, QURT_MEM_CACHE_INVALIDATE);
+            }
+            dispatch_cmd(ctx, &cmd, w_va, a_va, &cpl);
+            if (a_va && a_bytes > 0u && !(cmd.flags & HEXREX_FLAG_SKIP_CACHE_FLUSH)) {
+                skel_cache_clean_range(a_va, a_bytes, cmd.c_va, cmd.sync_out_bytes, QURT_MEM_CACHE_FLUSH);
+            }
         }
+
         while (!hexrex_ring_cq_push(shm, &cpl)) {
             qurt_mem_cache_clean((qurt_addr_t)&shm->cq_head, HEXREX_CACHELINE, QURT_MEM_CACHE_INVALIDATE,
                                  QURT_MEM_DCACHE);
@@ -484,8 +683,9 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
 
     skel_pool_deactivate(ctx, pool_owned);
     skel_coproc_release(ctx, &g);
-    if (a_va) HAP_mmap_put(acts_fd);
-    if (w_va) HAP_mmap_put(weights_fd);
+    for (uint32_t s = 0u; s < HEXREX_MAX_ARENAS; ++s) {
+        skel_arena_unbind(&arenas[s]);
+    }
     HAP_mmap_put(shm_fd);
     return AEE_SUCCESS;
 }

@@ -19,6 +19,60 @@
 
 #include "../include/hexrex_dflash2.h"
 
+static inline uint64_t df2_align128(uint64_t v) {
+    return (v + 127ull) & ~127ull;
+}
+
+static inline void *df2_arena_ptr(void *base, uint64_t off) {
+    return (uint8_t *)base + off;
+}
+
+static inline uint64_t df2_w_off(const dflash2_model_t *dm, const void *ptr) {
+    return (uint64_t)((const uint8_t *)ptr - (const uint8_t *)dm->hxr.map_base);
+}
+
+static inline bool df2_tensor_ring_ok(const hxr_tensor_t *t) {
+    return t && t->desc &&
+           (t->desc->dtype == HXR_DTYPE_HX4_V81 || t->desc->dtype == HXR_DTYPE_F16 || t->desc->dtype == HXR_DTYPE_F32);
+}
+
+static inline hexrex_cmd_t df2_linear_cmd(uint32_t M, uint64_t a_off, const hxr_tensor_t *w, uint64_t c_off,
+                                          uint32_t flags) {
+    hexrex_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    if (w->desc->dtype == HXR_DTYPE_F32) {
+        cmd.opcode = HEXREX_OP_LINEAR_F32_HVX;
+    } else if (w->desc->dtype == HXR_DTYPE_F16) {
+        cmd.opcode = HEXREX_OP_LINEAR_F16_HVX;
+    } else {
+        cmd.opcode = (M <= 2u) ? HEXREX_OP_GEMV_HX4_HVX : HEXREX_OP_MATMUL_HX4_HMX;
+    }
+    cmd.flags = flags | HEXREX_FLAG_ACT_F32 | HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, DF2_DSP_ARENA_SLOT);
+    cmd.m = M;
+    cmd.n = w->desc->shape[0];
+    cmd.k = w->desc->shape[1];
+    cmd.a_va = a_off;
+    cmd.b_va = w->desc->offset;
+    cmd.c_va = c_off;
+    return cmd;
+}
+
+static inline hexrex_cmd_t df2_rmsnorm_cmd(uint32_t M, uint32_t dim, uint64_t in_off, uint64_t w_off, uint64_t out_off,
+                                           float eps, uint32_t flags) {
+    hexrex_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = HEXREX_OP_RMSNORM_HVX;
+    cmd.flags = flags | HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, DF2_DSP_ARENA_SLOT);
+    cmd.m = M;
+    cmd.n = dim;
+    cmd.k = dim;
+    cmd.a_va = in_off;
+    cmd.b_va = w_off;
+    cmd.c_va = out_off;
+    cmd.fparam0 = eps;
+    return cmd;
+}
+
 static int find_f32_ptr(const hxr_file_t *hf, const char *name, const float **out) {
     hxr_tensor_t t;
     int rc = hxr_find_tensor(hf, name, &t);
@@ -33,7 +87,7 @@ int dflash2_model_load(dflash2_model_t *dm, const char *hxr_path, hexrex_dsp_ses
     memset(dm, 0, sizeof(*dm));
     dm->dsp = dsp;
 
-    int rc = hxr_open(&dm->hxr, hxr_path, true);
+    int rc = hxr_open_shared(&dm->hxr, hxr_path, dsp, 512u);
     if (rc != HEXREX_OK) return rc;
     if (dm->hxr.hdr.arch != HXR_ARCH_LFM3_DFLASH2 || dm->hxr.hdr.num_layers != DF2_NUM_LAYERS) {
         hxr_close(&dm->hxr);
@@ -93,6 +147,26 @@ int dflash2_model_load(dflash2_model_t *dm, const char *hxr_path, hexrex_dsp_ses
     for (uint32_t i = 0; i < DF2_HEAD_DIM / 2u; ++i) {
         dm->inv_freq[i] = 1.0f / powf(theta, (2.0f * (float)i) / (float)DF2_HEAD_DIM);
     }
+
+    const size_t freq_bytes = (DF2_HEAD_DIM / 2u) * sizeof(float);
+    if (dm->hxr.dmabuf_sess != NULL && dm->hxr.tail_offset > 0u &&
+        (uint64_t)dm->hxr.tail_offset + freq_bytes <= (uint64_t)dm->hxr.dmabuf_size) {
+        dm->inv_freq_off = (uint64_t)dm->hxr.tail_offset;
+        memcpy(df2_arena_ptr(dm->hxr.map_base, dm->inv_freq_off), dm->inv_freq, freq_bytes);
+        dm->weights_ring_ready = true;
+    }
+
+    if (dm->weights_ring_ready) {
+        bool ok = df2_tensor_ring_ok(&dm->fc) && df2_tensor_ring_ok(&dm->sel_hidden_proj);
+        for (uint32_t l = 0u; l < DF2_NUM_LAYERS && ok; ++l) {
+            const dflash2_layer_w_t *lw = &dm->layers[l];
+            ok = df2_tensor_ring_ok(&lw->attn_conv_proj) && df2_tensor_ring_ok(&lw->q_proj) &&
+                 df2_tensor_ring_ok(&lw->k_proj) && df2_tensor_ring_ok(&lw->v_proj) &&
+                 df2_tensor_ring_ok(&lw->out_proj) && df2_tensor_ring_ok(&lw->mlp_conv_proj) &&
+                 df2_tensor_ring_ok(&lw->w1) && df2_tensor_ring_ok(&lw->w2) && df2_tensor_ring_ok(&lw->w3);
+        }
+        dm->all_layers_ring_ready = ok;
+    }
     return HEXREX_OK;
 
 fail:
@@ -106,43 +180,141 @@ void dflash2_model_free(dflash2_model_t *dm) {
     memset(dm, 0, sizeof(*dm));
 }
 
-int dflash2_state_alloc(dflash2_state_t *ds, uint32_t max_seq) {
+int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm, uint32_t max_seq) {
     if (!ds || max_seq == 0u) return HEXREX_ERR_INVALID;
     memset(ds, 0, sizeof(*ds));
     ds->max_seq = max_seq;
+    ds->acts_fd = -1;
 
-    const size_t kv_stride = (size_t)DF2_KV_HEADS * DF2_HEAD_DIM;
-    const size_t kv_slots = (size_t)max_seq + DF2_BLOCK + 8u;
-    for (uint32_t l = 0; l < DF2_NUM_LAYERS; ++l) {
-        ds->k_cache[l] = (uint16_t *)calloc(kv_slots * kv_stride, sizeof(uint16_t));
-        ds->v_cache[l] = (uint16_t *)calloc(kv_slots * kv_stride, sizeof(uint16_t));
-        if (!ds->k_cache[l] || !ds->v_cache[l]) goto oom;
+    const uint64_t kv_stride = (uint64_t)DF2_KV_HEADS * DF2_HEAD_DIM;
+    const uint64_t kv_slots = (uint64_t)max_seq + DF2_BLOCK + 8u;
+
+    uint64_t cur = 0u;
+    ds->off_tap_pack = cur;
+    cur = df2_align128(cur + 64ull * LFM3_NUM_TAPS * DF2_HIDDEN * sizeof(float));
+    ds->off_ctx_y = cur;
+    cur = df2_align128(cur + 64ull * DF2_HIDDEN * sizeof(float));
+    ds->off_ctx_x = cur;
+    cur = df2_align128(cur + 64ull * DF2_HIDDEN * sizeof(float));
+    ds->off_ctx_k = cur;
+    cur = df2_align128(cur + 64ull * kv_stride * sizeof(float));
+    ds->off_ctx_v = cur;
+    cur = df2_align128(cur + 64ull * kv_stride * sizeof(float));
+
+    ds->off_h = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
+    ds->off_x = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
+    ds->off_xc = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
+    ds->off_kc = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * 512ull * sizeof(float));
+    ds->off_q = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
+    ds->off_k = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * kv_stride * sizeof(float));
+    ds->off_v = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * kv_stride * sizeof(float));
+    ds->off_o = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_HIDDEN * sizeof(float));
+    ds->off_ff1 = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_INTER * sizeof(float));
+    ds->off_ff3 = cur;
+    cur = df2_align128(cur + (uint64_t)DF2_BLOCK * DF2_INTER * sizeof(float));
+    ds->off_hp = cur;
+    cur = df2_align128(cur + (uint64_t)(DF2_BLOCK - 1u) * DF2_SEL_RANK * sizeof(float));
+
+    for (uint32_t l = 0u; l < DF2_NUM_LAYERS; ++l) {
+        ds->off_gqa_ctx_desc[l] = cur;
+        cur = df2_align128(cur + sizeof(hexrex_gqa_desc_t));
+        ds->off_gqa_blk_desc[l] = cur;
+        cur = df2_align128(cur + sizeof(hexrex_gqa_desc_t));
+        ds->off_k_cache[l] = cur;
+        cur = df2_align128(cur + kv_slots * kv_stride * sizeof(uint16_t));
+        ds->off_v_cache[l] = cur;
+        cur = df2_align128(cur + kv_slots * kv_stride * sizeof(uint16_t));
+    }
+    ds->acts_bytes = (size_t)cur;
+
+    if (dm && dm->dsp && dm->weights_ring_ready) {
+        ds->acts_arena = (uint8_t *)hexrex_sess_alloc_shared(dm->dsp, ds->acts_bytes, &ds->acts_fd);
+        if (ds->acts_arena) {
+            memset(ds->acts_arena, 0, ds->acts_bytes);
+            ds->acts_sess = dm->dsp;
+        }
+    }
+    if (!ds->acts_arena) {
+        if (posix_memalign((void **)&ds->acts_arena, 128u, ds->acts_bytes) != 0) goto oom;
+        memset(ds->acts_arena, 0, ds->acts_bytes);
     }
 
-    ds->buf_ctx_y = (float *)malloc(64u * DF2_HIDDEN * sizeof(float));
-    ds->buf_ctx_x = (float *)malloc(64u * DF2_HIDDEN * sizeof(float));
-    ds->buf_ctx_k = (float *)malloc(64u * kv_stride * sizeof(float));
-    ds->buf_ctx_v = (float *)malloc(64u * kv_stride * sizeof(float));
-    ds->buf_tap_pack = (float *)malloc(64u * LFM3_NUM_TAPS * DF2_HIDDEN * sizeof(float));
+    ds->buf_tap_pack = (float *)df2_arena_ptr(ds->acts_arena, ds->off_tap_pack);
+    ds->buf_ctx_y = (float *)df2_arena_ptr(ds->acts_arena, ds->off_ctx_y);
+    ds->buf_ctx_x = (float *)df2_arena_ptr(ds->acts_arena, ds->off_ctx_x);
+    ds->buf_ctx_k = (float *)df2_arena_ptr(ds->acts_arena, ds->off_ctx_k);
+    ds->buf_ctx_v = (float *)df2_arena_ptr(ds->acts_arena, ds->off_ctx_v);
+    ds->buf_h = (float *)df2_arena_ptr(ds->acts_arena, ds->off_h);
+    ds->buf_x = (float *)df2_arena_ptr(ds->acts_arena, ds->off_x);
+    ds->buf_xc = (float *)df2_arena_ptr(ds->acts_arena, ds->off_xc);
+    ds->buf_kc = (float *)df2_arena_ptr(ds->acts_arena, ds->off_kc);
+    ds->buf_q = (float *)df2_arena_ptr(ds->acts_arena, ds->off_q);
+    ds->buf_k = (float *)df2_arena_ptr(ds->acts_arena, ds->off_k);
+    ds->buf_v = (float *)df2_arena_ptr(ds->acts_arena, ds->off_v);
+    ds->buf_o = (float *)df2_arena_ptr(ds->acts_arena, ds->off_o);
+    ds->buf_ff1 = (float *)df2_arena_ptr(ds->acts_arena, ds->off_ff1);
+    ds->buf_ff3 = (float *)df2_arena_ptr(ds->acts_arena, ds->off_ff3);
+    ds->buf_hp = (float *)df2_arena_ptr(ds->acts_arena, ds->off_hp);
 
-    ds->buf_h = (float *)malloc(DF2_BLOCK * DF2_HIDDEN * sizeof(float));
-    ds->buf_x = (float *)malloc(DF2_BLOCK * DF2_HIDDEN * sizeof(float));
-    ds->buf_xc = (float *)malloc(DF2_BLOCK * DF2_HIDDEN * sizeof(float));
-    ds->buf_kc = (float *)malloc(DF2_BLOCK * 512u * sizeof(float));
-    ds->buf_q = (float *)malloc(DF2_BLOCK * DF2_HIDDEN * sizeof(float));
-    ds->buf_k = (float *)malloc(DF2_BLOCK * kv_stride * sizeof(float));
-    ds->buf_v = (float *)malloc(DF2_BLOCK * kv_stride * sizeof(float));
-    ds->buf_o = (float *)malloc(DF2_BLOCK * DF2_HIDDEN * sizeof(float));
-    ds->buf_ff1 = (float *)malloc(DF2_BLOCK * DF2_INTER * sizeof(float));
-    ds->buf_ff3 = (float *)malloc(DF2_BLOCK * DF2_INTER * sizeof(float));
+    const float eps = (dm && dm->hxr.hdr.norm_eps > 0.0f) ? dm->hxr.hdr.norm_eps : 1e-5f;
+    const float attn_scale = 1.0f / sqrtf((float)DF2_HEAD_DIM);
+    for (uint32_t l = 0u; l < DF2_NUM_LAYERS; ++l) {
+        ds->k_cache[l] = (uint16_t *)df2_arena_ptr(ds->acts_arena, ds->off_k_cache[l]);
+        ds->v_cache[l] = (uint16_t *)df2_arena_ptr(ds->acts_arena, ds->off_v_cache[l]);
+        if (dm && dm->weights_ring_ready) {
+            hexrex_gqa_desc_t *gc = (hexrex_gqa_desc_t *)df2_arena_ptr(ds->acts_arena, ds->off_gqa_ctx_desc[l]);
+            memset(gc, 0, sizeof(*gc));
+            gc->k_off = ds->off_ctx_k;
+            gc->v_off = ds->off_ctx_v;
+            gc->k_cache_off = ds->off_k_cache[l];
+            gc->v_cache_off = ds->off_v_cache[l];
+            gc->k_norm_w_off = df2_w_off(dm, dm->layers[l].k_layernorm);
+            gc->inv_freq_w_off = dm->inv_freq_off;
+            gc->num_heads = DF2_HEADS;
+            gc->num_kv_heads = DF2_KV_HEADS;
+            gc->head_dim = DF2_HEAD_DIM;
+            gc->norm_eps = eps;
+            gc->attn_scale = attn_scale;
+
+            hexrex_gqa_desc_t *gb = (hexrex_gqa_desc_t *)df2_arena_ptr(ds->acts_arena, ds->off_gqa_blk_desc[l]);
+            memset(gb, 0, sizeof(*gb));
+            gb->q_off = ds->off_q;
+            gb->k_off = ds->off_k;
+            gb->v_off = ds->off_v;
+            gb->out_off = ds->off_xc;
+            gb->k_cache_off = ds->off_k_cache[l];
+            gb->v_cache_off = ds->off_v_cache[l];
+            gb->q_norm_w_off = df2_w_off(dm, dm->layers[l].q_layernorm);
+            gb->k_norm_w_off = df2_w_off(dm, dm->layers[l].k_layernorm);
+            gb->inv_freq_w_off = dm->inv_freq_off;
+            gb->num_heads = DF2_HEADS;
+            gb->num_kv_heads = DF2_KV_HEADS;
+            gb->head_dim = DF2_HEAD_DIM;
+            gb->norm_eps = eps;
+            gb->attn_scale = attn_scale;
+        }
+    }
+
     ds->buf_dlogits = (float *)malloc((DF2_BLOCK - 1u) * LFM3_VOCAB * sizeof(float));
-    ds->buf_hp = (float *)malloc((DF2_BLOCK - 1u) * DF2_SEL_RANK * sizeof(float));
     ds->buf_vlogits = (float *)malloc((DF2_MAX_TREE_NODES + 1u) * LFM3_VOCAB * sizeof(float));
+    if (!ds->buf_dlogits || !ds->buf_vlogits) goto oom;
 
-    if (!ds->buf_ctx_y || !ds->buf_ctx_x || !ds->buf_ctx_k || !ds->buf_ctx_v || !ds->buf_tap_pack || !ds->buf_h ||
-        !ds->buf_x || !ds->buf_xc || !ds->buf_kc || !ds->buf_q || !ds->buf_k || !ds->buf_v || !ds->buf_o ||
-        !ds->buf_ff1 || !ds->buf_ff3 || !ds->buf_dlogits || !ds->buf_hp || !ds->buf_vlogits) {
-        goto oom;
+    if (ds->acts_sess && dm && dm->weights_ring_ready) {
+        if (hexrex_sess_bind_arena(dm->dsp, DF2_DSP_ARENA_SLOT, dm->hxr.map_base, dm->hxr.dmabuf_fd,
+                                   (uint64_t)dm->hxr.dmabuf_size, ds->acts_arena, ds->acts_fd,
+                                   (uint64_t)ds->acts_bytes) == HEXREX_OK) {
+            ds->dsp_ring_active = true;
+            ds->needs_full_inval = true;
+        }
     }
     return HEXREX_OK;
 
@@ -151,35 +323,30 @@ oom:
     return HEXREX_ERR_NOMEM;
 }
 
+int dflash2_state_alloc(dflash2_state_t *ds, uint32_t max_seq) {
+    return dflash2_state_alloc_for_model(ds, NULL, max_seq);
+}
+
 void dflash2_state_reset(dflash2_state_t *ds) {
     if (!ds) return;
     ds->ctx_len = 0u;
+    ds->needs_full_inval = true;
 }
 
 void dflash2_state_free(dflash2_state_t *ds) {
     if (!ds) return;
-    for (uint32_t l = 0; l < DF2_NUM_LAYERS; ++l) {
-        free(ds->k_cache[l]);
-        free(ds->v_cache[l]);
+    if (ds->dsp_ring_active && ds->acts_sess) {
+        hexrex_sess_unbind_arena(ds->acts_sess, DF2_DSP_ARENA_SLOT);
     }
-    free(ds->buf_ctx_y);
-    free(ds->buf_ctx_x);
-    free(ds->buf_ctx_k);
-    free(ds->buf_ctx_v);
-    free(ds->buf_tap_pack);
-    free(ds->buf_h);
-    free(ds->buf_x);
-    free(ds->buf_xc);
-    free(ds->buf_kc);
-    free(ds->buf_q);
-    free(ds->buf_k);
-    free(ds->buf_v);
-    free(ds->buf_o);
-    free(ds->buf_ff1);
-    free(ds->buf_ff3);
     free(ds->buf_dlogits);
-    free(ds->buf_hp);
     free(ds->buf_vlogits);
+    if (ds->acts_arena) {
+        if (ds->acts_sess) {
+            hexrex_sess_free_shared(ds->acts_sess, ds->acts_arena, ds->acts_bytes);
+        } else {
+            free(ds->acts_arena);
+        }
+    }
     memset(ds, 0, sizeof(*ds));
 }
 
@@ -255,6 +422,8 @@ int dflash2_append_context(const dflash2_model_t *dm, dflash2_state_t *ds, const
 
     const float eps = dm->hxr.hdr.norm_eps > 0.0f ? dm->hxr.hdr.norm_eps : 1e-5f;
     const uint32_t kv_dim = DF2_KV_HEADS * DF2_HEAD_DIM;
+    const uint32_t slot_f = HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, DF2_DSP_ARENA_SLOT);
+    const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
 
     uint32_t done = 0u;
     while (done < n) {
@@ -262,6 +431,49 @@ int dflash2_append_context(const dflash2_model_t *dm, dflash2_state_t *ds, const
         if (chunk > 64u) chunk = 64u;
 
         const float *src_taps = tap_hidden_n + (size_t)done * LFM3_NUM_TAPS * DF2_HIDDEN;
+        if (ds->dsp_ring_active && dm->all_layers_ring_ready) {
+            const size_t tap_bytes = (size_t)chunk * LFM3_NUM_TAPS * DF2_HIDDEN * sizeof(float);
+            if (src_taps != ds->buf_tap_pack) {
+                memcpy(ds->buf_tap_pack, src_taps, tap_bytes);
+            }
+            hexrex_cmd_t cmds[24];
+            uint32_t nc = 0u;
+            bool full_inv = ds->needs_full_inval;
+            if (full_inv) {
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+                cmds[nc].opcode = HEXREX_OP_NOP;
+                cmds[nc].flags = slot_f | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+                cmds[nc].a_va = 0u;
+                cmds[nc].sync_in_bytes = 0u;
+                nc++;
+                ds->needs_full_inval = false;
+            }
+            cmds[nc] = df2_linear_cmd(chunk, ds->off_tap_pack, &dm->fc, ds->off_ctx_y,
+                                      full_inv ? mid : HEXREX_FLAG_SKIP_CACHE_FLUSH);
+            if (!full_inv) cmds[nc].sync_in_bytes = (uint32_t)tap_bytes;
+            nc++;
+            cmds[nc++] = df2_rmsnorm_cmd(chunk, DF2_HIDDEN, ds->off_ctx_y, df2_w_off(dm, dm->hidden_norm),
+                                         ds->off_ctx_x, eps, mid);
+            for (uint32_t l = 0u; l < DF2_NUM_LAYERS; ++l) {
+                const dflash2_layer_w_t *lw = &dm->layers[l];
+                cmds[nc++] = df2_linear_cmd(chunk, ds->off_ctx_x, &lw->k_proj, ds->off_ctx_k, mid);
+                cmds[nc++] = df2_linear_cmd(chunk, ds->off_ctx_x, &lw->v_proj, ds->off_ctx_v, mid);
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+                cmds[nc].opcode = HEXREX_OP_GQA_ATTN_HVX;
+                cmds[nc].flags = slot_f | mid | HEXREX_FLAG_ATTN_KV_ONLY | HEXREX_FLAG_ROPE_INTERLEAVED;
+                cmds[nc].m = chunk;
+                cmds[nc].aux0 = ds->ctx_len;
+                cmds[nc].aux1 = ds->ctx_len;
+                cmds[nc].a_va = ds->off_gqa_ctx_desc[l];
+                nc++;
+            }
+            int rc = hexrex_sess_ring_exec_batch(dm->dsp, cmds, NULL, nc);
+            if (rc != HEXREX_OK) return rc;
+            ds->ctx_len += chunk;
+            done += chunk;
+            continue;
+        }
+
         hexrex_linear_f32(dm->dsp, src_taps, &dm->fc, ds->buf_ctx_y, chunk);
         for (uint32_t m = 0; m < chunk; ++m) {
             hexrex_rmsnorm_f32(ds->buf_ctx_x + (size_t)m * DF2_HIDDEN, ds->buf_ctx_y + (size_t)m * DF2_HIDDEN,
@@ -587,95 +799,225 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
         if (rc != HEXREX_OK) return rc;
     }
 
-    const uint32_t total_keys = c + DF2_BLOCK;
-
-    /* Precompute RoPE tables for all 16 block positions ONCE across all 5 layers! */
-    float rope_c[DF2_BLOCK][DF2_HEAD_DIM / 2u];
-    float rope_s[DF2_BLOCK][DF2_HEAD_DIM / 2u];
-    for (uint32_t m = 0; m < DF2_BLOCK; ++m) {
-        df2_precompute_rope(rope_c[m], rope_s[m], dm->inv_freq, c + m);
-    }
-
-    /* 2. 5 Bidirectional DFlash2 layers */
-    for (uint32_t l = 0; l < DF2_NUM_LAYERS; ++l) {
-        const dflash2_layer_w_t *lw = &dm->layers[l];
-
-        /* Pre-attention norm + dynamic conv input side */
-        for (uint32_t m = 0; m < DF2_BLOCK; ++m) {
-            hexrex_rmsnorm_f32(ds->buf_x + (size_t)m * DF2_HIDDEN, ds->buf_h + (size_t)m * DF2_HIDDEN,
-                               lw->input_layernorm, DF2_HIDDEN, eps);
+    /* 2A. Fast Path: All 5 bidirectional DFlash2 layers + final_norm + sel_hidden_proj in ONE 87-op Arena Slot 1 batch! */
+    if (ds->dsp_ring_active && dm->all_layers_ring_ready) {
+        const uint32_t slot_f = HEXREX_FLAG_ARENA_SLOTS(DF2_DSP_ARENA_SLOT, DF2_DSP_ARENA_SLOT);
+        const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+        hexrex_cmd_t cmds[96];
+        uint32_t nc = 0u;
+        bool full_inv = ds->needs_full_inval;
+        if (full_inv) {
+            memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            cmds[nc].opcode = HEXREX_OP_NOP;
+            cmds[nc].flags = slot_f | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+            cmds[nc].a_va = 0u;
+            cmds[nc].sync_in_bytes = 0u;
+            nc++;
+            ds->needs_full_inval = false;
         }
-        hexrex_linear_f32(dm->dsp, ds->buf_x, &lw->attn_conv_proj, ds->buf_kc, DF2_BLOCK);
-        dconv_input_side(ds->buf_x, ds->buf_kc, lw->attn_conv_base, ds->buf_xc);
 
-        /* Q/K/V projections + Q/K layernorm + interleaved RoPE */
-        hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->q_proj, ds->buf_q, DF2_BLOCK);
-        hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->k_proj, ds->buf_k, DF2_BLOCK);
-        hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->v_proj, ds->buf_v, DF2_BLOCK);
+        for (uint32_t l = 0u; l < DF2_NUM_LAYERS; ++l) {
+            const dflash2_layer_w_t *lw = &dm->layers[l];
+            uint32_t f0 = (l == 0u && !full_inv) ? HEXREX_FLAG_SKIP_CACHE_FLUSH : mid;
+            cmds[nc] = df2_rmsnorm_cmd(DF2_BLOCK, DF2_HIDDEN, ds->off_h, df2_w_off(dm, lw->input_layernorm), ds->off_x,
+                                       eps, f0);
+            if (l == 0u && !full_inv) cmds[nc].sync_in_bytes = DF2_BLOCK * DF2_HIDDEN * (uint32_t)sizeof(float);
+            nc++;
 
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_x, &lw->attn_conv_proj, ds->off_kc, mid);
+
+            memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            cmds[nc].opcode = HEXREX_OP_DCONV2_HVX;
+            cmds[nc].flags = slot_f | mid;
+            cmds[nc].m = DF2_BLOCK;
+            cmds[nc].k = DF2_HIDDEN;
+            cmds[nc].aux0 = DF2_CONV_GROUP;
+            cmds[nc].a_va = ds->off_x;
+            cmds[nc].b_va = df2_w_off(dm, lw->attn_conv_base);
+            cmds[nc].c_va = ds->off_xc;
+            cmds[nc].d_va = ds->off_kc;
+            nc++;
+
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->q_proj, ds->off_q, mid);
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->k_proj, ds->off_k, mid);
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->v_proj, ds->off_v, mid);
+
+            memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            cmds[nc].opcode = HEXREX_OP_GQA_ATTN_HVX;
+            cmds[nc].flags = slot_f | mid | HEXREX_FLAG_ATTN_BIDIR | HEXREX_FLAG_ROPE_INTERLEAVED;
+            cmds[nc].m = DF2_BLOCK;
+            cmds[nc].aux0 = c;
+            cmds[nc].aux1 = c;
+            cmds[nc].a_va = ds->off_gqa_blk_desc[l];
+            nc++;
+
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->out_proj, ds->off_o, mid);
+
+            memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            cmds[nc].opcode = HEXREX_OP_DCONV2_HVX;
+            cmds[nc].flags = slot_f | mid | HEXREX_FLAG_FUSE_RESIDUAL;
+            cmds[nc].m = DF2_BLOCK;
+            cmds[nc].k = DF2_HIDDEN;
+            cmds[nc].aux0 = DF2_CONV_GROUP;
+            cmds[nc].a_va = ds->off_o;
+            cmds[nc].b_va = df2_w_off(dm, lw->attn_conv_base);
+            cmds[nc].c_va = ds->off_h;
+            cmds[nc].d_va = ds->off_kc;
+            nc++;
+
+            cmds[nc++] = df2_rmsnorm_cmd(DF2_BLOCK, DF2_HIDDEN, ds->off_h, df2_w_off(dm, lw->post_attention_layernorm),
+                                         ds->off_x, eps, mid);
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_x, &lw->mlp_conv_proj, ds->off_kc, mid);
+
+            memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            cmds[nc].opcode = HEXREX_OP_DCONV2_HVX;
+            cmds[nc].flags = slot_f | mid;
+            cmds[nc].m = DF2_BLOCK;
+            cmds[nc].k = DF2_HIDDEN;
+            cmds[nc].aux0 = DF2_CONV_GROUP;
+            cmds[nc].a_va = ds->off_x;
+            cmds[nc].b_va = df2_w_off(dm, lw->mlp_conv_base);
+            cmds[nc].c_va = ds->off_xc;
+            cmds[nc].d_va = ds->off_kc;
+            nc++;
+
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->w1, ds->off_ff1, mid);
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->w3, ds->off_ff3, mid);
+
+            memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            cmds[nc].opcode = HEXREX_OP_SWIGLU_HVX;
+            cmds[nc].flags = slot_f | mid;
+            cmds[nc].m = DF2_BLOCK;
+            cmds[nc].n = DF2_INTER;
+            cmds[nc].k = DF2_INTER;
+            cmds[nc].a_va = ds->off_ff1;
+            cmds[nc].b_va = ds->off_ff3;
+            cmds[nc].c_va = ds->off_ff1;
+            nc++;
+
+            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_ff1, &lw->w2, ds->off_o, mid);
+
+            memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            cmds[nc].opcode = HEXREX_OP_DCONV2_HVX;
+            cmds[nc].flags = slot_f | mid | HEXREX_FLAG_FUSE_RESIDUAL;
+            cmds[nc].m = DF2_BLOCK;
+            cmds[nc].k = DF2_HIDDEN;
+            cmds[nc].aux0 = DF2_CONV_GROUP;
+            cmds[nc].a_va = ds->off_o;
+            cmds[nc].b_va = df2_w_off(dm, lw->mlp_conv_base);
+            cmds[nc].c_va = ds->off_h;
+            cmds[nc].d_va = ds->off_kc;
+            nc++;
+        }
+
+        /* Final RMSNorm on prediction rows 1..15 -> flush buf_x for shared target lm_head */
+        cmds[nc] = df2_rmsnorm_cmd(DF2_BLOCK - 1u, DF2_HIDDEN, ds->off_h + (uint64_t)DF2_HIDDEN * sizeof(float),
+                                   df2_w_off(dm, dm->final_norm), ds->off_x, eps, HEXREX_FLAG_SKIP_CACHE_INVAL);
+        cmds[nc].sync_out_bytes = (DF2_BLOCK - 1u) * DF2_HIDDEN * (uint32_t)sizeof(float);
+        nc++;
+
+        /* Selector hidden projection -> flush buf_hp for host rank-256 lattice selector */
+        cmds[nc] =
+            df2_linear_cmd(DF2_BLOCK - 1u, ds->off_x, &dm->sel_hidden_proj, ds->off_hp, HEXREX_FLAG_SKIP_CACHE_INVAL);
+        cmds[nc].sync_out_bytes = (DF2_BLOCK - 1u) * DF2_SEL_RANK * (uint32_t)sizeof(float);
+        nc++;
+
+        int rc = hexrex_sess_ring_exec_batch(dm->dsp, cmds, NULL, nc);
+        if (rc != HEXREX_OK) return rc;
+
+        /* Shared target tied lm_head (15 rows) */
+        hexrex_linear_f32(tm->dsp, ds->buf_x, &tm->embed_tokens, ds->buf_dlogits, DF2_BLOCK - 1u);
+    } else {
+        const uint32_t total_keys = c + DF2_BLOCK;
+
+        /* Precompute RoPE tables for all 16 block positions ONCE across all 5 layers! */
+        float rope_c[DF2_BLOCK][DF2_HEAD_DIM / 2u];
+        float rope_s[DF2_BLOCK][DF2_HEAD_DIM / 2u];
         for (uint32_t m = 0; m < DF2_BLOCK; ++m) {
-            uint32_t pos = c + m;
-            float *qr = ds->buf_q + (size_t)m * DF2_HIDDEN;
-            float *kr = ds->buf_k + (size_t)m * kv_dim;
-            const float *vr = ds->buf_v + (size_t)m * kv_dim;
+            df2_precompute_rope(rope_c[m], rope_s[m], dm->inv_freq, c + m);
+        }
 
-            for (uint32_t h = 0; h < DF2_HEADS; ++h) {
-                float *qh = qr + h * DF2_HEAD_DIM;
-                hexrex_rmsnorm_f32(qh, qh, lw->q_layernorm, DF2_HEAD_DIM, eps);
-                df2_apply_rope_precomp(qh, rope_c[m], rope_s[m]);
+        /* 2B. Host CPU 5 Bidirectional DFlash2 layers */
+        for (uint32_t l = 0; l < DF2_NUM_LAYERS; ++l) {
+            const dflash2_layer_w_t *lw = &dm->layers[l];
+
+            /* Pre-attention norm + dynamic conv input side */
+            for (uint32_t m = 0; m < DF2_BLOCK; ++m) {
+                hexrex_rmsnorm_f32(ds->buf_x + (size_t)m * DF2_HIDDEN, ds->buf_h + (size_t)m * DF2_HIDDEN,
+                                   lw->input_layernorm, DF2_HIDDEN, eps);
             }
+            hexrex_linear_f32(dm->dsp, ds->buf_x, &lw->attn_conv_proj, ds->buf_kc, DF2_BLOCK);
+            dconv_input_side(ds->buf_x, ds->buf_kc, lw->attn_conv_base, ds->buf_xc);
 
-            /* Temporarily write block K/V right after committed context [c .. c+15] */
-            uint16_t *k_dst = ds->k_cache[l] + (size_t)pos * kv_dim;
-            uint16_t *v_dst = ds->v_cache[l] + (size_t)pos * kv_dim;
-            for (uint32_t kvh = 0; kvh < DF2_KV_HEADS; ++kvh) {
-                float *kh = kr + kvh * DF2_HEAD_DIM;
-                const float *vh = vr + kvh * DF2_HEAD_DIM;
-                hexrex_rmsnorm_f32(kh, kh, lw->k_layernorm, DF2_HEAD_DIM, eps);
-                df2_apply_rope_precomp(kh, rope_c[m], rope_s[m]);
-                uint16_t *kd = k_dst + kvh * DF2_HEAD_DIM;
-                uint16_t *vd = v_dst + kvh * DF2_HEAD_DIM;
-                for (uint32_t d = 0; d < DF2_HEAD_DIM; ++d) {
-                    kd[d] = hexrex_f32_to_fp16(kh[d]);
-                    vd[d] = hexrex_f32_to_fp16(vh[d]);
+            /* Q/K/V projections + Q/K layernorm + interleaved RoPE */
+            hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->q_proj, ds->buf_q, DF2_BLOCK);
+            hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->k_proj, ds->buf_k, DF2_BLOCK);
+            hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->v_proj, ds->buf_v, DF2_BLOCK);
+
+            for (uint32_t m = 0; m < DF2_BLOCK; ++m) {
+                uint32_t pos = c + m;
+                float *qr = ds->buf_q + (size_t)m * DF2_HIDDEN;
+                float *kr = ds->buf_k + (size_t)m * kv_dim;
+                const float *vr = ds->buf_v + (size_t)m * kv_dim;
+
+                for (uint32_t h = 0; h < DF2_HEADS; ++h) {
+                    float *qh = qr + h * DF2_HEAD_DIM;
+                    hexrex_rmsnorm_f32(qh, qh, lw->q_layernorm, DF2_HEAD_DIM, eps);
+                    df2_apply_rope_precomp(qh, rope_c[m], rope_s[m]);
+                }
+
+                /* Temporarily write block K/V right after committed context [c .. c+15] */
+                uint16_t *k_dst = ds->k_cache[l] + (size_t)pos * kv_dim;
+                uint16_t *v_dst = ds->v_cache[l] + (size_t)pos * kv_dim;
+                for (uint32_t kvh = 0; kvh < DF2_KV_HEADS; ++kvh) {
+                    float *kh = kr + kvh * DF2_HEAD_DIM;
+                    const float *vh = vr + kvh * DF2_HEAD_DIM;
+                    hexrex_rmsnorm_f32(kh, kh, lw->k_layernorm, DF2_HEAD_DIM, eps);
+                    df2_apply_rope_precomp(kh, rope_c[m], rope_s[m]);
+                    uint16_t *kd = k_dst + kvh * DF2_HEAD_DIM;
+                    uint16_t *vd = v_dst + kvh * DF2_HEAD_DIM;
+                    for (uint32_t d = 0; d < DF2_HEAD_DIM; ++d) {
+                        kd[d] = hexrex_f32_to_fp16(kh[d]);
+                        vd[d] = hexrex_f32_to_fp16(vh[d]);
+                    }
                 }
             }
+
+            /* Parallel SIMD Bidirectional GQA over all [0 .. c + 15] keys */
+            df2_attn_job_t ajob = {ds, l, total_keys, attn_scale};
+            hexrex_parallel_for(DF2_BLOCK * DF2_HEADS, df2_attn_worker, &ajob);
+
+            /* Attention out_proj + dynamic conv output side + residual */
+            hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->out_proj, ds->buf_o, DF2_BLOCK);
+            dconv_output_add(ds->buf_o, ds->buf_kc, lw->attn_conv_base, ds->buf_h);
+
+            /* Post-attention norm + MLP dynamic conv input side */
+            for (uint32_t m = 0; m < DF2_BLOCK; ++m) {
+                hexrex_rmsnorm_f32(ds->buf_x + (size_t)m * DF2_HIDDEN, ds->buf_h + (size_t)m * DF2_HIDDEN,
+                                   lw->post_attention_layernorm, DF2_HIDDEN, eps);
+            }
+            hexrex_linear_f32(dm->dsp, ds->buf_x, &lw->mlp_conv_proj, ds->buf_kc, DF2_BLOCK);
+            dconv_input_side(ds->buf_x, ds->buf_kc, lw->mlp_conv_base, ds->buf_xc);
+
+            /* Parallel SwiGLU MLP + MLP dynamic conv output side + residual */
+            hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->w1, ds->buf_ff1, DF2_BLOCK);
+            hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->w3, ds->buf_ff3, DF2_BLOCK);
+            df2_swiglu_job_t sjob = {ds->buf_ff1, ds->buf_ff3};
+            hexrex_parallel_for(DF2_BLOCK, df2_swiglu_worker, &sjob);
+            hexrex_linear_f32(dm->dsp, ds->buf_ff1, &lw->w2, ds->buf_o, DF2_BLOCK);
+            dconv_output_add(ds->buf_o, ds->buf_kc, lw->mlp_conv_base, ds->buf_h);
         }
 
-        /* Parallel SIMD Bidirectional GQA over all [0 .. c + 15] keys */
-        df2_attn_job_t ajob = {ds, l, total_keys, attn_scale};
-        hexrex_parallel_for(DF2_BLOCK * DF2_HEADS, df2_attn_worker, &ajob);
-
-        /* Attention out_proj + dynamic conv output side + residual */
-        hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->out_proj, ds->buf_o, DF2_BLOCK);
-        dconv_output_add(ds->buf_o, ds->buf_kc, lw->attn_conv_base, ds->buf_h);
-
-        /* Post-attention norm + MLP dynamic conv input side */
-        for (uint32_t m = 0; m < DF2_BLOCK; ++m) {
-            hexrex_rmsnorm_f32(ds->buf_x + (size_t)m * DF2_HIDDEN, ds->buf_h + (size_t)m * DF2_HIDDEN,
-                               lw->post_attention_layernorm, DF2_HIDDEN, eps);
+        /* 3. Final RMSNorm on prediction rows k = 1..15 (15 rows) */
+        for (uint32_t k = 1u; k < DF2_BLOCK; ++k) {
+            hexrex_rmsnorm_f32(ds->buf_x + (size_t)(k - 1u) * DF2_HIDDEN, ds->buf_h + (size_t)k * DF2_HIDDEN,
+                               dm->final_norm, DF2_HIDDEN, eps);
         }
-        hexrex_linear_f32(dm->dsp, ds->buf_x, &lw->mlp_conv_proj, ds->buf_kc, DF2_BLOCK);
-        dconv_input_side(ds->buf_x, ds->buf_kc, lw->mlp_conv_base, ds->buf_xc);
 
-        /* Parallel SwiGLU MLP + MLP dynamic conv output side + residual */
-        hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->w1, ds->buf_ff1, DF2_BLOCK);
-        hexrex_linear_f32(dm->dsp, ds->buf_xc, &lw->w3, ds->buf_ff3, DF2_BLOCK);
-        df2_swiglu_job_t sjob = {ds->buf_ff1, ds->buf_ff3};
-        hexrex_parallel_for(DF2_BLOCK, df2_swiglu_worker, &sjob);
-        hexrex_linear_f32(dm->dsp, ds->buf_ff1, &lw->w2, ds->buf_o, DF2_BLOCK);
-        dconv_output_add(ds->buf_o, ds->buf_kc, lw->mlp_conv_base, ds->buf_h);
+        /* Shared target lm_head (1 single pass via 15-row AVX-512 block!) + selector hidden projection */
+        hexrex_linear_f32(tm->dsp, ds->buf_x, &tm->embed_tokens, ds->buf_dlogits, DF2_BLOCK - 1u);
+        hexrex_linear_f32(dm->dsp, ds->buf_x, &dm->sel_hidden_proj, ds->buf_hp, DF2_BLOCK - 1u);
     }
-
-    /* 3. Final RMSNorm on prediction rows k = 1..15 (15 rows) */
-    for (uint32_t k = 1u; k < DF2_BLOCK; ++k) {
-        hexrex_rmsnorm_f32(ds->buf_x + (size_t)(k - 1u) * DF2_HIDDEN, ds->buf_h + (size_t)k * DF2_HIDDEN,
-                           dm->final_norm, DF2_HIDDEN, eps);
-    }
-
-    /* Shared target lm_head (1 single pass via 15-row AVX-512 block!) + selector hidden projection */
-    hexrex_linear_f32(tm->dsp, ds->buf_x, &tm->embed_tokens, ds->buf_dlogits, DF2_BLOCK - 1u);
-    hexrex_linear_f32(dm->dsp, ds->buf_x, &dm->sel_hidden_proj, ds->buf_hp, DF2_BLOCK - 1u);
 
     /* 4. Parallel Selector Step 1 (df2_top): per row k = 1..15, exact top-16 & pruned log mass */
     int32_t cand[DF2_BLOCK][DF2_SEL_TOPK];
