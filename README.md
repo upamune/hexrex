@@ -151,14 +151,16 @@ At the start of a new sequence, the CDSP clears the six Conv-7 history rows befo
 
 ### Single-stream decode on the Fold8
 
-Commit `a763dd0` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
+Commit `a645fa7` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
 
 | Prompt | Tokens per verification cycle | Cycles per run | First three runs (tok/s) | Repeat (tok/s) | Six-run tok/s |
 |---|---:|---:|---|---|---:|
-| C dot product | 4.70 | 27 | 170.15, 168.43, 169.34 | 169.64, 170.11, 169.91 | 169.60 |
-| Train journey | 7.47 | 17 | 279.08, 278.83, 276.38 | 279.33, 277.49, 279.79 | 278.47 |
+| C dot product | 4.70 | 27 | 175.91, 180.81, 179.87 | 176.78, 176.29, 176.32 | 177.64 |
+| Train journey | 7.47 | 17 | 286.41, 288.04, 289.38 | 287.77, 287.48, 285.78 | 287.47 |
 
-The train response quotes the problem statement, which helps the drafter predict longer spans. Only the train prompt exceeded 250 tok/s. All four batches started and ended at Android thermal status 0. The C prompt averaged 171.31 tok/s in `./fold8.sh --fast --adaptive-tree --download --bench-only`.
+The train response quotes the problem statement, which helps the drafter predict longer spans. Only the train prompt exceeded 250 tok/s. All four batches started and ended at Android thermal status 0. The C prompt averaged 176.55 tok/s in `./fold8.sh --fast --adaptive-tree --download --bench-only`.
+
+To measure the FFN and HX4 changes, we kept the CLI and full HX4 weights fixed and switched between the DSP libraries from `9e75a27` and `a645fa7`. We used new, old, old, new order with three runs per process. The C task rose from 169.24 to 177.11 tok/s. Mean decode time fell from 750.42 to 717.08 ms. All runs used 27 verification cycles and matched all 128 sequential greedy token IDs. Android thermal status was 0 at both ends of each process. Across eight further C prompts the new build reached 141.12 tok/s with the same IDs as the previous build (135.61 tok/s). These eight prompts ran once each in separate sessions, so device conditions may differ.
 
 The packed draft vocabulary follows the activation buffers. Increasing the selector row stride in `f953445` moved the vocabulary off a 256-byte boundary. Padding the buffer by 128 bytes restored alignment. We ran the aligned and previous CLI in new, old, old, new order on the same DSP and weights. The standard 33-node C benchmark rose from 86.78 to 90.48 tok/s over four runs per build. Adaptive greedy on the full HX4 model rose from 167.31 to 169.81 tok/s over six runs per build. Every comparison preserved all 128 greedy token IDs within its model. On eight other C prompts, the aligned CLI reached 135.61 tok/s. We ran these once each in a separate session, so the comparison with the earlier results below also reflects differences in device conditions.
 
