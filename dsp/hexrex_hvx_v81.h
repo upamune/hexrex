@@ -508,11 +508,15 @@ static inline float hexrex_dsp_rsqrtf(float x) {
 }
 
 /* Shared scalar polynomial. Keep the fused multiply-adds used by target attention. */
+static inline float hexrex_dsp_exp_poly(float r) {
+    return 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.0083333338f))));
+}
+
 static inline float hexrex_dsp_exp_reduced(float x, int32_t k) {
     float kf = (float)k;
     /* Cody-Waite split of ln(2): 0.693359375 - 2.12194440e-4 */
     float r = (x - kf * 0.693359375f) + kf * 2.12194440e-4f;
-    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.0083333338f))));
+    float p = hexrex_dsp_exp_poly(r);
     union {
         float f;
         uint32_t u;

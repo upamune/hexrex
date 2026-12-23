@@ -1320,13 +1320,22 @@ static void fold8_unpack_kv(uint32_t begin, uint32_t end, void *arg) {
 
 /* Same Cody-Waite reduction as hexrex_dsp_expf, specialized for
  * x = logit - max_logit <= 0. Attention uses the full range, top-k LSE uses its -20 cutoff. */
-static inline HVX_Vector hvx_exp_neg(HVX_Vector x, float cutoff) {
+static inline HVX_Vector hvx_exp_reduce(HVX_Vector x, float cutoff, HVX_Vector *fk, HVX_Vector *factor) {
     HVX_VectorPred keep = Q6_Q_vcmp_gt_VsfVsf(x, hexrex_hvx_splat_f32(cutoff));
     x = Q6_V_vmux_QVV(keep, x, Q6_V_vzero());
     HVX_Vector k = Q6_Vw_equals_Vsf(
         Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x, hexrex_hvx_splat_f32(1.44269504f)), hexrex_hvx_splat_f32(0.5f)));
     HVX_Vector f = Q6_Vsf_equals_Vw(k);
     HVX_Vector r = Q6_Vsf_vsub_VsfVsf(x, Q6_Vsf_vmpy_VsfVsf(f, hexrex_hvx_splat_f32(0.693359375f)));
+    HVX_Vector scale = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(k, Q6_V_vsplat_R(127)), 23);
+    *fk = f;
+    *factor = Q6_V_vmux_QVV(keep, scale, Q6_V_vzero());
+    return r;
+}
+
+static inline HVX_Vector hvx_exp_neg(HVX_Vector x, float cutoff) {
+    HVX_Vector f, scale;
+    HVX_Vector r = hvx_exp_reduce(x, cutoff, &f, &scale);
     r = Q6_Vsf_vadd_VsfVsf(r, Q6_Vsf_vmpy_VsfVsf(f, hexrex_hvx_splat_f32(2.12194440e-4f)));
     HVX_Vector p = hexrex_hvx_splat_f32(0.0083333338f);
     p = Q6_Vsf_vadd_VsfVsf(hexrex_hvx_splat_f32(0.041666668f), Q6_Vsf_vmpy_VsfVsf(p, r));
@@ -1334,8 +1343,7 @@ static inline HVX_Vector hvx_exp_neg(HVX_Vector x, float cutoff) {
     p = Q6_Vsf_vadd_VsfVsf(hexrex_hvx_splat_f32(0.5f), Q6_Vsf_vmpy_VsfVsf(p, r));
     p = Q6_Vsf_vadd_VsfVsf(hexrex_hvx_splat_f32(1.0f), Q6_Vsf_vmpy_VsfVsf(p, r));
     p = Q6_Vsf_vadd_VsfVsf(hexrex_hvx_splat_f32(1.0f), Q6_Vsf_vmpy_VsfVsf(p, r));
-    HVX_Vector scale = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(k, Q6_V_vsplat_R(127)), 23);
-    return Q6_V_vmux_QVV(keep, Q6_Vsf_vmpy_VsfVsf(p, scale), Q6_V_vzero());
+    return Q6_Vsf_vmpy_VsfVsf(p, scale);
 }
 
 /* The online maximum guarantees x <= 0. Process independent entries
@@ -1349,6 +1357,25 @@ static __attribute__((noinline)) void target_weights(float *x, uint32_t n) {
         float e = hexrex_dsp_exp_reduced(v, (int32_t)(z - 0.5f));
         x[i] = raw > -87.0f ? e : 0.0f;
     }
+}
+
+/* Work in one aligned score block. k * 0.693359375 is exact for k in
+ * [-126, 0], so the high part can be reduced in HVX. Keep the low
+ * correction and polynomial in scalar FMAs for target rounding. Tail
+ * lanes are initialized by fold8_online_max and never enter the sum. */
+static __attribute__((noinline)) void expanded_weights(float *x, uint32_t n) {
+    HVX_Vector f, scale;
+    HVX_Vector r0 = hvx_exp_reduce(*(HVX_Vector *)x, -87.0f, &f, &scale);
+    float hi[32] __attribute__((aligned(128)));
+    float fk[32] __attribute__((aligned(128)));
+    *(HVX_Vector *)hi = r0;
+    *(HVX_Vector *)fk = f;
+#pragma unroll 4
+    for (uint32_t i = 0; i < ((n + 3u) & ~3u); ++i) {
+        float r = hi[i] + fk[i] * 2.12194440e-4f;
+        x[i] = hexrex_dsp_exp_poly(r);
+    }
+    *(HVX_Vector *)x = Q6_Vsf_vmpy_VsfVsf(*(HVX_Vector *)x, scale);
 }
 
 /* Reduce eight independent dot products in the same 64/32/16/8/4-byte
@@ -1448,6 +1475,15 @@ static inline __attribute__((always_inline)) float fold8_online_max(float *score
     return last.f;
 }
 
+static inline __attribute__((always_inline)) void fold8_add_value(HVX_Vector *acc, const HVX_Vector *v, float w) {
+    HVX_Vector vw = hexrex_hvx_splat_f32(w);
+#pragma unroll
+    for (uint32_t l = 0; l < 4; ++l) {
+        HVX_Vector part = Q6_Vqf32_vmpy_VsfVsf(vw, v[l]);
+        acc[l] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(part, acc[l]));
+    }
+}
+
 static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_start, uint32_t idx_end, void *arg,
                                                                 int fold8) {
     /* Specialize the generic, FP16 and expanded FP32 cache paths at compile time. */
@@ -1516,6 +1552,7 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                  * Apply the weights in their original order. */
                 uint32_t higher[32] __attribute__((aligned(128)));
                 uint32_t rescale = 0;
+                const float previous_max = max_s;
                 if (expanded) {
                     max_s = fold8_online_max(scores, higher, n, max_s);
                 } else {
@@ -1532,6 +1569,8 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                 }
                 if (bidir)
                     *(HVX_Vector *)scores = hvx_exp_neg(*(HVX_Vector *)scores, -87.0f);
+                else if (expanded)
+                    expanded_weights(scores, n);
                 else
                     target_weights(scores, n);
                 if (expanded) {
@@ -1540,22 +1579,28 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
 #pragma unroll
                     for (uint32_t l = 0; l < 4u; ++l) acc[l] = *(const HVX_Vector *)(local + l * 32u);
                     const HVX_Vector *values = (const HVX_Vector *)(ek + 512u * j->expanded_len);
-                    for (uint32_t i = 0; i < n; ++i) {
-                        float w = scores[i];
-                        if (higher[i]) {
-                            sum_e = sum_e * w + 1.0f;
-                            HVX_Vector vs = hexrex_hvx_splat_f32(w);
-#pragma unroll
-                            for (uint32_t l = 0; l < 4; ++l)
-                                acc[l] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(acc[l], vs));
-                            w = 1.f;
-                        } else
+                    /* Online maxima are monotone. A tie means no value in
+                     * this block could have triggered a rescale. */
+                    if (max_s == previous_max) {
+#pragma unroll 2
+                        for (uint32_t i = 0; i < n; ++i) {
+                            const float w = scores[i];
                             sum_e += w;
-                        HVX_Vector vw = hexrex_hvx_splat_f32(w);
+                            fold8_add_value(acc, values + 4u * i, w);
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < n; ++i) {
+                            float w = scores[i];
+                            if (higher[i]) {
+                                sum_e = sum_e * w + 1.0f;
+                                HVX_Vector vs = hexrex_hvx_splat_f32(w);
 #pragma unroll
-                        for (uint32_t l = 0; l < 4; ++l) {
-                            HVX_Vector part = Q6_Vqf32_vmpy_VsfVsf(vw, values[4u * i + l]);
-                            acc[l] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(part, acc[l]));
+                                for (uint32_t l = 0; l < 4; ++l)
+                                    acc[l] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(acc[l], vs));
+                                w = 1.f;
+                            } else
+                                sum_e += w;
+                            fold8_add_value(acc, values + 4u * i, w);
                         }
                     }
 #pragma unroll
