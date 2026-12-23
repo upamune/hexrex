@@ -1335,8 +1335,8 @@ static inline HVX_Vector fold8_pair_reduce(HVX_Vector a, HVX_Vector b, int step)
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(v), Q6_V_hi_W(v)));
 }
 
-static inline __attribute__((always_inline)) void fold8_dots(float *out, const float *q, const void *keys,
-                                                             uint32_t stride, float scale, bool fp32) {
+static inline __attribute__((always_inline)) HVX_Vector fold8_dot_group(const float *q, const void *keys,
+                                                                        uint32_t stride, bool fp32) {
     HVX_Vector dot[8] = {0};
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
@@ -1366,7 +1366,12 @@ static inline __attribute__((always_inline)) void fold8_dots(float *out, const f
     HVX_Vector b = fold8_pair_reduce(dot[2], dot[3], -64);
     HVX_Vector c = fold8_pair_reduce(dot[4], dot[5], -64);
     HVX_Vector d = fold8_pair_reduce(dot[6], dot[7], -64);
-    HVX_Vector sum = fold8_pair_reduce(fold8_pair_reduce(a, b, -32), fold8_pair_reduce(c, d, -32), -16);
+    return fold8_pair_reduce(fold8_pair_reduce(a, b, -32), fold8_pair_reduce(c, d, -32), -16);
+}
+
+static inline __attribute__((always_inline)) void fold8_dots_f16(float *out, const float *q, const uint16_t *keys,
+                                                                 uint32_t stride, float scale) {
+    HVX_Vector sum = fold8_dot_group(q, keys, stride, false);
     sum = hexrex_hvx_vadd_sf_ror(sum, 8);
     sum = hexrex_hvx_vadd_sf_ror(sum, 4);
     float tmp[32] __attribute__((aligned(128)));
@@ -1375,9 +1380,53 @@ static inline __attribute__((always_inline)) void fold8_dots(float *out, const f
     for (int i = 0; i < 8; ++i) out[i] = tmp[4 * i] * scale;
 }
 
+/* Keep all 32 dot products in HVX until the final scale. The expanded
+ * head always contains at least 16 rows. For a short last group, read
+ * the last eight valid keys and rotate the 16-byte partial sums so the
+ * requested row is first. Only the first n lanes enter attention. */
+static inline __attribute__((always_inline)) HVX_Vector fold8_prefix_dots(const float *qh, const float *keys,
+                                                                          uint32_t len, uint32_t p, uint32_t n,
+                                                                          float attn_scale) {
+    HVX_Vector partial[4] = {0};
+#pragma nounroll
+    for (uint32_t i = 0; i < n; i += 8u) {
+        uint32_t start = p + i;
+        uint32_t at = start > len - 8u ? len - 8u : start;
+        const float *base = keys + 128u * at;
+        HVX_Vector v = fold8_dot_group(qh, base, 128u, true);
+        partial[i / 8u] = Q6_V_vror_VR(v, 16u * (start - at));
+    }
+    HVX_Vector ab = fold8_pair_reduce(partial[0], partial[1], -8);
+    HVX_Vector cd = fold8_pair_reduce(partial[2], partial[3], -8);
+    HVX_Vector dots = fold8_pair_reduce(ab, cd, -4);
+    return Q6_Vsf_vmpy_VsfVsf(dots, hexrex_hvx_splat_f32(attn_scale));
+}
+
+/* Inclusive prefix maxima in five shifts. Compare with the exclusive
+ * prefix so a tie never rescales the accumulator. The final valid
+ * lane carries the running maximum into the next block. */
+static inline __attribute__((always_inline)) float fold8_online_max(float *scores, uint32_t *higher, uint32_t n,
+                                                                    float max_s) {
+    const HVX_Vector logits = *(const HVX_Vector *)scores;
+    const HVX_Vector fill = hexrex_hvx_splat_f32(max_s);
+    HVX_Vector scan = Q6_Vsf_vfmax_VsfVsf(logits, fill);
+#pragma unroll
+    for (uint32_t step = 4u; step <= 64u; step <<= 1)
+        scan = Q6_Vsf_vfmax_VsfVsf(scan, Q6_V_vlalign_VVR(scan, fill, step));
+    HVX_Vector before = Q6_V_vlalign_VVR(scan, fill, 4);
+    HVX_VectorPred take = Q6_Q_vcmp_gt_VsfVsf(logits, before);
+    *(HVX_Vector *)higher = Q6_V_vand_QR(take, -1);
+    *(HVX_Vector *)scores = Q6_Vsf_vsub_VsfVsf(Q6_V_vmux_QVV(take, before, logits), scan);
+    union {
+        float f;
+        int i;
+    } last = {.i = Q6_R_vextract_VR(scan, 4u * (n - 1u))};
+    return last.f;
+}
+
 static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_start, uint32_t idx_end, void *arg,
                                                                 int fold8) {
- /* Specialize the generic, FP16 and expanded FP32 cache paths at compile time. */
+    /* Specialize the generic, FP16 and expanded FP32 cache paths at compile time. */
     const int expanded = fold8 == 2;
     const dsp_gqa_job_t *j = (const dsp_gqa_job_t *)arg;
     const hexrex_gqa_desc_t *desc = j->desc;
@@ -1431,26 +1480,30 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                 const float *ek = NULL;
                 if (expanded) {
                     ek = j->expanded + 128u * (kvh * j->expanded_len + p);
-                    for (; h0 + 8u <= n; h0 += 8u) fold8_dots(scores + h0, qh, ek + h0 * 128u, 128u, attn_scale, true);
-                    for (uint32_t i = h0; i < n; ++i)
-                        scores[i] = hexrex_hvx_dot_f32_f32(qh, ek + i * 128u, 128u) * attn_scale;
+                    *(HVX_Vector *)scores = fold8_prefix_dots(qh, j->expanded + 128u * kvh * j->expanded_len,
+                                                              j->expanded_len, p, n, attn_scale);
                 } else {
                     for (; h0 + 8u <= n; h0 += 8u)
-                        fold8_dots(scores + h0, qh, key + h0 * kv_dim, kv_dim, attn_scale, false);
+                        fold8_dots_f16(scores + h0, qh, key + h0 * kv_dim, kv_dim, attn_scale);
                     for (uint32_t i = h0; i < n; ++i)
                         scores[i] = hexrex_hvx_dot_f32_f16(qh, key + i * kv_dim, 128u) * attn_scale;
                 }
                 /* Save the online rescale decisions before batching the exponentials.
                  * Apply the weights in their original order. */
-                uint32_t rescale = 0u;
-                for (uint32_t i = 0; i < n; ++i) {
-                    float s = scores[i];
-                    if (s > max_s) {
-                        rescale |= 1u << i;
-                        scores[i] = max_s - s;
-                        max_s = s;
-                    } else {
-                        scores[i] = s - max_s;
+                uint32_t higher[32] __attribute__((aligned(128)));
+                uint32_t rescale = 0;
+                if (expanded) {
+                    max_s = fold8_online_max(scores, higher, n, max_s);
+                } else {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        float s = scores[i];
+                        if (s > max_s) {
+                            rescale |= 1u << i;
+                            scores[i] = max_s - s;
+                            max_s = s;
+                        } else {
+                            scores[i] = s - max_s;
+                        }
                     }
                 }
                 if (bidir)
@@ -1465,7 +1518,7 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                     const HVX_Vector *values = (const HVX_Vector *)(ek + 512u * j->expanded_len);
                     for (uint32_t i = 0; i < n; ++i) {
                         float w = scores[i];
-                        if (rescale & (1u << i)) {
+                        if (higher[i]) {
                             sum_e = sum_e * w + 1.0f;
                             HVX_Vector vs = hexrex_hvx_splat_f32(w);
 #pragma unroll

@@ -325,8 +325,10 @@ typedef struct __attribute__((aligned(128))) {
 } gqa_test_t;
 
 static int check_gqa(hexrex_dsp_session_t *sess) {
-    static const uint32_t lengths[] = {16u, 31u, 33u, 145u, 511u, 512u, 513u};
-    const uint32_t count = sizeof(lengths) / sizeof(lengths[0]);
+    /* Cover every possible tail of the 32-key HVX block, then exercise
+     * sliding windows, the VTCM boundary, and the direct fallback. */
+    static const uint32_t lengths[] = {16u, 31u, 145u, 257u, 511u, 512u, 513u};
+    const uint32_t count = 32u + sizeof(lengths) / sizeof(lengths[0]);
     int wfd = -1, afd = -1, rc = HEXREX_ERR_NOMEM;
     uint32_t passed = 0;
     float *w = hexrex_sess_alloc_shared(sess, 4096u, &wfd);
@@ -363,7 +365,7 @@ static int check_gqa(hexrex_dsp_session_t *sess) {
             a->vc[p][i] = hexrex_f32_to_fp16(frand(1.f));
         }
     for (uint32_t l = 0; l < count; ++l) {
-        const uint32_t pos = lengths[l];
+        const uint32_t pos = l < 32u ? 32u + l : lengths[l - 32u];
         a->desc.sliding_win = (l & 1u) ? 256u : 0u;
         uint32_t seed = g_rng;
         for (uint32_t m = 4u; m <= 8u; m += 4u) {
