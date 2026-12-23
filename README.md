@@ -1,9 +1,4 @@
-<h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/hexrex-dark.svg">
-    <img src="docs/brand/hexrex.svg" alt="HEXREX" width="320">
-  </picture>
-</h1>
+# <img src="./docs/brand/hexrex-readme.png" width="360" alt="HEXREX">
 
 Bare-metal LLM inference on the Hexagon v81 NPU, written in C11.
 

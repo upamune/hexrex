@@ -1,16 +1,14 @@
 # HEXREX brand and design tokens
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./hexrex-dark.svg">
-  <img src="./hexrex.svg" width="320" alt="HEXREX">
-</picture>
+<img src="./hexrex-readme.png" width="360" alt="HEXREX">
 
 The R doubles as a T. rex. The lettering leans forward by 12°. Use the SVG at its original proportions. All letters are paths, so the logo needs no installed fonts.
 
 | Asset | Use |
 | --- | --- |
 | [Ink wordmark](./hexrex.svg) | Light backgrounds and print |
-| [White wordmark with a mint R](./hexrex-dark.svg) | Dark backgrounds, including the README in dark mode |
+| [White wordmark with a mint R](./hexrex-dark.svg) | Dark backgrounds |
+| [README logo](./hexrex-readme.png) | The mint and white wordmark on navy for both GitHub themes |
 | [Square avatar](./avatar.svg) | Small icons and profile images |
 | [Loading animation](./loading.svg) | A decorative indicator while a request is running |
 
