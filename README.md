@@ -34,7 +34,8 @@
 | `host/hexrex_server.c` | Pure-C11 `127.0.0.1` OpenAI HTTP/SSE server, `<tool_call>` parser & embedded dark-mode UI |
 | `formal/*.qnt`, `formal/verify_z3_proofs.py` | Quint temporal models (30,000 traces) & Z3 SMT proofs (VTCM, `HX4_V81`, DeltaNet, SPSC, Sliding-Window) |
 | `tests/pbt/*` | TSan concurrency stress, ASan+UBSan+LSan boundary PBT, and Hypothesis fuzz/stateful test suites |
-| `.clang-format`, `.clang-tidy`, `scripts/run_lint.sh` | Fast parallel C11 formatting (`clang-format` 18) & static analysis (`cppcheck` + `clang-tidy` 18 CSA) |
+| `.clang-format`, `.clang-tidy`, `scripts/run_lint.sh` | Fast parallel C11 formatting (`clang-format` 18) & content-hash cached static analysis (`cppcheck` + `clang-tidy` 18 CSA) |
+| `.github/workflows/ci.yml`, `scripts/ci_fast_apt.sh` | Ultra-fast 6-job fan-out GitHub Actions CI (`ccache`, `uv`, `.deb`/content-hash caches, GCC+Clang+NDK+QEMU, PBT, Formal) |
 | `scripts/verify_no_device_audit.py` | Android ARM64 & Hexagon v81 ELF/ABI/LLVM-codegen audit + Fold8 Ultra analytical digital twin |
 | `scripts/fold8_loop.sh` | Automated Galaxy Z Fold8 Ultra build → ADB push → CDSP Unsigned PD run & measure loop |
 | `docs/PHASE0_HARDWARE_REPORT.md` | Primary-source CDSP Unsigned PD, HMX/HVX ISA & `hexagon-sim` verification report |
