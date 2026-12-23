@@ -184,6 +184,9 @@ _Static_assert(6144u / 32u >= (FOLD8_SHORT_DEPTH - 1u) * FOLD8_SHORT_TILES,
                "initial DMA submissions stay in the gate projection");
 _Static_assert((6144u / 32u) % FOLD8_SHORT_TILES == 0u && (7680u / 32u) % FOLD8_SHORT_TILES == 0u,
                "no panel may cross the gate/up boundary");
+/* FFN down uses the same queue with one 108 or 135 KiB tile per panel. */
+_Static_assert(2048u + FOLD8_SHORT_DEPTH * (7680u / 32u) * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "FFN down staging");
+_Static_assert((7680u / 32u) * 2048u <= VTCM_SIZE_WGT_SLOT, "FFN down panel");
 
 /* Each worker maintains its own queue of read-only DMA transfers.
  * Reuse a descriptor only after the corresponding packed panel has
@@ -289,7 +292,11 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
     /* The long LM projection sustains throughput with wider panels.
      * Keep its layout and the two-tile prefill path unchanged. */
     const int small = hx4 && kt == 64u && !lm && rows <= 32u;
+    /* A fused FFN leaves its down input in VTCM. Repeated LM slabs can
+     * also omit x, but keep their wide panels and separate activation area. */
+    const int down = !ffn && hx4 && !j->lm_head && !j->x && (kt == 192u || kt == 240u);
     if (small) group = FOLD8_SHORT_TILES;
+    if (down) group = 1u;
     if (lm) group = LM_BANK_TILES;
     uint32_t split = j->width / 32u;
     uint32_t tiles = ffn ? 2u * split : split;
@@ -312,7 +319,7 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
      * truncate each worker's own stripe to the remaining units. */
     const uint32_t lo = group * units * id / lanes;
     const uint32_t limit = group * units * (id + 1u) / lanes;
-    const uint32_t depth = small ? FOLD8_SHORT_DEPTH : hx4 ? 3u : 2u;
+    const uint32_t depth = (small || down) ? FOLD8_SHORT_DEPTH : hx4 ? 3u : 2u;
     const uint32_t lead = depth - 1u;
     uint8_t *stage = tile + 2048u;
     fold8_dma_slot_t slots[FOLD8_SHORT_DEPTH];
