@@ -109,9 +109,13 @@ jobs:
           path: .cache/lint
           key: lint-v2-${{ runner.os }}-${{ hashFiles('.clang-tidy', 'include/*.h', 'host/*.c', 'tests/*.c', 'tests/pbt/*.c') }}
           restore-keys: lint-v2-${{ runner.os }}-
+      - uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/lint-debs
+          key: lint-debs-v1-${{ runner.os }}-ubuntu2404
       - name: Run cached cppcheck + full clang-tidy CSA
         run: |
-          APT_DEB_CACHE_DIR=".cache/lint/debs" \
+          APT_DEB_CACHE_DIR="/home/runner/.cache/lint-debs" \
             bash scripts/ci_fast_apt.sh cppcheck:cppcheck clang-tidy:clang-tidy clang:clang
           make lint
 

@@ -53,6 +53,10 @@ fi
 
 # Fast path: warm .deb cache -> zero apt-get update, zero network, zero fsync/needrestart!
 DEB_DIR="${APT_DEB_CACHE_DIR:-}"
+if [[ -n "$DEB_DIR" ]]; then
+    mkdir -p "$DEB_DIR"
+    DEB_DIR="$(cd "$DEB_DIR" && pwd)"
+fi
 if [[ -n "$DEB_DIR" ]] && compgen -G "${DEB_DIR}/*.deb" >/dev/null 2>&1; then
     echo "[FAST-APT] Installing from cached .deb archives in ${DEB_DIR}..."
     if sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
