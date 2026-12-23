@@ -87,7 +87,7 @@ make verify-no-device
 
 ## Deploying to Samsung Galaxy Z Fold8 Ultra (Unrooted ADB)
 
-The runner extracts the bundled Android API 35 and Hexagon v81 binaries when the local SDKs are absent. The CLI, server and probe were built with Android NDK r27b, the remaining Android binaries with r28c, and the DSP skeleton with Hexagon SDK 6.7.0.0 (`-mv81 -mhvx -mhvx-length=128B -mhmx`).
+The runner extracts the bundled Android API 35 and Hexagon v81 binaries when the local SDKs are absent. The five Android binaries were built with Android NDK r27b and the DSP skeleton with Hexagon SDK 6.7.0.0 (`-mv81 -mhvx -mhvx-length=128B -mhmx`).
 - `build/hexagon/libhexrex_dsp_skel.so`
 - `build/android/hexrex-probe`, `hexrex-quant`, `hexrex-cli`, `hexrex-qwen4`, `hexrex-server`
 
@@ -117,7 +117,9 @@ Add `--adaptive-tree` to let the Fold8 runner choose the number of draft nodes e
 
 In adaptive greedy mode, the target alone predicts the token after the LFM3 opening `<think>` tag. This step counts toward decode time and cycle count. Both the CLI in adaptive greedy mode and the server in greedy mode prune branches that cannot contribute before the requested output limit. They preserve eligible siblings at each position. With one token left they forward the anchor once and update both caches. Fixed-tree CLI runs keep their requested size for comparison. ARM64 uses NEON to score DFlash2 transitions. The reduction order can affect draft ranking, while the full target still decides each greedy token.
 
-Both modes use FP16 HMX accumulation for HX4 projections. Up to five HVX workers each fetch a stripe of immutable weights by DMA. Each worker can queue two HX4 transfers across three packed buffers in VTCM. It unpacks the next panel into one of two expanded weight slots while the controlling thread runs HMX on the other. Each FP16 worker owns complete 32-row blocks for the transpose. RMSNorm splits by row, and both convolution kernels split by channel. Attention reduces eight dot products together and evaluates independent exponential terms in groups of four while preserving the per-row addition order. Workers split the attention gate by head and commit accepted Conv-7 and KV rows by layer. The bidirectional drafter evaluates 32 softmax exponentials in parallel. Aligned SwiGLU kernels interleave four HVX vectors. The experimental W8A8 kernel remains opt-in through the DSP command flag.
+Both modes use FP16 HMX accumulation for HX4 projections. Up to five HVX workers each fetch a stripe of immutable weights by DMA. For HX4 projections with input width 2048 and up to 32 rows, each worker can queue six transfers ahead of the current panel. Each packed panel holds two output tiles (72 KiB). All other HX4 projections queue up to two transfers ahead. The language model head keeps its wider 14-tile panels. A worker unpacks the next panel into one of two expanded weight slots in VTCM while the controlling thread runs HMX on the other.
+
+Each FP16 worker owns complete 32-row blocks for the transpose. RMSNorm splits by row, and both convolution kernels split by channel. Attention reduces eight dot products together and evaluates independent exponential terms in groups of four while preserving the per-row addition order. Workers split the attention gate by head and commit accepted Conv-7 and KV rows by layer. The bidirectional drafter evaluates 32 softmax exponentials in parallel. Aligned SwiGLU kernels interleave four HVX vectors. The experimental W8A8 kernel remains opt-in through the DSP command flag.
 
 For attention batches of at least five rows with 16 query heads, four KV heads and 128 channels, HVX workers expand the FP16 KV cache once into head-major FP32 arrays in VTCM. The 2 MiB scratch area holds 16 to 512 positions on this path. Each query shares these arrays and accumulates values in four vectors, preserving the original addition order. Tree verification reads uncommitted ancestors separately. Other lengths continue to use the direct cache path.
 
@@ -125,9 +127,33 @@ For up to 32 rows, the Fold8 ring can execute the complete HX4 feed-forward netw
 
 On CDSP the CLI and server rank tokens once at load time by the sum of their predecessor and successor codebook row norms. They pack 32,768 rows of the tied embedding for DFlash2, including the special tokens. Each new request adds up to 512 distinct missing prompt tokens, most recent first, and pads to a multiple of 32. This uses up to 36.6 MiB of extra shared memory with HX4 embeddings or 130 MiB with FP16 embeddings. Allocation failure falls back to the full vocabulary. Set `HEXREX_FULL_DRAFT=1` in the Android CLI or server process to disable the shortlist. Proposal scores and acceptance can change. Target verification still evaluates all 128,000 tokens.
 
-The probe checks long FP16 products at K=2048 and K=7680. The ring tests check every output of 34-row HX4 products at K=2048, 6144, 7680 and 10240 and a 34-row FP16 product at K=2048. These shapes exercise DMA buffer reuse, both expanded weight slots, partially filled activation tiles, and weight tails. The probe compares both fused feed-forward widths against all output bytes from the separate commands at 1, 2, 7, 16, 17, 31 and 32 rows. The GQA check compares the first four output rows of four-row and eight-row trees at seven cache lengths from 16 through 513, including both sides of the VTCM capacity limit. It compares the complete Conv-7 and KV buffers with a sequential reference for all 16 accepted path lengths. Benchmarks require v81, HMX and both active model rings when a drafter is loaded. The runner sets a 900,000 ms RPC timeout in per-binary files under `/data/local/tmp/hexrex/lib` for the persistent CLI and server ring workers. It preserves existing debug configurations.
+The probe checks long FP16 products at K=2048 and K=7680. The short HX4 ring tests at K=2048 cover (rows, columns) of (2, 32), (12, 352), (17, 416) and (32, 1056). These exercise partial transfers, the first six queued panels and two wraps of the seven slots. The ring tests also check every output of 34-row HX4 products at K=2048, 6144, 7680 and 10240 and a 34-row FP16 product at K=2048. These shapes exercise DMA buffer reuse, both expanded weight slots, partially filled activation tiles, and weight tails. The probe compares both fused feed-forward widths against all output bytes from the separate commands at 1, 2, 7, 16, 17, 31 and 32 rows. The GQA check compares the first four output rows of four-row and eight-row trees at seven cache lengths from 16 through 513, including both sides of the VTCM capacity limit. It compares the complete Conv-7 and KV buffers with a sequential reference for all 16 accepted path lengths. Benchmarks require v81, HMX and both active model rings when a drafter is loaded. The runner sets a 900,000 ms RPC timeout in per-binary files under `/data/local/tmp/hexrex/lib` for the persistent CLI and server ring workers. It preserves existing debug configurations.
 
 At the start of a new sequence, the CDSP clears the six Conv-7 history rows before consuming them. The runner compares standalone token IDs with the prefix of the first greedy DFlash2 run. With `--print-ids`, the CLI also checks the full greedy output of every subsequent soak iteration against run 0 after timing. A mismatch fails the benchmark. Compare the `decode` field across all three greedy runs in `build/fold8_latest.log`. The first generated token belongs to prefill. A 128-token run times the remaining 127 tokens. `Temp` is the highest readable temperature among Android thermal zones 0 through 31 at the end of a run. The runner logs Android thermal status and waits before starting a new benchmark process if the status is 3 or above. The three soak iterations run consecutively.
+
+### Single-stream decode on the Fold8
+
+The bundled binaries at commit `9ad4dbf` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Both measurements below used the full HX4 model, greedy DFlash2 with up to 31 draft nodes, and three consecutive 128-token generations in one CLI process per prompt. All 128 token IDs matched standalone greedy decoding with the same weights. The aggregate rate is 381 timed tokens divided by total decode time.
+
+| Prompt | Tokens per verification cycle | Cycles per run | Decode tok/s by run | Aggregate tok/s |
+|---|---:|---:|---|---:|
+| C dot product | 3.63 | 35 | 134.04, 134.32, 133.74 | 134.03 |
+| Train journey | 7.47 | 17 | 253.14, 254.79, 254.68 | 254.19 |
+
+The train response quotes the problem statement, which helps the drafter predict longer spans. Performance also varies with device temperature. In the full `./fold8.sh --fast --adaptive-tree --download --bench-only` sequence the C prompt averaged 121.14 tok/s and Android thermal status rose from 1 to 2. The separate CLI runs above started and ended at status 1.
+
+Once the runner has deployed the fast model, run the following inside `adb shell`. Set `prompt` to either example. To obtain the reference IDs, use `--soak 1` and omit `--draft`, `--tree-nodes`, `--adaptive-tree` and their arguments.
+
+```sh
+cd /data/local/tmp/hexrex
+export ADSP_LIBRARY_PATH="$PWD/lib;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+export LD_LIBRARY_PATH="$PWD/lib:/system/lib64:/vendor/lib64"
+prompt='Write a fast C dot product function.'
+# prompt='A train travels 120 km in 90 minutes, stops for 15 minutes, then travels 50 km in 45 minutes. What is the average speed of the entire journey?'
+./hexrex-cli --require-dsp --model lfm3-1.7b-hx4-full.hxr --tokenizer tokenizer.json \
+    --chat --prompt "$prompt" --print-ids --max-tokens 128 --soak 3 \
+    --draft lfm3-dflash2-hx4.hxr --tree-nodes 31 --adaptive-tree
+```
 
 ## Verified Gate Results Summary
 
