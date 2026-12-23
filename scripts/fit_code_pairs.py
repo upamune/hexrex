@@ -11,7 +11,7 @@ import shlex
 import subprocess
 import sys
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 
 PROMPTS = [
     "Write a fast C matrix addition function.",
@@ -96,7 +96,10 @@ def collect():
 def header(sequences):
     counts = Counter()
     pairs = Counter()
+    suffixes = defaultdict(Counter)
     for row in sequences:
+        for i in range(5, len(row)):
+            suffixes[tuple(reversed(row[i - 5:i]))][row[i]] += 1
         counts.update(row[:-1])
         pairs.update(zip(row, row[1:]))
     entries = []
@@ -117,6 +120,17 @@ static const struct {
     // clang-format off""")
     for i in range(0, len(entries), 3):
         print("    " + " ".join(entries[i:i + 3]))
+    print("""    // clang-format on
+};
+
+/* Five draft tokens, newest first, followed by the proposed token. */
+static const int32_t df2_code_suffixes[][6] = {
+    // clang-format off""")
+    for key, choices in sorted(suffixes.items()):
+        total = sum(choices.values())
+        token = min(choices, key=lambda t: (-choices[t], t))
+        if total >= 2 and 2 * choices[token] >= total:
+            print("    {" + ", ".join(map(str, (*key, token))) + "},")
     print("""    // clang-format on
 };
 

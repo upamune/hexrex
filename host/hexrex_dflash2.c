@@ -970,6 +970,49 @@ static bool df2_drop_code_path(int32_t prev, int32_t tok, float rank_product, fl
     return rank_product > rank_limit * (1.f + 8.f * bonus * bonus);
 }
 
+/* Look up the last five draft tokens on this branch, newest first. */
+static int32_t df2_code_continuation(const dflash2_tree_t *tree, uint32_t parent) {
+    int32_t key[5];
+    for (uint32_t k = 0; k < 5u; ++k) {
+        key[k] = tree->tokens[parent];
+        parent = (uint32_t)tree->parent_idx[parent];
+    }
+    size_t lo = 0, hi = sizeof(df2_code_suffixes) / sizeof(df2_code_suffixes[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const int32_t *row = df2_code_suffixes[mid];
+        uint32_t k = 0;
+        while (k < 5u && row[k] == key[k]) ++k;
+        if (k == 5u) return row[5];
+        if (row[k] < key[k])
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    return -1;
+}
+
+/* Try at most two more tokens from the C corpus. A new child can
+ * itself have a continuation. The anchor counts as one extra row. */
+static void df2_extend_code(dflash2_tree_t *tree, uint32_t max_nodes) {
+    uint32_t limit = tree->num_rows + 2u;
+    if (max_nodes > DF2_MAX_TREE_NODES) max_nodes = DF2_MAX_TREE_NODES;
+    if (limit > max_nodes + 1u) limit = max_nodes + 1u;
+    for (uint32_t i = 5u; i < tree->num_rows && tree->num_rows < limit; ++i) {
+        if (tree->depth[i] < 5u || tree->depth[i] >= DF2_BLOCK - 1u) continue;
+        int32_t tok = df2_code_continuation(tree, i);
+        if (tok < 0) continue;
+        uint32_t j = i + 1u;
+        while (j < tree->num_rows && (tree->parent_idx[j] != (int32_t)i || tree->tokens[j] != tok)) ++j;
+        if (j < tree->num_rows) continue;
+        tree->parent_idx[j] = (int32_t)i;
+        tree->tokens[j] = tok;
+        tree->depth[j] = tree->depth[i] + 1u;
+        tree->pos_ids[j] = tree->pos_ids[i] + 1u;
+        ++tree->num_rows;
+    }
+}
+
 static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
                       const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                       const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree,
@@ -1558,6 +1601,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
         }
         int rc = build_tree(anchor_tok, c, tree_nodes, NULL, NULL, out_tree, true, true, &block);
         if (rc != HEXREX_OK) return rc;
+        df2_extend_code(out_tree, tree_nodes);
         ds->last_tree_nodes = out_tree->num_rows - 1u;
         return HEXREX_OK;
     }
