@@ -98,8 +98,10 @@ def header(sequences):
     pairs = Counter()
     suffixes = defaultdict(Counter)
     for row in sequences:
-        for i in range(5, len(row)):
-            suffixes[tuple(reversed(row[i - 5:i]))][row[i]] += 1
+        for width in (4, 5):
+            for i in range(width, len(row)):
+                key = tuple(reversed(row[i - width:i]))
+                suffixes[key][row[i]] += 1
         counts.update(row[:-1])
         pairs.update(zip(row, row[1:]))
     entries = []
@@ -123,14 +125,28 @@ static const struct {
     print("""    // clang-format on
 };
 
-/* Five draft tokens, newest first, followed by the proposed token. */
-static const int32_t df2_code_suffixes[][6] = {
+/* Five draft tokens, newest first (-1 pads four-token keys).
+ * Column 6 is the majority vote, columns 7 and 8 are phrase candidates.
+ * Negative IDs indicate empty slots. */
+static const int32_t df2_code_suffixes[][8] = {
     // clang-format off""")
-    for key, choices in sorted(suffixes.items()):
+    entries = []
+    for key, choices in suffixes.items():
         total = sum(choices.values())
-        token = min(choices, key=lambda t: (-choices[t], t))
-        if total >= 2 and 2 * choices[token] >= total:
-            print("    {" + ", ".join(map(str, (*key, token))) + "},")
+        if total < 2:
+            continue
+        top = sorted(choices, key=lambda t: (-choices[t], t))[:2]
+        majority = top[0] if len(key) == 5 and 2 * choices[top[0]] >= total else -1
+        # Shorter matches need stronger evidence. Add eight to the
+        # denominator to penalize rarely observed continuations.
+        factor = 7 if len(key) == 5 else 4
+        phrase = [t for t in top if total >= 4 and factor * choices[t] >= total + 8]
+        if majority < 0 and not phrase:
+            continue
+        padded = key if len(key) == 5 else (*key, -1)
+        entries.append((*padded, majority, *phrase, *([-1] * (2 - len(phrase)))))
+    for entry in sorted(entries):
+        print("    {" + ", ".join(map(str, entry)) + "},")
     print("""    // clang-format on
 };
 

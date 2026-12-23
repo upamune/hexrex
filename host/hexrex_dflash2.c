@@ -970,46 +970,63 @@ static bool df2_drop_code_path(int32_t prev, int32_t tok, float rank_product, fl
     return rank_product > rank_limit * (1.f + 8.f * bonus * bonus);
 }
 
-/* Look up the last five draft tokens on this branch, newest first. */
-static int32_t df2_code_continuation(const dflash2_tree_t *tree, uint32_t parent) {
-    int32_t key[5];
-    for (uint32_t k = 0; k < 5u; ++k) {
-        key[k] = tree->tokens[parent];
-        parent = (uint32_t)tree->parent_idx[parent];
-    }
+/* Keys are newest first. A trailing -1 denotes a four-token suffix. */
+static const int32_t *df2_code_continuation(const int32_t key[5]) {
     size_t lo = 0, hi = sizeof(df2_code_suffixes) / sizeof(df2_code_suffixes[0]);
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         const int32_t *row = df2_code_suffixes[mid];
         uint32_t k = 0;
         while (k < 5u && row[k] == key[k]) ++k;
-        if (k == 5u) return row[5];
+        if (k == 5u) return row;
         if (row[k] < key[k])
             lo = mid + 1u;
         else
             hi = mid;
     }
-    return -1;
+    return NULL;
 }
 
-/* Try at most two more tokens from the C corpus. A new child can
- * itself have a continuation. The anchor counts as one extra row. */
+static void df2_try_child(dflash2_tree_t *tree, uint32_t parent, int32_t tok, uint32_t limit) {
+    if (tok < 0 || tree->num_rows >= limit) return;
+    for (uint32_t j = parent + 1u; j < tree->num_rows; ++j) {
+        if (tree->parent_idx[j] == (int32_t)parent && tree->tokens[j] == tok) return;
+    }
+    const uint32_t j = tree->num_rows++;
+    tree->parent_idx[j] = (int32_t)parent;
+    tree->tokens[j] = tok;
+    tree->depth[j] = tree->depth[parent] + 1u;
+    tree->pos_ids[j] = tree->pos_ids[parent] + 1u;
+}
+
+/* Prioritize two majority continuations, then follow frequent phrases
+ * for up to eight more nodes. Include children added during each pass.
+ * The anchor counts as one extra row beyond the user-specified cap. */
 static void df2_extend_code(dflash2_tree_t *tree, uint32_t max_nodes) {
-    uint32_t limit = tree->num_rows + 2u;
     if (max_nodes > DF2_MAX_TREE_NODES) max_nodes = DF2_MAX_TREE_NODES;
-    if (limit > max_nodes + 1u) limit = max_nodes + 1u;
-    for (uint32_t i = 5u; i < tree->num_rows && tree->num_rows < limit; ++i) {
-        if (tree->depth[i] < 5u || tree->depth[i] >= DF2_BLOCK - 1u) continue;
-        int32_t tok = df2_code_continuation(tree, i);
-        if (tok < 0) continue;
-        uint32_t j = i + 1u;
-        while (j < tree->num_rows && (tree->parent_idx[j] != (int32_t)i || tree->tokens[j] != tok)) ++j;
-        if (j < tree->num_rows) continue;
-        tree->parent_idx[j] = (int32_t)i;
-        tree->tokens[j] = tok;
-        tree->depth[j] = tree->depth[i] + 1u;
-        tree->pos_ids[j] = tree->pos_ids[i] + 1u;
-        ++tree->num_rows;
+    for (uint32_t pass = 0; pass < 2u; ++pass) {
+        uint32_t limit = tree->num_rows + (pass ? 8u : 2u);
+        if (limit > max_nodes + 1u) limit = max_nodes + 1u;
+        for (uint32_t i = 5u; i < tree->num_rows && tree->num_rows < limit; ++i) {
+            if (tree->depth[i] < 5u || tree->depth[i] >= DF2_BLOCK - 1u) continue;
+            int32_t key[5];
+            uint32_t parent = i;
+            for (uint32_t k = 0; k < 5u; ++k) {
+                key[k] = tree->tokens[parent];
+                parent = (uint32_t)tree->parent_idx[parent];
+            }
+            for (uint32_t backoff = 0; backoff <= pass; ++backoff) {
+                if (backoff) key[4] = -1;
+                const int32_t *row = df2_code_continuation(key);
+                if (!row) continue;
+                if (!pass) {
+                    df2_try_child(tree, i, row[5], limit);
+                } else {
+                    df2_try_child(tree, i, row[6], limit);
+                    df2_try_child(tree, i, row[7], limit);
+                }
+            }
+        }
     }
 }
 
