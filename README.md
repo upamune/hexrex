@@ -141,23 +141,23 @@ At the start of a new sequence, the CDSP clears the six Conv-7 history rows befo
 
 ### Single-stream decode on the Fold8
 
-Commit `8c8b71f` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
+Commit `6ee240e` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
 
 | Prompt | Tokens per verification cycle | Cycles per run | First three runs (tok/s) | Repeat (tok/s) | Six-run tok/s |
 |---|---:|---:|---|---|---:|
-| C dot product | 3.63 | 35 | 134.60, 135.13, 134.81 | 135.39, 134.94, 134.86 | 134.95 |
-| Train journey | 7.47 | 17 | 266.79, 265.55, 263.94 | 267.34, 266.97, 264.93 | 265.91 |
+| C dot product | 3.85 | 33 | 142.63, 139.93, 139.50 | 140.48, 143.14, 139.82 | 140.90 |
+| Train journey | 7.47 | 17 | 257.40, 265.55, 257.44 | 266.01, 257.64, 265.00 | 261.46 |
 
-The train response quotes the problem statement, which helps the drafter predict longer spans. Only the train prompt exceeded 250 tok/s. All four batches started and ended at Android thermal status 0. The C prompt averaged 135.65 tok/s in `./fold8.sh --fast --adaptive-tree --download --bench-only`.
+The train response quotes the problem statement, which helps the drafter predict longer spans. Only the train prompt exceeded 250 tok/s. All four batches started and ended at Android thermal status 0. The C prompt averaged 141.40 tok/s in `./fold8.sh --fast --adaptive-tree --download --bench-only`.
 
-To compare the two most recent DSP changes, we used the same CLI, model and C prompt and switched libraries between processes. Each comparison ran two repetitions per process in new, old, old, new order. The additional instrumented runs used the reverse order.
+To compare the two preceding DSP changes, we used the same CLI, model and C prompt and switched libraries between processes. Each comparison ran two repetitions per process in new, old, old, new order. The additional instrumented runs used the reverse order.
 
 | DSP change | Previous tok/s | Updated tok/s | Mean cycles for the affected operation |
 |---|---:|---:|---|
 | Greedy projection (`527f8ed` to `b977355`) | 130.05 | 132.63 | 6,364,690 to 5,875,773 per multi-row projection |
 | Bidirectional attention (`b977355` to `8c8b71f`) | 133.01 | 135.25 | 1,880,537 to 920,989 per joined draft block |
 
-Clock speed and temperature can vary between tests. The C prompt still required 35 verification cycles. The bidirectional probe compared 46 cache lengths and measured a minimum cosine similarity of 0.999999848 and a maximum absolute error of 0.0005933.
+Clock speed and temperature can vary between tests. The two DSP comparisons used the C prompt with 35 verification cycles per run. Prompt lookup reduced this to 33. The bidirectional probe compared 46 cache lengths and measured a minimum cosine similarity of 0.999999848 and a maximum absolute error of 0.0005933.
 
 Once the runner has deployed the fast model, run the following inside `adb shell`. Set `prompt` to either example. To obtain the reference IDs, use `--soak 1` and omit `--draft`, `--tree-nodes`, `--adaptive-tree` and their arguments.
 
