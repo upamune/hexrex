@@ -749,21 +749,26 @@ static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st,
         cmds[nc++] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_op, lfm3_w_off(m, lw->post_operator_norm), st->off_h, eps,
                                       HEXREX_FLAG_FUSE_RESIDUAL | mid);
         cmds[nc++] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_h, lfm3_w_off(m, lw->ffn_norm), st->off_norm, eps, mid);
-        cmds[nc++] = make_linear_cmd(M, st->off_norm, &lw->w1, st->off_ffn1, mid);
-        cmds[nc++] = make_linear_cmd(M, st->off_norm, &lw->w3, st->off_ffn3, mid);
+        if (hexrex_ffn_hx4_cmd(&cmds[nc], m->dsp, M, LFM3_INTER, &lw->w1, &lw->w3, &lw->w2, st->off_norm, st->off_op,
+                               mid)) {
+            nc++;
+        } else {
+            cmds[nc++] = make_linear_cmd(M, st->off_norm, &lw->w1, st->off_ffn1, mid);
+            cmds[nc++] = make_linear_cmd(M, st->off_norm, &lw->w3, st->off_ffn3, mid);
 
-        memset(&cmds[nc], 0, sizeof(cmds[nc]));
-        cmds[nc].opcode = HEXREX_OP_SWIGLU_HVX;
-        cmds[nc].flags = mid;
-        cmds[nc].m = M;
-        cmds[nc].n = LFM3_INTER;
-        cmds[nc].k = LFM3_INTER;
-        cmds[nc].a_va = st->off_ffn1;
-        cmds[nc].b_va = st->off_ffn3;
-        cmds[nc].c_va = st->off_ffn1;
-        nc++;
+            memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            cmds[nc].opcode = HEXREX_OP_SWIGLU_HVX;
+            cmds[nc].flags = mid;
+            cmds[nc].m = M;
+            cmds[nc].n = LFM3_INTER;
+            cmds[nc].k = LFM3_INTER;
+            cmds[nc].a_va = st->off_ffn1;
+            cmds[nc].b_va = st->off_ffn3;
+            cmds[nc].c_va = st->off_ffn1;
+            nc++;
 
-        cmds[nc++] = make_linear_cmd(M, st->off_ffn1, &lw->w2, st->off_op, mid);
+            cmds[nc++] = make_linear_cmd(M, st->off_ffn1, &lw->w2, st->off_op, mid);
+        }
         cmds[nc] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_op, lfm3_w_off(m, lw->post_ffn_norm), st->off_h, eps,
                                     HEXREX_FLAG_FUSE_RESIDUAL | mid);
         /* ARM writes the next embeddings into this same residual buffer.

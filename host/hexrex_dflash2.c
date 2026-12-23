@@ -1115,21 +1115,26 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
             cmds[nc].d_va = ds->off_kc;
             nc++;
 
-            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->w1, ds->off_ff1, mid);
-            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->w3, ds->off_ff3, mid);
+            if (hexrex_ffn_hx4_cmd(&cmds[nc], dm->dsp, DF2_BLOCK, DF2_INTER, &lw->w1, &lw->w3, &lw->w2, ds->off_xc,
+                                   ds->off_o, slot_f | mid)) {
+                nc++;
+            } else {
+                cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->w1, ds->off_ff1, mid);
+                cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_xc, &lw->w3, ds->off_ff3, mid);
 
-            memset(&cmds[nc], 0, sizeof(cmds[nc]));
-            cmds[nc].opcode = HEXREX_OP_SWIGLU_HVX;
-            cmds[nc].flags = slot_f | mid;
-            cmds[nc].m = DF2_BLOCK;
-            cmds[nc].n = DF2_INTER;
-            cmds[nc].k = DF2_INTER;
-            cmds[nc].a_va = ds->off_ff1;
-            cmds[nc].b_va = ds->off_ff3;
-            cmds[nc].c_va = ds->off_ff1;
-            nc++;
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+                cmds[nc].opcode = HEXREX_OP_SWIGLU_HVX;
+                cmds[nc].flags = slot_f | mid;
+                cmds[nc].m = DF2_BLOCK;
+                cmds[nc].n = DF2_INTER;
+                cmds[nc].k = DF2_INTER;
+                cmds[nc].a_va = ds->off_ff1;
+                cmds[nc].b_va = ds->off_ff3;
+                cmds[nc].c_va = ds->off_ff1;
+                nc++;
 
-            cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_ff1, &lw->w2, ds->off_o, mid);
+                cmds[nc++] = df2_linear_cmd(DF2_BLOCK, ds->off_ff1, &lw->w2, ds->off_o, mid);
+            }
 
             memset(&cmds[nc], 0, sizeof(cmds[nc]));
             cmds[nc].opcode = HEXREX_OP_DCONV2_HVX;

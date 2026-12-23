@@ -35,6 +35,11 @@ typedef struct {
     const void *data; /* NULL if no_mmap=true (must stream via pread) */
 } hxr_tensor_t;
 
+/* Return false to emit the separate projection and SwiGLU commands. */
+bool hexrex_ffn_hx4_cmd(hexrex_cmd_t *cmd, const hexrex_dsp_session_t *sess, uint32_t rows, uint32_t width,
+                        const hxr_tensor_t *gate, const hxr_tensor_t *up, const hxr_tensor_t *down, uint64_t in_off,
+                        uint64_t out_off, uint32_t flags);
+
 /* Open / close .hxr file (mmap_all=true maps whole file; false opens fd for UFS pread) */
 int hxr_open(hxr_file_t *hf, const char *path, bool mmap_all);
 int hxr_open_shared(hxr_file_t *hf, const char *path, hexrex_dsp_session_t *sess, size_t extra_tail_bytes);

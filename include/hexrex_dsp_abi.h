@@ -38,10 +38,14 @@ typedef enum {
     HEXREX_OP_ENGRAM_GATE_HVX = 22, /* Phase 3: Qwen4 Engram sigmoid(dot(a,b)*fparam0) * d residual add on HVX */
     HEXREX_OP_MOE_BATCH_HMX = 23,   /* Phase 3: Batched M=cnt grouped MoE expert on HMX 32x32 + VTCM SwiGLU */
     HEXREX_OP_MATMUL_W8A8_HMX = 24, /* Phase 1-3: HMX W8A8 (32x64 INT8, 2x K-density) dynamic-act HX4 matmul */
+    /* FP32 [m,2048] -> HX4 gate/up [n,2048] -> SwiGLU -> HX4 down [2048,n].
+     * a/c are input/output offsets, b/d/e are gate/up/down weight offsets. */
+    HEXREX_OP_FFN_HX4 = 25,
     HEXREX_OP_SHUTDOWN = 255
 } hexrex_dsp_op_t;
 
-#define HEXREX_MAX_ARENAS 4u
+#define HEXREX_MAX_ARENAS      4u
+#define HEXREX_FEATURE_FFN_HX4 (1u << 0)
 
 /* Command flags */
 #define HEXREX_FLAG_FUSE_SWIGLU       (1u << 0)

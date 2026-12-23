@@ -1520,6 +1520,31 @@ int hexrex_linear_f32(hexrex_dsp_session_t *sess, const float *x_mk, const hxr_t
     return HEXREX_OK;
 }
 
+static bool ffn_matrix(const hxr_tensor_t *w, uint32_t n, uint32_t k) {
+    const hxr_tensor_desc_t *d = w->desc;
+    return d && d->dtype == HXR_DTYPE_HX4_V81 && d->ndim == 2u && d->shape[0] == n && d->shape[1] == k &&
+           d->nbytes == (uint64_t)(n / 32u) * (k / 32u) * HX4_TILE_BYTES;
+}
+
+bool hexrex_ffn_hx4_cmd(hexrex_cmd_t *cmd, const hexrex_dsp_session_t *sess, uint32_t rows, uint32_t width,
+                        const hxr_tensor_t *gate, const hxr_tensor_t *up, const hxr_tensor_t *down, uint64_t in_off,
+                        uint64_t out_off, uint32_t flags) {
+    if (!rows || rows > 32u || (width != 7680u && width != 6144u) || !hexrex_sess_has_ffn_hx4(sess) ||
+        !ffn_matrix(gate, width, 2048u) || !ffn_matrix(up, width, 2048u) || !ffn_matrix(down, 2048u, width))
+        return false;
+    *cmd = (hexrex_cmd_t){.opcode = HEXREX_OP_FFN_HX4,
+                          .flags = flags | HEXREX_FLAG_ACT_F32,
+                          .m = rows,
+                          .n = width,
+                          .k = 2048u,
+                          .a_va = in_off,
+                          .b_va = gate->desc->offset,
+                          .c_va = out_off,
+                          .d_va = up->desc->offset,
+                          .e_va = down->desc->offset};
+    return true;
+}
+
 int hexrex_embed_lookup(const hxr_tensor_t *table, uint32_t row_idx, float *out_d) {
     if (!table || !table->desc || !table->data || !out_d) return HEXREX_ERR_INVALID;
     pthread_once(&g_lut_once, init_luts);

@@ -38,6 +38,8 @@
 
 extern void hexrex_v81_set_active_pool(hexrex_dsp_pool_t *pool);
 extern void hexrex_v81_set_hmx_active(int active);
+extern int hexrex_v81_ffn_hx4(const hexrex_vtcm_t *vtcm, const float *x, const void *gate, const void *up,
+                              const void *down, float *out, uint32_t rows, uint32_t width);
 
 extern int hexrex_v81_matmul_fp16_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *a_fp16, const uint16_t *b_kn_fp16,
                                       uint16_t *c_fp16, uint32_t M, uint32_t N, uint32_t K);
@@ -605,6 +607,14 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
         }
         break;
     }
+    case HEXREX_OP_FFN_HX4:
+        if (cmd->k != 2048u || (cmd->flags & HEXREX_FLAG_WEIGHTS_IN_ACTS)) {
+            rc = HEXREX_ERR_INVALID;
+            break;
+        }
+        rc = hexrex_v81_ffn_hx4(&ctx->vtcm, (const float *)(acts_base + cmd->a_va), w_eff + cmd->b_va,
+                                w_eff + cmd->d_va, w_eff + cmd->e_va, (float *)(acts_base + cmd->c_va), cmd->m, cmd->n);
+        break;
     case HEXREX_OP_SWIGLU_HVX: {
         const uint32_t rows = (cmd->m > 0u) ? cmd->m : 1u;
         const uint32_t total = rows * cmd->k;
@@ -857,6 +867,7 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
     shm->vtcm_bytes = ctx->vtcm.size;
     shm->num_hvx = 1u + (pool_owned ? ctx->hvx_pool.active_workers : 0u);
     shm->has_hmx = (uint32_t)g.hmx_mode;
+    shm->features = g.hmx_mode && ctx->vtcm.size >= VTCM_OFF_STATE ? HEXREX_FEATURE_FFN_HX4 : 0u;
     atomic_store_explicit(&shm->dsp_ready, 1u, memory_order_release);
     qurt_mem_cache_clean((qurt_addr_t)shm, sizeof(*shm), QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
 

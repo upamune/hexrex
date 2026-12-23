@@ -1624,6 +1624,12 @@ bool hexrex_sess_is_cdsp(const hexrex_dsp_session_t *sess) {
     return sess ? sess->use_cdsp : false;
 }
 
+bool hexrex_sess_has_ffn_hx4(const hexrex_dsp_session_t *sess) {
+    return sess && sess->use_cdsp && sess->ring_shm &&
+           atomic_load_explicit(&sess->ring_shm->dsp_ready, memory_order_acquire) &&
+           (sess->ring_shm->features & HEXREX_FEATURE_FFN_HX4) != 0u;
+}
+
 bool hexrex_sess_is_arena_bound(const hexrex_dsp_session_t *sess, uint32_t slot) {
     if (!sess || slot >= HEXREX_MAX_ARENAS) return false;
     return (atomic_load_explicit(&sess->bound_mask, memory_order_acquire) & (1u << slot)) != 0u;

@@ -72,7 +72,8 @@ typedef struct __attribute__((aligned(128))) {
     uint32_t vtcm_bytes;    /* Reported VTCM size (8 MiB on Fold8 Ultra) */
     uint32_t num_hvx;       /* Reported HVX contexts (6 on v79/v81) */
     uint32_t has_hmx;       /* 1 if HMX locked and ready */
-    uint32_t pad0[26];
+    uint32_t features; /* Advertised by the worker before dsp_ready */
+    uint32_t pad0[25];
 
     /* Submission ring (Host writes tail, DSP writes head) */
     _Alignas(128) _Atomic uint32_t sq_tail;
@@ -99,6 +100,7 @@ static inline void hexrex_ring_init(hexrex_ring_shm_t *shm) {
     shm->vtcm_bytes = 0u;
     shm->num_hvx = 0u;
     shm->has_hmx = 0u;
+    shm->features = 0u;
     atomic_init(&shm->sq_tail, 0u);
     atomic_init(&shm->sq_head, 0u);
     atomic_init(&shm->cq_tail, 0u);

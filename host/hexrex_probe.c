@@ -146,6 +146,98 @@ static int check_panels(hexrex_dsp_session_t *sess, uint32_t k, uint32_t n, bool
     return matched == m * n;
 }
 
+/* Compare the packed FFN against the four individual ring operations,
+ * using distinct weights for all three matrices and every output channel. */
+static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
+    const uint32_t h = 2048u, span = 32u * h, tmp = 32u * width;
+    const uint32_t tiles = (width / 32u) * (h / 32u), wb = tiles * HX4_TILE_BYTES;
+    const uint32_t ab = (3u * span + 2u * tmp) * sizeof(float);
+    int wfd = -1, afd = -1;
+    hx4_v81_tile_t *w = hexrex_sess_alloc_shared(sess, 3u * wb, &wfd);
+    float *a = hexrex_sess_alloc_shared(sess, ab, &afd);
+    const uint32_t sizes[] = {1, 2, 7, 16, 17, 31, 32};
+    uint32_t passed = 0u;
+    int rc = HEXREX_ERR_INVALID;
+    if (w && a) {
+        uint32_t seed = 42u;
+        for (uint32_t i = 0; i < 3u * tiles; i++) {
+            for (uint32_t j = 0; j < sizeof(w[i].qs); j += 4u) {
+                seed = seed * 1664525u + 1013904223u;
+                memcpy(w[i].qs + j, &seed, sizeof(seed));
+            }
+            for (uint32_t j = 0; j < 32u; j++)
+                w[i].scales[j] = hexrex_f32_to_fp16((float)(1u + ((i + j) % 7u)) / 1024.0f);
+        }
+        memset(a, 0, ab);
+        for (uint32_t i = 0; i < span; i++) a[i] = frand(1.0f);
+        hexrex_sess_sync_dmabuf(sess, wfd, true);
+        rc = hexrex_sess_bind_ring(sess, w, wfd, 3u * wb, a, afd, ab);
+        if (rc == HEXREX_OK) {
+            const uint32_t bytes = span * sizeof(float);
+            const uint32_t gate = 3u * bytes, up = gate + tmp * sizeof(float);
+            const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
+            for (uint32_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+                uint32_t m = sizes[i];
+                /* A missing write or a reused prefix must not pass the comparison. */
+                for (uint32_t j = 0; j < span; ++j) {
+                    a[span + j] = 1.0f;
+                    a[2u * span + j] = -1.0f;
+                }
+                hexrex_cmd_t ops[] = {{.opcode = HEXREX_OP_MATMUL_HX4_HMX,
+                                       .m = m,
+                                       .k = h,
+                                       .n = width,
+                                       .flags = HEXREX_FLAG_ACT_F32 | HEXREX_FLAG_SKIP_CACHE_FLUSH,
+                                       .c_va = gate,
+                                       .sync_in_bytes = 3u * bytes},
+                                      {.opcode = HEXREX_OP_MATMUL_HX4_HMX,
+                                       .m = m,
+                                       .k = h,
+                                       .n = width,
+                                       .flags = HEXREX_FLAG_ACT_F32 | mid,
+                                       .b_va = wb,
+                                       .c_va = up},
+                                      {.opcode = HEXREX_OP_SWIGLU_HVX,
+                                       .m = m,
+                                       .k = width,
+                                       .n = width,
+                                       .flags = mid,
+                                       .a_va = gate,
+                                       .b_va = up,
+                                       .c_va = gate},
+                                      {.opcode = HEXREX_OP_MATMUL_HX4_HMX,
+                                       .m = m,
+                                       .k = width,
+                                       .n = h,
+                                       .flags = HEXREX_FLAG_ACT_F32 | mid,
+                                       .a_va = gate,
+                                       .b_va = 2u * wb,
+                                       .c_va = bytes},
+                                      {.opcode = HEXREX_OP_FFN_HX4,
+                                       .m = m,
+                                       .k = h,
+                                       .n = width,
+                                       .flags = HEXREX_FLAG_ACT_F32 | HEXREX_FLAG_SKIP_CACHE_INVAL,
+                                       .d_va = wb,
+                                       .e_va = 2u * wb,
+                                       .c_va = 2u * bytes}};
+                rc = hexrex_sess_ring_exec_batch(sess, ops, NULL, 5u);
+                if (rc != HEXREX_OK) break;
+                if (memcmp(a + span, a + 2u * span, m * h * sizeof(float)) != 0) break;
+                if (m < 32u && (a[span + m * h] != 1.0f || a[2u * span + m * h] != -1.0f)) break;
+                passed++;
+            }
+            hexrex_sess_unbind_ring(sess);
+        }
+    }
+    if (a) hexrex_sess_free_shared(sess, a, ab);
+    if (w) hexrex_sess_free_shared(sess, w, 3u * wb);
+    int ok = passed == sizeof(sizes) / sizeof(sizes[0]);
+    printf("[PROBE FFN] width=%u rows=1,2,7,16,17,31,32 exact=%u/7 rc=%d %s\n", width, passed, rc,
+           ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 /* Compare every byte, including cache positions outside the accepted path.
  * Keep the source tree disjoint from the destination state. */
 typedef struct __attribute__((aligned(128))) {
@@ -346,6 +438,8 @@ int main(int argc, char **argv) {
         ok &= check_panels(sess, 6144u, 160u, true);
         ok &= check_panels(sess, 10240u, 96u, true);
         ok &= check_panels(sess, 2048u, 352u, false);
+        ok &= check_ffn(sess, 6144u);
+        ok &= check_ffn(sess, 7680u);
         ok &= check_commit(sess);
     }
     printf("[MEM] Peak RSS (VmHWM): %.2f MiB | Final Temp: %.1f C\n", hexrex_get_peak_rss_bytes() / 1048576.0,
