@@ -215,8 +215,10 @@ static inline int fold8_ready(fold8_dma_slot_t *slot) {
 
 /* LM projection only needs 256 KiB of activations. Borrow the front of
  * ACT to double-buffer 14 output tiles per bank without touching OUT. */
-#define LM_BANK_TILES 14u
-#define LM_BANK_BYTES (LM_BANK_TILES * 64u * 2048u)
+#define LM_BANK_TILES   14u
+#define LM_GREEDY_TILES 12u
+#define LM_BANK_BYTES   (LM_BANK_TILES * 64u * 2048u)
+_Static_assert(LM_GREEDY_TILES <= LM_BANK_TILES, "LM greedy panel");
 _Static_assert(2u * LM_BANK_BYTES + 64u * 2048u * sizeof(uint16_t) <= VTCM_OFF_OUT - VTCM_OFF_WGT_A, "LM VTCM");
 _Static_assert(2048u + 3u * LM_BANK_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "LM DMA staging");
 
@@ -228,11 +230,32 @@ static void fold8_pack_input(const hexrex_vtcm_t *vtcm, uint8_t *act, const floa
     }
 }
 
+/* HMX interleaves two rows of 32 logits in each vector. Each lane
+ * remembers the first tile that attained its maximum. A 16-bit tile
+ * index covers all 4,000 tiles of the 128k vocabulary. */
+typedef struct {
+    HVX_Vector score[16];
+    HVX_Vector tile[16];
+} fold8_top1_t;
+_Static_assert(sizeof(fold8_top1_t) <= VTCM_SIZE_MOE, "LM greedy scratch");
+
+static inline void fold8_top1_update(fold8_top1_t *best, const HVX_Vector *scores, uint32_t index, uint32_t rows) {
+    HVX_Vector tile = Q6_Vh_vsplat_R(index);
+#pragma unroll 2
+    for (uint32_t p = 0; p < (rows + 1u) / 2u; ++p) {
+        HVX_Vector x = scores[p], prev = best->score[p];
+        HVX_VectorPred take = Q6_Q_vcmp_gt_VhfVhf(x, prev);
+        best->score[p] = Q6_V_vmux_QVV(take, x, prev);
+        best->tile[p] = Q6_V_vmux_QVV(take, tile, best->tile[p]);
+    }
+}
+
 typedef struct {
     const hexrex_vtcm_t *vtcm;
     const float *x;
     const void *w;
     float *out;
+    fold8_top1_t *top1;
     uint32_t rows, width, stride, kt, threads;
     int hx4, lm_head;
     const void *up;
@@ -289,15 +312,14 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
     uint32_t tile_bytes = kt * 2048u;
     uint32_t group = hx4 ? VTCM_SIZE_WGT_SLOT / tile_bytes : FOLD8_FP16_GROUP;
     const int lm = !ffn && j->lm_head && hx4 && kt == 64u;
-    /* The long LM projection sustains throughput with wider panels.
-     * Keep its layout and the two-tile prefill path unchanged. */
+    /* The long LM projection sustains throughput with wider panels. */
     const int small = hx4 && kt == 64u && !lm && rows <= 32u;
     /* A fused FFN leaves its down input in VTCM. Repeated LM slabs can
      * also omit x, but keep their wide panels and separate activation area. */
     const int down = !ffn && hx4 && !j->lm_head && !j->x && (kt == 192u || kt == 240u);
     if (small) group = FOLD8_SHORT_TILES;
     if (down) group = 1u;
-    if (lm) group = LM_BANK_TILES;
+    if (lm) group = j->top1 ? LM_GREEDY_TILES : LM_BANK_TILES;
     uint32_t split = j->width / 32u;
     uint32_t tiles = ffn ? 2u * split : split;
     uint32_t unit_bytes = hx4 ? 2u * HX4_TILE_BYTES : FOLD8_FP16_BLOCK;
@@ -380,6 +402,11 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
                 if (ffn) {
                     uint8_t *dst = hexrex_vtcm_moe_ptr(vtcm) + (nt + t) * 2048u;
                     hexrex_hmx_mpy_fp16_32x32(act, panel[bank] + t * tile_bytes, dst, hexrex_vtcm_bias_ptr(vtcm), kt);
+                    continue;
+                }
+                if (j->top1) {
+                    hexrex_hmx_mpy_fp16_32x32(act, panel[bank] + t * tile_bytes, tile, hexrex_vtcm_bias_ptr(vtcm), kt);
+                    fold8_top1_update(j->top1, (const HVX_Vector *)tile, nt + t, rows);
                     continue;
                 }
                 for (uint32_t m = 0; m < rows; m += 32u) {
@@ -2887,6 +2914,44 @@ static void lm_slab_reduce(uint32_t begin, uint32_t end, void *arg) {
     }
 }
 
+typedef struct {
+    const fold8_top1_t *best;
+    hexrex_topk_row_t *out;
+    uint32_t rows;
+} lm_top1_job_t;
+
+/* Split the final row pairs and widen just the surviving lanes. Equal
+ * scores in different lanes must still select the lowest token ID. */
+static void lm_top1_reduce(uint32_t begin, uint32_t end, void *arg) {
+    const lm_top1_job_t *j = arg;
+    for (uint32_t p = begin; p < end; ++p) {
+        HVX_VectorPair pair = Q6_Wqf32_vmpy_VhfVhf(j->best->score[p], Q6_V_vsplat_R(0x3c003c00));
+        union {
+            HVX_Vector v;
+            uint16_t u[64];
+        } tiles = {j->best->tile[p]};
+        for (uint32_t i = 0; i < 2u; ++i) {
+            uint32_t m = p * 2u + i;
+            if (m >= j->rows) break;
+            HVX_Vector x = Q6_Vsf_equals_Vqf32(i ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair));
+            float max = hexrex_hvx_reduce_max_sf_inline(x);
+            if (max > j->out[m].vals[0]) {
+                union {
+                    HVX_Vector v;
+                    float f[32];
+                } data = {x};
+                uint32_t id = UINT32_MAX;
+                for (uint32_t k = 0; k < 32u; ++k) {
+                    uint32_t pos = tiles.u[2u * k + i] * 32u + k;
+                    if (data.f[k] == max && pos < id) id = pos;
+                }
+                j->out[m].vals[0] = max;
+                j->out[m].ids[0] = id;
+            }
+        }
+    }
+}
+
 static void lm_fold8(const hexrex_vtcm_t *vtcm, const float *x, const void *w, void *out, float *lse, uint32_t M,
                      uint32_t vocab, uint32_t k, int wide, int hx4) {
     float *slab = (float *)hexrex_vtcm_moe_ptr(vtcm);
@@ -2898,6 +2963,29 @@ static void lm_fold8(const hexrex_vtcm_t *vtcm, const float *x, const void *w, v
         topk_row_ptrs(out, m, wide, &ids, &vals);
         topk_buf_init(ids, vals, wide ? HEXREX_LM_TOPK64_MAX : HEXREX_LM_TOPK_MAX);
         dsp_lse_init(&acc[m]);
+    }
+    if (hx4 && !wide && !lse && k == 1u && M <= 32u) {
+        fold8_top1_t *best = (fold8_top1_t *)slab;
+        uint32_t pairs = (M + 1u) / 2u;
+        for (uint32_t p = 0; p < pairs; ++p) {
+            best->score[p] = Q6_Vh_vsplat_R(0xfc00); /* -infinity */
+            best->tile[p] = Q6_V_vzero();
+        }
+        uint32_t threads = g_active_hvx_pool ? g_active_hvx_pool->active_workers + 1u : 1u;
+        fold8_product_job_t job = {.vtcm = vtcm,
+                                   .x = x,
+                                   .w = w,
+                                   .top1 = best,
+                                   .rows = M,
+                                   .width = vocab,
+                                   .kt = 64u,
+                                   .threads = threads,
+                                   .hx4 = 1,
+                                   .lm_head = 1};
+        hexrex_dsp_pool_parallel_for(g_active_hvx_pool, threads, 1u, fold8_run, &job);
+        lm_top1_job_t reduce = {best, out, M};
+        hexrex_dsp_pool_parallel_for(g_active_hvx_pool, pairs, 1u, lm_top1_reduce, &reduce);
+        return;
     }
     for (uint32_t n = 0; n < vocab; n += stride) {
         const uint32_t width = vocab - n < stride ? vocab - n : stride;

@@ -145,6 +145,70 @@ static int check_panels(hexrex_dsp_session_t *sess, uint32_t m, uint32_t k, uint
     return matched == m * n;
 }
 
+/* One-hot rows exercise both halves of an HMX pair. Include ties within
+ * a lane, across tiles, and across the old slab boundary, plus a partial
+ * final DMA panel and token IDs that do not fit in 16 bits. */
+static int check_lm_greedy(hexrex_dsp_session_t *sess) {
+    enum { M = 32, K = 2048, V = 65600 };
+    const uint32_t sizes[] = {1, 3, 15, 16, 17, 31, 32};
+    const size_t wb = (V / 32u) * (K / 32u) * sizeof(hx4_v81_tile_t);
+    const size_t ab = M * K * sizeof(float) + M * sizeof(hexrex_topk_row_t);
+    int wfd = -1, afd = -1;
+    hx4_v81_tile_t *w = hexrex_sess_alloc_shared(sess, wb, &wfd);
+    float *a = hexrex_sess_alloc_shared(sess, ab, &afd);
+    int rc = HEXREX_ERR_INVALID;
+    uint32_t matched = 0, total = 0, first[M];
+    int score[M];
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) total += sizes[i];
+    if (w && a) {
+        memset(a, 0, ab);
+        memset(w, 0, wb);
+        for (uint32_t r = 0; r < M; ++r) {
+            a[r * K + r] = 1.0f;
+            first[r] = r == 0 ? V - 1u : r == 1 ? 31u : r == 2 ? 32767u : r == 3 ? 0u : V - r * 2u;
+            score[r] = r == 3 ? 0 : (int)(r % 13u) - 6;
+        }
+        for (uint32_t j = 0; j < V; ++j) {
+            hx4_v81_tile_t *t = w + (j / 32u) * (K / 32u);
+            t->scales[j % 32u] = hexrex_f32_to_fp16(0.25f);
+            for (uint32_t r = 0; r < M; ++r) {
+                int winner = j == first[r] || (r == 1 && (j == 32u || j == 63u)) || (r == 2 && j == 32768u) || r == 3;
+                int q = winner ? score[r] : -7;
+                t->qs[(r / 2u) * 32u + j % 32u] |= (uint8_t)((q + 8) << (4u * (r % 2u)));
+            }
+        }
+        hexrex_sess_sync_dmabuf(sess, wfd, true);
+        rc = hexrex_sess_bind_ring(sess, w, wfd, wb, a, afd, ab);
+        if (rc == HEXREX_OK) {
+            hexrex_topk_row_t *out = (hexrex_topk_row_t *)(a + M * K);
+            for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+                uint32_t m = sizes[i];
+                hexrex_cmd_t cmd = {.opcode = HEXREX_OP_LM_HEAD_TOPK_HVX,
+                                    .flags = HEXREX_FLAG_LM_TOPK_ONLY | HEXREX_FLAG_WGT_HX4,
+                                    .m = m,
+                                    .n = V,
+                                    .k = K,
+                                    .aux0 = 1u,
+                                    .c_va = M * K * sizeof(float),
+                                    .sync_in_bytes = m * K * sizeof(float),
+                                    .sync_out_bytes = m * sizeof(*out)};
+                hexrex_cpl_t cpl = {0};
+                rc = hexrex_sess_ring_exec_batch(sess, &cmd, &cpl, 1u);
+                if (rc != HEXREX_OK) break;
+                for (uint32_t r = 0; r < m; ++r)
+                    matched +=
+                        out[r].ids[0] == (int32_t)first[r] && out[r].vals[0] == score[r] * 0.25f && out[r].ids[1] == -1;
+            }
+            hexrex_sess_unbind_ring(sess);
+        }
+    }
+    if (a) hexrex_sess_free_shared(sess, a, ab);
+    if (w) hexrex_sess_free_shared(sess, w, wb);
+    printf("[PROBE LM GREEDY] K=%u V=%u rc=%d exact=%u/%u %s\n", K, V, rc, matched, total,
+           matched == total ? "PASS" : "FAIL");
+    return matched == total;
+}
+
 /* Compare the packed FFN against the four individual ring operations,
  * using distinct weights for all three matrices and every output channel. */
 static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
@@ -537,6 +601,7 @@ int main(int argc, char **argv) {
         ok &= check_panels(sess, 34u, 2048u, 352u, false);
         ok &= check_ffn(sess, 6144u);
         ok &= check_ffn(sess, 7680u);
+        ok &= check_lm_greedy(sess);
         ok &= check_commit(sess);
         ok &= check_gqa(sess);
     }
