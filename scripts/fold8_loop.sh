@@ -199,9 +199,21 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
         make -C "$ROOT" -j"$(host_cpus)" android-all
     elif [[ -f "$HEX_SKEL" && -f "$AND_PROBE" ]]; then
         echo "[1/6] Hexagon SDK/NDK not found locally; reusing prebuilt binaries in build/."
+    elif command -v gh >/dev/null 2>&1; then
+        echo "[1/6] Hexagon SDK/NDK not found locally; downloading prebuilt Fold8 v81 binaries from GitHub Release..."
+        TMP_TGZ="$ROOT/build/hexrex-fold8-v81-prebuilt.tar.gz"
+        if gh release download --repo "${HEXREX_GH_REPO:-upamune/hexrex}" --pattern "hexrex-fold8-v81-prebuilt.tar.gz" --output "$TMP_TGZ" --clobber; then
+            tar -xzf "$TMP_TGZ" -C "$ROOT"
+            rm -f "$TMP_TGZ"
+            echo "  Extracted prebuilt build/hexagon/libhexrex_skel.so + build/android/hexrex-* OK."
+        else
+            echo "[ERROR] Failed to download prebuilt binaries via 'gh release download'."
+            echo "        Run 'gh auth login' or set HEXAGON_SDK_ROOT & ANDROID_NDK_HOME."
+            exit 1
+        fi
     else
         echo "[ERROR] Hexagon SDK ($SDK_ROOT) / Android NDK ($NDK_ROOT) not found and no prebuilt binaries in build/."
-        echo "        Set HEXAGON_SDK_ROOT & ANDROID_NDK_HOME or copy build/hexagon + build/android first."
+        echo "        Install GitHub CLI ('gh') to auto-download prebuilt binaries, or set HEXAGON_SDK_ROOT & ANDROID_NDK_HOME."
         exit 1
     fi
 else
@@ -372,7 +384,11 @@ root = sys.argv[1]
 snapshot_download("LiquidAI/LFM3-1.7B", local_dir=os.path.join(root, "LFM3-1.7B"))
 snapshot_download("LiquidAI/LFM3-1.7B-DFlash2", local_dir=os.path.join(root, "LFM3-1.7B-DFlash2"))
 PYEOF
-    make -C "$ROOT" -j"$(host_cpus)" build/host/hexrex-quant
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        make -C "$ROOT" -j"$(host_cpus)" HOST_CC=cc HOST_ARCH="" build/host/hexrex-quant
+    else
+        make -C "$ROOT" -j"$(host_cpus)" build/host/hexrex-quant
+    fi
     "$ROOT/build/host/hexrex-quant" --input "$DL_ROOT/LFM3-1.7B" --output "$DL_ROOT/hxr/lfm3-1.7b-hx4.hxr" --arch auto --mode hx4 --threads "$(host_cpus)"
     "$ROOT/build/host/hexrex-quant" --input "$DL_ROOT/LFM3-1.7B-DFlash2" --output "$DL_ROOT/hxr/lfm3-dflash2-hx4.hxr" --arch auto --mode hx4 --threads "$(host_cpus)"
     LFM3_LOCAL="$DL_ROOT/hxr/lfm3-1.7b-hx4.hxr"
