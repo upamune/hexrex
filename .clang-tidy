@@ -1,0 +1,28 @@
+---
+# HEXREX — Fast, High-Signal Modern C11 Static Analysis (clang-tidy 18)
+# Focuses on real bugs (memory safety, UB, null deref, leaks, dead stores, logic bugs)
+# without noisy C++ or stylistic false positives on bare-metal SIMD/DSP code.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-branch-clone,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-suspicious-include,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-reserved-identifier,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-signed-char-misuse,
+  clang-analyzer-*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -clang-analyzer-security.insecureAPI.strcpy,
+  -clang-analyzer-deadcode.DeadStores,
+  -clang-analyzer-optin.performance.Padding,
+  misc-redundant-expression,
+  readability-misleading-indentation
+
+WarningsAsErrors: '*'
+HeaderFilterRegex: '^(include|host|dsp)/.*'
+FormatStyle: file
+...

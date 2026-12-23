@@ -1,0 +1,55 @@
+/*
+ * hexrex_dsp.idl — Qualcomm FastRPC Interface Definition for bare-metal
+ * Hexagon v81 NPU execution (Unsigned PD, zero QNN).
+ *
+ * Compiled with Qualcomm qaic from Hexagon SDK 6.7.0.0.
+ */
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface hexrex_dsp : remote_handle64 {
+    /* Query Hexagon v81 hardware capabilities (VTCM, HMX, HVX, threads, DCVS Turbo) */
+    AEEResult query_hw(
+        rout sequence<uint32> hw_info_words
+    );
+
+    /* Phase 0 verification kernel: FP16 [32xK] x [Kx32] on HMX inside VTCM */
+    AEEResult probe_hmx_matmul_fp16(
+        in sequence<uint16> a_fp16,
+        in sequence<uint16> b_fp16,
+        in uint32 m,
+        in uint32 n,
+        in uint32 k,
+        rout sequence<uint16> c_fp16,
+        rout uint64 elapsed_pcycles
+    );
+
+    /* Phase 0/1 verification kernel: FP16 [M,K] x HX4_V81 [N,K]^T on HVX+HMX */
+    AEEResult probe_hx4_matmul(
+        in sequence<uint16> a_fp16,
+        in sequence<octet>  w_hx4,
+        in uint32 m,
+        in uint32 n,
+        in uint32 k,
+        rout sequence<float> c_fp32,
+        rout uint64 elapsed_pcycles
+    );
+
+    /* Start persistent worker loop consuming commands from shared DMA-BUF ring */
+    AEEResult run_ring_worker(
+        in int32 shm_fd,
+        in uint32 shm_bytes,
+        in int32 weights_fd,
+        in uint64 weights_bytes,
+        in int32 acts_fd,
+        in uint64 acts_bytes
+    );
+
+    /* Execute a single synchronous descriptor batch without leaving FastRPC */
+    AEEResult exec_batch(
+        in sequence<octet> cmd_bytes,
+        in int32 weights_fd,
+        in int32 acts_fd,
+        rout sequence<octet> cpl_bytes
+    );
+};

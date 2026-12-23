@@ -1,0 +1,438 @@
+/*
+ * hexrex_skel.c — Bare-metal Hexagon v81 CDSP FastRPC Skeleton (libhexrex_skel.so)
+ * for Samsung Galaxy Z Fold8 Ultra (Snapdragon 8 Elite Gen 5, Hexagon v81).
+ *
+ * Runs inside an Unsigned PD on unrooted Android via libcdsprpc.so:
+ *   - Votes DCVS Turbo+ / TURBO_L5 clocks via HAP_power_set()
+ *   - Acquires 8 MiB VTCM via HAP_compute_res_acquire()
+ *   - Locks Hexagon v81 HMX via qurt_hmx_lock()
+ *   - Executes Phase 0..3 HMX + HVX-128B kernels directly inside VTCM
+ *   - Runs a persistent low-latency consumer over the lock-free C11 SPSC ring
+ *     buffer in shared DMA-BUF (with explicit qurt_mem_cache_clean SMMU sync)
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdatomic.h>
+
+#include "AEEStdErr.h"
+#include "HAP_farf.h"
+#include "HAP_power.h"
+#include "HAP_compute_res.h"
+#include "HAP_vtcm_mgr.h"
+#include "HAP_mem.h"
+#include "qurt.h"
+#include "qurt_hvx.h"
+#include "qurt_hmx.h"
+#include "qurt_cycles.h"
+#include "qurt_memory.h"
+
+#include "hexrex_dsp.h"
+#include "../include/hexrex_types.h"
+#include "../include/hexrex_dsp_abi.h"
+#include "../include/hexrex_ring.h"
+#include "hexrex_vtcm.h"
+#include "hexrex_hmx_v81.h"
+#include "hexrex_hvx_v81.h"
+
+extern int hexrex_v81_matmul_fp16_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *a_fp16, const uint16_t *b_kn_fp16,
+                                      uint16_t *c_fp16, uint32_t M, uint32_t N, uint32_t K);
+
+extern int hexrex_v81_matmul_hx4_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *a_fp16, const hx4_v81_tile_t *w_hx4,
+                                     float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
+
+extern int hexrex_v81_moe_vtcm_fused_expert(const hexrex_vtcm_t *vtcm, const float *x_in_f32,
+                                            const hx4_v81_tile_t *w_gate_hx4, const hx4_v81_tile_t *w_up_hx4,
+                                            const hx4_v81_tile_t *w_down_hx4, float router_weight,
+                                            float *y_accum_vtcm_f32, uint32_t H, uint32_t I);
+
+extern int hexrex_v81_gdn_hmx_chunk32(const hexrex_vtcm_t *vtcm, const uint16_t *q_fp16, const uint16_t *k_fp16,
+                                      const uint16_t *v_fp16, const float *decay_g, const float *beta, float *state_f32,
+                                      float *out_f32);
+
+typedef struct {
+    void *power_ctx;
+    hexrex_vtcm_t vtcm;
+    int hmx_available;
+    int turbo_voted;
+    uint32_t vtcm_total;
+    uint32_t vtcm_avail;
+    uint32_t max_hw_threads;
+} hexrex_skel_ctx_t;
+
+typedef struct {
+    int hvx_locked;
+    int hmx_mode; /* 0 = unlocked, 1 = qurt_hmx_lock, 2 = HAP_compute_res_hmx_lock */
+} skel_coproc_guard_t;
+
+/*
+ * FastRPC dispatches each RPC on an arbitrary QuRT thread, and both HVX-128B
+ * (qurt_hvx_lock) and HMX (HAP_compute_res_hmx_lock / qurt_hmx_lock) are
+ * per-thread locks on Hexagon v81. Always acquire/release on the executing thread.
+ */
+static int skel_coproc_acquire(const hexrex_skel_ctx_t *ctx, skel_coproc_guard_t *g, bool need_hmx) {
+    memset(g, 0, sizeof(*g));
+    if (qurt_hvx_lock(QURT_HVX_MODE_128B) != QURT_EOK) {
+        return HEXREX_ERR_VTCM;
+    }
+    g->hvx_locked = 1;
+    if (need_hmx) {
+        if (ctx->vtcm.acquired_via_hap && HAP_compute_res_hmx_lock(ctx->vtcm.ctx_handle) == 0) {
+            g->hmx_mode = 2;
+        } else if (qurt_hmx_lock() == QURT_EOK) {
+            g->hmx_mode = 1;
+        } else {
+            qurt_hvx_unlock();
+            g->hvx_locked = 0;
+            return HEXREX_ERR_HMX;
+        }
+    }
+    return HEXREX_OK;
+}
+
+static void skel_coproc_release(const hexrex_skel_ctx_t *ctx, skel_coproc_guard_t *g) {
+    if (g->hmx_mode == 2) {
+        HAP_compute_res_hmx_unlock(ctx->vtcm.ctx_handle);
+    } else if (g->hmx_mode == 1) {
+        qurt_hmx_unlock();
+    }
+    g->hmx_mode = 0;
+    if (g->hvx_locked) {
+        qurt_hvx_unlock();
+        g->hvx_locked = 0;
+    }
+}
+
+static int skel_vote_turbo(hexrex_skel_ctx_t *ctx) {
+    ctx->power_ctx = HAP_utils_create_context();
+    HAP_power_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.type = HAP_power_set_DCVS_v3;
+    req.dcvs_v3.set_dcvs_enable = TRUE;
+    req.dcvs_v3.dcvs_enable = FALSE;
+    req.dcvs_v3.dcvs_option = HAP_DCVS_V2_PERFORMANCE_MODE;
+    req.dcvs_v3.set_bus_params = TRUE;
+    req.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_TURBO_L5;
+    req.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_TURBO_L5;
+    req.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_TURBO_L5;
+    req.dcvs_v3.set_core_params = TRUE;
+    req.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_TURBO_L5;
+    req.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_TURBO_L5;
+    req.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_TURBO_L5;
+    req.dcvs_v3.set_sleep_disable = TRUE;
+    req.dcvs_v3.sleep_disable = TRUE;
+
+    int rc = HAP_power_set(ctx->power_ctx, &req);
+    if (rc != 0) {
+        /* Fallback to TURBO_PLUS if TURBO_L5 is rejected by platform power HAL */
+        req.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+        req.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+        req.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+        req.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+        req.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+        req.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+        rc = HAP_power_set(ctx->power_ctx, &req);
+    }
+
+    /* Also enable HMX power rail explicitly */
+    HAP_power_request_t hmx_req;
+    memset(&hmx_req, 0, sizeof(hmx_req));
+    hmx_req.type = HAP_power_set_HMX;
+    hmx_req.hmx.power_up = TRUE;
+    (void)HAP_power_set(ctx->power_ctx, &hmx_req);
+
+    ctx->turbo_voted = (rc == 0) ? 1 : 0;
+    return rc;
+}
+
+static int skel_acquire_vtcm(hexrex_skel_ctx_t *ctx) {
+    unsigned int page_sz = 0, page_cnt = 0;
+    if (HAP_query_total_VTCM(&page_sz, &page_cnt) == 0) {
+        ctx->vtcm_total = page_sz * page_cnt;
+    }
+    unsigned int avail_blk = 0, max_pg = 0, num_pg = 0;
+    if (HAP_query_avail_VTCM(&avail_blk, &max_pg, &num_pg) == 0) {
+        ctx->vtcm_avail = avail_blk;
+    }
+
+    uint32_t req_vtcm = (ctx->vtcm_avail >= HEXREX_VTCM_BYTES)
+                            ? HEXREX_VTCM_BYTES
+                            : (ctx->vtcm_avail > 0u ? ctx->vtcm_avail : (4u * 1024u * 1024u));
+
+    compute_res_attr_t attr;
+    if (HAP_compute_res_attr_init(&attr) == 0) {
+        HAP_compute_res_attr_set_serialize(&attr, 0);
+        HAP_compute_res_attr_set_vtcm_param(&attr, req_vtcm, 1);
+        HAP_compute_res_attr_set_hmx_param(&attr, 1);
+        uint32_t cid = HAP_compute_res_acquire(&attr, 1000000u);
+        if (cid != 0u) {
+            void *vptr = HAP_compute_res_attr_get_vtcm_ptr(&attr);
+            if (vptr != NULL) {
+                ctx->vtcm.base = (uint8_t *)vptr;
+                ctx->vtcm.size = req_vtcm;
+                ctx->vtcm.ctx_handle = cid;
+                ctx->vtcm.acquired_via_hap = 1;
+                return 0;
+            }
+            HAP_compute_res_release(cid);
+        }
+    }
+    return HEXREX_ERR_VTCM;
+}
+
+int hexrex_dsp_open(const char *uri, remote_handle64 *h) {
+    (void)uri;
+    hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)calloc(1, sizeof(hexrex_skel_ctx_t));
+    if (!ctx) return AEE_ENOMEMORY;
+
+    qurt_sysenv_max_hthreads_t mhwt;
+    mhwt.max_hthreads = 0;
+    qurt_sysenv_get_max_hw_threads(&mhwt);
+    ctx->max_hw_threads = (uint32_t)mhwt.max_hthreads;
+
+    (void)skel_vote_turbo(ctx);
+    (void)skel_acquire_vtcm(ctx);
+
+    /* Probe HVX+HMX availability then immediately release (locks are per-thread on QuRT) */
+    skel_coproc_guard_t probe_g;
+    if (skel_coproc_acquire(ctx, &probe_g, true) == HEXREX_OK) {
+        ctx->hmx_available = probe_g.hmx_mode;
+        skel_coproc_release(ctx, &probe_g);
+    }
+
+    *h = (remote_handle64)(uintptr_t)ctx;
+    FARF(HIGH, "hexrex_dsp_open: threads=%u vtcm=%u hmx=%d turbo=%d", (unsigned)ctx->max_hw_threads,
+         (unsigned)ctx->vtcm.size, ctx->hmx_available, ctx->turbo_voted);
+    return AEE_SUCCESS;
+}
+
+int hexrex_dsp_close(remote_handle64 h) {
+    hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)(uintptr_t)h;
+    if (!ctx) return AEE_SUCCESS;
+
+    if (ctx->vtcm.acquired_via_hap && ctx->vtcm.ctx_handle != 0u) {
+        HAP_compute_res_release(ctx->vtcm.ctx_handle);
+    }
+    if (ctx->power_ctx) {
+        HAP_power_request_t hmx_req;
+        memset(&hmx_req, 0, sizeof(hmx_req));
+        hmx_req.type = HAP_power_set_HMX;
+        hmx_req.hmx.power_up = FALSE;
+        (void)HAP_power_set(ctx->power_ctx, &hmx_req);
+        HAP_utils_destroy_context(ctx->power_ctx);
+    }
+    free(ctx);
+    return AEE_SUCCESS;
+}
+
+AEEResult hexrex_dsp_query_hw(remote_handle64 h, uint32_t *hw_info_words, int hw_info_wordsLen) {
+    hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)(uintptr_t)h;
+    if (!ctx || !hw_info_words || hw_info_wordsLen < 8) return AEE_EBADPARM;
+
+    hw_info_words[0] = 0x81u;                /* Hexagon v81 */
+    hw_info_words[1] = ctx->max_hw_threads;
+    hw_info_words[2] = 6u;                   /* 6 HVX-128B contexts on v79/v81 */
+    hw_info_words[3] = ctx->vtcm_total ? ctx->vtcm_total : ctx->vtcm.size;
+    hw_info_words[4] = ctx->vtcm.size;
+    hw_info_words[5] = (uint32_t)ctx->hmx_available;
+    hw_info_words[6] = 1u;                   /* Unsigned PD */
+    hw_info_words[7] = (uint32_t)ctx->turbo_voted;
+    return AEE_SUCCESS;
+}
+
+AEEResult hexrex_dsp_probe_hmx_matmul_fp16(remote_handle64 h, const uint16_t *a_fp16, int a_fp16Len,
+                                           const uint16_t *b_fp16, int b_fp16Len, uint32_t m, uint32_t n, uint32_t k,
+                                           uint16_t *c_fp16, int c_fp16Len, uint64_t *elapsed_pcycles) {
+    hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)(uintptr_t)h;
+    if (!ctx || !ctx->vtcm.base || !ctx->hmx_available) return AEE_ERESOURCENOTFOUND;
+    if ((uint64_t)m * k > (uint64_t)a_fp16Len || (uint64_t)k * n > (uint64_t)b_fp16Len ||
+        (uint64_t)m * n > (uint64_t)c_fp16Len)
+        return AEE_EBADPARM;
+
+    skel_coproc_guard_t g;
+    if (skel_coproc_acquire(ctx, &g, true) != HEXREX_OK) return AEE_ERESOURCENOTFOUND;
+
+    uint64_t c0 = qurt_get_core_pcycles();
+    int rc = hexrex_v81_matmul_fp16_hmx(&ctx->vtcm, a_fp16, b_fp16, c_fp16, m, n, k);
+    uint64_t c1 = qurt_get_core_pcycles();
+
+    skel_coproc_release(ctx, &g);
+    if (elapsed_pcycles) *elapsed_pcycles = c1 - c0;
+    return (rc == HEXREX_OK) ? AEE_SUCCESS : AEE_EFAILED;
+}
+
+AEEResult hexrex_dsp_probe_hx4_matmul(remote_handle64 h, const uint16_t *a_fp16, int a_fp16Len, const uint8_t *w_hx4,
+                                      int w_hx4Len, uint32_t m, uint32_t n, uint32_t k, float *c_fp32, int c_fp32Len,
+                                      uint64_t *elapsed_pcycles) {
+    hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)(uintptr_t)h;
+    if (!ctx || !ctx->vtcm.base || !ctx->hmx_available) return AEE_ERESOURCENOTFOUND;
+    const size_t need_w = (size_t)(n >> 5) * (size_t)(k >> 5) * sizeof(hx4_v81_tile_t);
+    if ((uint64_t)m * k > (uint64_t)a_fp16Len || (size_t)w_hx4Len < need_w || (uint64_t)m * n > (uint64_t)c_fp32Len)
+        return AEE_EBADPARM;
+
+    skel_coproc_guard_t g;
+    if (skel_coproc_acquire(ctx, &g, true) != HEXREX_OK) return AEE_ERESOURCENOTFOUND;
+
+    uint64_t c0 = qurt_get_core_pcycles();
+    int rc = hexrex_v81_matmul_hx4_hmx(&ctx->vtcm, a_fp16, (const hx4_v81_tile_t *)w_hx4, c_fp32, m, n, k);
+    uint64_t c1 = qurt_get_core_pcycles();
+
+    skel_coproc_release(ctx, &g);
+    if (elapsed_pcycles) *elapsed_pcycles = c1 - c0;
+    return (rc == HEXREX_OK) ? AEE_SUCCESS : AEE_EFAILED;
+}
+
+static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t *weights_base, uint8_t *acts_base,
+                        hexrex_cpl_t *cpl) {
+    memset(cpl, 0, sizeof(*cpl));
+    cpl->seq = cmd->seq;
+    uint64_t c0 = qurt_get_core_pcycles();
+    int rc = HEXREX_OK;
+
+    switch (cmd->opcode) {
+    case HEXREX_OP_NOP:
+        rc = HEXREX_OK;
+        break;
+    case HEXREX_OP_MATMUL_FP16_HMX:
+        rc = hexrex_v81_matmul_fp16_hmx(&ctx->vtcm, (const uint16_t *)(acts_base + cmd->a_va),
+                                        (const uint16_t *)(weights_base + cmd->b_va),
+                                        (uint16_t *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+        break;
+    case HEXREX_OP_MATMUL_HX4_HMX:
+    case HEXREX_OP_GEMV_HX4_HVX:
+        rc = hexrex_v81_matmul_hx4_hmx(&ctx->vtcm, (const uint16_t *)(acts_base + cmd->a_va),
+                                       (const hx4_v81_tile_t *)(weights_base + cmd->b_va),
+                                       (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
+        break;
+    case HEXREX_OP_RMSNORM_HVX:
+        hexrex_hvx_rmsnorm_f32((float *)(acts_base + cmd->c_va), (const float *)(acts_base + cmd->a_va),
+                               (const float *)(weights_base + cmd->b_va), cmd->k, cmd->fparam0);
+        break;
+    case HEXREX_OP_MOE_VTCM_FUSED:
+        rc = hexrex_v81_moe_vtcm_fused_expert(
+            &ctx->vtcm, (const float *)(acts_base + cmd->a_va), (const hx4_v81_tile_t *)(weights_base + cmd->b_va),
+            (const hx4_v81_tile_t *)(weights_base + cmd->d_va), (const hx4_v81_tile_t *)(weights_base + cmd->e_va),
+            cmd->fparam0, (float *)(acts_base + cmd->c_va), cmd->k, cmd->n);
+        break;
+    case HEXREX_OP_GDN_HMX_CHUNK:
+        rc = hexrex_v81_gdn_hmx_chunk32(
+            &ctx->vtcm, (const uint16_t *)(acts_base + cmd->a_va), (const uint16_t *)(acts_base + cmd->b_va),
+            (const uint16_t *)(acts_base + cmd->d_va), (const float *)(acts_base + cmd->e_va),
+            (const float *)(acts_base + cmd->e_va + 32u * sizeof(float)), (float *)(acts_base + cmd->c_va),
+            (float *)(acts_base + cmd->c_va + 128u * 128u * sizeof(float)));
+        break;
+    default:
+        rc = HEXREX_ERR_UNSUPP;
+        break;
+    }
+
+    cpl->pcycles = qurt_get_core_pcycles() - c0;
+    cpl->vtcm_used = ctx->vtcm.size;
+    cpl->status = rc;
+    return rc;
+}
+
+AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t shm_bytes, int32_t weights_fd,
+                                     uint64_t weights_bytes, int32_t acts_fd, uint64_t acts_bytes) {
+    hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)(uintptr_t)h;
+    if (!ctx || shm_bytes < sizeof(hexrex_ring_shm_t)) return AEE_EBADPARM;
+
+    void *shm_va = NULL, *w_va = NULL, *a_va = NULL;
+    if (HAP_mmap_get(shm_fd, &shm_va, NULL) != 0 || !shm_va) return AEE_ENOMEMORY;
+    if (weights_fd >= 0 && weights_bytes > 0) (void)HAP_mmap_get(weights_fd, &w_va, NULL);
+    if (acts_fd >= 0 && acts_bytes > 0) (void)HAP_mmap_get(acts_fd, &a_va, NULL);
+
+    skel_coproc_guard_t g;
+    int coproc_rc = skel_coproc_acquire(ctx, &g, ctx->hmx_available != 0);
+    if (coproc_rc != HEXREX_OK) {
+        if (a_va) HAP_mmap_put(acts_fd);
+        if (w_va) HAP_mmap_put(weights_fd);
+        HAP_mmap_put(shm_fd);
+        return AEE_ERESOURCENOTFOUND;
+    }
+
+    hexrex_ring_shm_t *shm = (hexrex_ring_shm_t *)shm_va;
+    shm->dsp_arch = 0x81u;
+    shm->vtcm_bytes = ctx->vtcm.size;
+    shm->num_hvx = 6u;
+    shm->has_hmx = (uint32_t)g.hmx_mode;
+    atomic_store_explicit(&shm->dsp_ready, 1u, memory_order_release);
+    qurt_mem_cache_clean((qurt_addr_t)shm, sizeof(*shm), QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+
+    while (atomic_load_explicit(&shm->shutdown, memory_order_acquire) == 0u) {
+        qurt_mem_cache_clean((qurt_addr_t)&shm->sq_tail, HEXREX_CACHELINE, QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+        uint32_t head = atomic_load_explicit(&shm->sq_head, memory_order_relaxed);
+        uint32_t tail = atomic_load_explicit(&shm->sq_tail, memory_order_acquire);
+        if (head == tail) {
+            qurt_mem_cache_clean((qurt_addr_t)&shm->shutdown, HEXREX_CACHELINE, QURT_MEM_CACHE_INVALIDATE,
+                                 QURT_MEM_DCACHE);
+            continue;
+        }
+        /* Invalidate the exact 128B SQ payload slot across non-coherent SMMU before reading! */
+        qurt_mem_cache_clean((qurt_addr_t)&shm->sq[head & HEXREX_RING_MASK], sizeof(hexrex_cmd_t),
+                             QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+        hexrex_cmd_t cmd;
+        if (!hexrex_ring_sq_pop(shm, &cmd)) continue;
+        if (cmd.opcode == HEXREX_OP_SHUTDOWN) break;
+
+        /* Invalidate activation input slice across SMMU L2 boundary */
+        if (a_va && acts_bytes > 0) {
+            qurt_mem_cache_clean((qurt_addr_t)a_va, (qurt_size_t)acts_bytes, QURT_MEM_CACHE_INVALIDATE,
+                                 QURT_MEM_DCACHE);
+        }
+        hexrex_cpl_t cpl;
+        dispatch_cmd(ctx, &cmd, (uint8_t *)w_va, (uint8_t *)a_va, &cpl);
+        if (a_va && acts_bytes > 0) {
+            qurt_mem_cache_clean((qurt_addr_t)a_va, (qurt_size_t)acts_bytes, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+        }
+        while (!hexrex_ring_cq_push(shm, &cpl)) {
+            qurt_mem_cache_clean((qurt_addr_t)&shm->cq_head, HEXREX_CACHELINE, QURT_MEM_CACHE_INVALIDATE,
+                                 QURT_MEM_DCACHE);
+            qurt_mem_cache_clean((qurt_addr_t)&shm->shutdown, HEXREX_CACHELINE, QURT_MEM_CACHE_INVALIDATE,
+                                 QURT_MEM_DCACHE);
+            if (atomic_load_explicit(&shm->shutdown, memory_order_acquire) != 0u) break;
+        }
+        qurt_mem_cache_clean((qurt_addr_t)shm, sizeof(*shm), QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+    }
+
+    skel_coproc_release(ctx, &g);
+    if (a_va) HAP_mmap_put(acts_fd);
+    if (w_va) HAP_mmap_put(weights_fd);
+    HAP_mmap_put(shm_fd);
+    return AEE_SUCCESS;
+}
+
+AEEResult hexrex_dsp_exec_batch(remote_handle64 h, const uint8_t *cmd_bytes, int cmd_bytesLen, int32_t weights_fd,
+                                int32_t acts_fd, uint8_t *cpl_bytes, int cpl_bytesLen) {
+    hexrex_skel_ctx_t *ctx = (hexrex_skel_ctx_t *)(uintptr_t)h;
+    if (!ctx || !cmd_bytes || !cpl_bytes || cmd_bytesLen < (int)sizeof(hexrex_cmd_t) ||
+        cpl_bytesLen < (int)sizeof(hexrex_cpl_t)) {
+        return AEE_EBADPARM;
+    }
+    const uint32_t n_cmds = (uint32_t)cmd_bytesLen / (uint32_t)sizeof(hexrex_cmd_t);
+    if ((uint64_t)n_cmds * (uint64_t)sizeof(hexrex_cpl_t) > (uint64_t)cpl_bytesLen) {
+        return AEE_EBADPARM;
+    }
+
+    void *w_va = NULL, *a_va = NULL;
+    if (weights_fd >= 0) (void)HAP_mmap_get(weights_fd, &w_va, NULL);
+    if (acts_fd >= 0) (void)HAP_mmap_get(acts_fd, &a_va, NULL);
+
+    skel_coproc_guard_t g;
+    if (skel_coproc_acquire(ctx, &g, ctx->hmx_available != 0) != HEXREX_OK) {
+        if (a_va) HAP_mmap_put(acts_fd);
+        if (w_va) HAP_mmap_put(weights_fd);
+        return AEE_ERESOURCENOTFOUND;
+    }
+
+    const hexrex_cmd_t *cmds = (const hexrex_cmd_t *)cmd_bytes;
+    hexrex_cpl_t *cpls = (hexrex_cpl_t *)cpl_bytes;
+
+    for (uint32_t i = 0; i < n_cmds; ++i) {
+        dispatch_cmd(ctx, &cmds[i], (uint8_t *)w_va, (uint8_t *)a_va, &cpls[i]);
+    }
+    skel_coproc_release(ctx, &g);
+    if (a_va) HAP_mmap_put(acts_fd);
+    if (w_va) HAP_mmap_put(weights_fd);
+    return AEE_SUCCESS;
+}

@@ -1,0 +1,27 @@
+---
+# HEXREX — Modern Bare-Metal C11 Formatting Standard (LLVM clang-format 18)
+# Optimized for SIMD (AVX-512 / ARM64 NEON / Hexagon HVX-128B & HMX) readability.
+Language: Cpp
+BasedOnStyle: LLVM
+Standard: Latest
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 120
+PointerAlignment: Right
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Empty
+SortIncludes: Never
+ReflowComments: false
+AlignConsecutiveMacros: AcrossEmptyLines
+AlignTrailingComments:
+  Kind: Leave
+AlignEscapedNewlines: Left
+BinPackArguments: true
+BinPackParameters: true
+SpaceBeforeParens: ControlStatements
+IndentPPDirectives: None
+...

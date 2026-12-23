@@ -1,0 +1,199 @@
+/*
+ * hexrex_qwen4.h — Specialized Bare-Metal Qwen4-35B-A3B (+ 20B Engram) Inference Engine
+ *
+ * Designed specifically for Samsung Galaxy Z Fold8 Ultra (12 GB RAM, 6 GB RAM ceiling,
+ * Hexagon v81 8 MiB VTCM + HMX + HVX, UFS 4.0):
+ *   - 4-Stream Manifold Hyper-Connections (mHC) with Sinkhorn-Knopp doubly-stochastic mixing
+ *   - Dedicated Gated DeltaNet (linear_attention) with causal Conv-4, exponential decay,
+ *     gated RMSNorm, and HMX chunkwise C=32 DSP offload path
+ *   - Grouped-Query Full Attention with partial RoPE and QK RMSNorm
+ *   - 256-Expert Top-8 Sparse MoE + Gated Shared Expert:
+ *       * VTCM-fused expert execution (w1/w3/w2 inside 8 MiB VTCM, 0 LPDDR intermediates)
+ *       * Cold routed experts streamed on-demand via bounded-RAM UFS LRU cache (hexrex_ufs.h)
+ *   - 20B Engram 3-gram conditional memory streamed directly from UFS (.hxen, 0 RAM pinned)
+ */
+#ifndef HEXREX_QWEN4_H
+#define HEXREX_QWEN4_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "hexrex_types.h"
+#include "hexrex_hxr.h"
+#include "hexrex_ufs.h"
+#include "hexrex_fastrpc.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define QWEN4_MAX_LAYERS     48u
+#define QWEN4_MAX_HC_STREAMS 4u
+#define QWEN4_MAX_TOP_K      8u
+
+typedef struct {
+    uint8_t type; /* 0 = Gated DeltaNet (linear_attention), 1 = Full GQA Attention */
+
+    /* Manifold Hyper-Connections (mHC) static mixing parameters:
+     *   h_pre[S], h_post[S], h_res[S*S] (Sinkhorn-normalized at load/step) for op & moe */
+    const float *mhc_op_pre;     /* [S] F32 */
+    const float *mhc_op_post;    /* [S] F32 */
+    const float *mhc_op_res;     /* [S*S] F32 */
+    const float *mhc_moe_pre;    /* [S] F32 */
+    const float *mhc_moe_post;   /* [S] F32 */
+    const float *mhc_moe_res;    /* [S*S] F32 */
+
+    const float *input_norm;     /* [H] F32 */
+    const float *post_attn_norm; /* [H] F32 */
+
+    /* ---- Type 0: Gated DeltaNet weights ---- */
+    hxr_tensor_t gdn_in_qkv;     /* [key_dim*2 + val_dim, H] */
+    hxr_tensor_t gdn_in_z;       /* [val_dim, H] (output gate) */
+    hxr_tensor_t gdn_in_ba;      /* [val_heads*2, H] (beta & alpha decay projections) */
+    const float *gdn_conv_w;     /* [key_dim*2 + val_dim, conv_k] F32 */
+    const float *gdn_a_log;      /* [val_heads] F32 */
+    const float *gdn_dt_bias;    /* [val_heads] F32 */
+    const float *gdn_out_norm;   /* [head_dim] F32 */
+    hxr_tensor_t gdn_out_proj;   /* [H, val_dim] */
+
+    /* ---- Type 1: Full GQA Attention weights ---- */
+    hxr_tensor_t attn_q_proj;    /* [num_heads * attn_head_dim, H] */
+    hxr_tensor_t attn_k_proj;    /* [num_kv_heads * attn_head_dim, H] */
+    hxr_tensor_t attn_v_proj;    /* [num_kv_heads * attn_head_dim, H] */
+    hxr_tensor_t attn_o_proj;    /* [H, num_heads * attn_head_dim] */
+    const float *attn_q_norm;    /* [attn_head_dim] F32 */
+    const float *attn_k_norm;    /* [attn_head_dim] F32 */
+
+    /* ---- MoE Router + Shared Expert + UFS-Streamed Routed Experts ---- */
+    hxr_tensor_t router_w;       /* [num_experts, H] */
+    hxr_tensor_t shared_w1;      /* [moe_inter, H] */
+    hxr_tensor_t shared_w3;      /* [moe_inter, H] */
+    hxr_tensor_t shared_w2;      /* [H, moe_inter] */
+    const float *shared_gate_w;  /* [H] F32 */
+
+    /* Contiguous slab descriptor for all `num_experts` routed experts on UFS/disk:
+     * Slab e lives at `experts_desc->offset + e * expert_slab_bytes` containing:
+     *   [w1 (moe_inter x H) | w3 (moe_inter x H) | w2 (H x moe_inter)]
+     * in either HX4_V81 or F32 format. */
+    const hxr_tensor_desc_t *experts_desc;
+    const uint8_t *experts_mmap; /* NULL when streaming from UFS! */
+
+    /* Optional Engram injection gate weights at this layer */
+    bool has_engram;
+    hxr_tensor_t engram_k_proj;  /* [H, H] */
+    hxr_tensor_t engram_v_proj;  /* [H, H] */
+    const float *engram_k_norm;  /* [H] F32 */
+    const float *engram_h_norm;  /* [H] F32 */
+} qwen4_layer_w_t;
+
+typedef struct {
+    hxr_file_t hxr;
+    hexrex_dsp_session_t *dsp;
+    bool ufs_streaming;
+
+    /* Dimensions read from .hxr header (supports full 35B-A3B and scaled parity fixtures) */
+    uint32_t vocab_size;
+    uint32_t hidden_size;
+    uint32_t num_layers;
+    uint32_t hc_count;
+    uint32_t gdn_key_heads;
+    uint32_t gdn_val_heads;
+    uint32_t gdn_head_dim;
+    uint32_t gdn_conv_k;
+    uint32_t attn_heads;
+    uint32_t attn_kv_heads;
+    uint32_t attn_head_dim;
+    uint32_t num_experts;
+    uint32_t experts_per_tok;
+    uint32_t moe_inter;
+    float norm_eps;
+    float rope_theta;
+    float partial_rotary;
+
+    /* Per-expert slab geometry */
+    uint32_t expert_dtype;       /* HXR_DTYPE_HX4_V81 or HXR_DTYPE_F32 */
+    size_t expert_w1_bytes;
+    size_t expert_w3_bytes;
+    size_t expert_w2_bytes;
+    size_t expert_slab_bytes;
+
+    /* Resident dense weights (allocated only for non-expert dense tensors when UFS-streaming!) */
+    uint8_t **dense_allocs;
+    uint32_t num_dense_allocs;
+
+    hxr_tensor_t embed_tokens;
+    hxr_tensor_t lm_head;
+    const float *final_norm;
+    qwen4_layer_w_t layers[QWEN4_MAX_LAYERS];
+
+    /* Bounded-RAM UFS LRU cache for routed MoE experts */
+    hexrex_ufs_cache_t expert_cache;
+    bool has_expert_cache;
+
+    /* Direct UFS 4-bit Engram 3-gram table (0 bytes pinned in RAM!) */
+    hexrex_engram_ufs_t engram_ufs;
+    bool has_engram_ufs;
+
+    float *inv_freq; /* [attn_head_dim / 2] */
+} qwen4_model_t;
+
+typedef struct {
+    uint32_t max_seq;
+    uint32_t cur_pos;
+    int32_t prev_tok[2]; /* Rolling trigram history (t_{i-2}, t_{i-1}) for Engram 3-gram lookup */
+
+    /* Recurrent state for Gated DeltaNet layers:
+     *   - gdn_S[l]: [gdn_val_heads, gdn_head_dim, gdn_head_dim] FP32
+     *   - gdn_conv[l]: [gdn_conv_k - 1, qkv_dim] FP32 */
+    float *gdn_S[QWEN4_MAX_LAYERS];
+    float *gdn_conv[QWEN4_MAX_LAYERS];
+
+    /* KV cache for Full Attention layers: [max_seq, attn_kv_heads * attn_head_dim] FP32 */
+    float *k_cache[QWEN4_MAX_LAYERS];
+    float *v_cache[QWEN4_MAX_LAYERS];
+
+    /* Reusable scratch buffers (zero per-step mallocs!) */
+    float *buf_streams;     /* [hc_count, H] */
+    float *buf_streams_tmp; /* [hc_count, H] */
+    float *buf_u;           /* [H] */
+    float *buf_norm;        /* [H] */
+    float *buf_y;           /* [H] */
+    float *buf_qkv;         /* [max(gdn_qkv, attn_q+2*kv)] */
+    float *buf_z;           /* [val_dim] */
+    float *buf_ba;          /* [val_heads * 2] */
+    float *buf_gdn_out;     /* [val_dim] */
+    float *buf_router;      /* [num_experts] */
+    float *buf_moe_acc;     /* [H] */
+    float *buf_moe_h1;      /* [moe_inter] */
+    float *buf_moe_h3;      /* [moe_inter] */
+    float *buf_moe_out;     /* [H] */
+    float *buf_engram_raw;  /* [H] */
+    float *buf_engram_k;    /* [H] */
+    float *buf_engram_v;    /* [H] */
+    uint8_t *buf_expert_slab; /* [expert_slab_bytes] — mirrors VTCM staging slot! */
+
+    /* Live MoE / UFS telemetry */
+    uint64_t experts_executed;
+    uint64_t engram_lookups;
+} qwen4_state_t;
+
+int qwen4_model_load(qwen4_model_t *m, const char *hxr_path, const char *engram_hxen_path, /* Optional (NULL if none) */
+                     size_t expert_ram_budget, /* Strict RAM cap for UFS expert LRU cache */
+                     bool ufs_streaming, /* true: never mmap experts, stream via pread+fadvise */
+                     hexrex_dsp_session_t *dsp);
+void qwen4_model_free(qwen4_model_t *m);
+
+int qwen4_state_alloc(qwen4_state_t *st, const qwen4_model_t *m, uint32_t max_seq);
+void qwen4_state_reset(qwen4_state_t *st, const qwen4_model_t *m);
+void qwen4_state_free(qwen4_state_t *st);
+
+/* Forward a sequence of `M` tokens (Prefill or Decode M=1), updating Gated DeltaNet
+ * recurrent states, Full Attention KV caches, and Engram trigram history.
+ * Writes last-token logits into `out_logits[vocab_size]` if non-NULL. */
+int qwen4_forward_seq(qwen4_model_t *m, qwen4_state_t *st, const int32_t *tokens, uint32_t M, float *out_logits);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HEXREX_QWEN4_H */

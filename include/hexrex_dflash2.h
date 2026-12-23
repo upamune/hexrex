@@ -1,0 +1,165 @@
+/*
+ * hexrex_dflash2.h — Specialized Bare-Metal DFlash2 Speculative Decoding Engine
+ *
+ * Target Drafter: LiquidAI/LFM3-1.7B-DFlash2 (5 layers, block_size=16, rank-256 selector)
+ * Target Model:   LiquidAI/LFM3-1.7B (shares embed_tokens / lm_head at runtime)
+ *
+ * Exact architecture verified against native DFlash2 checkpoint & reference kernels:
+ *   - Context encoder: concat 5 target tap residuals [2, 6, 10, 18, 22] -> fc [2048, 10240]
+ *     -> hidden_norm -> per-layer K (k_layernorm + interleaved RoPE) & V into drafter KV cache
+ *   - Block-16 bidirectional 5-layer transformer with block-local 2-tap dynamic conv
+ *     (conv_group_size=16, NG=128) wrapping both attention and SwiGLU MLP sublayers
+ *   - Shared target tied lm_head -> top-16 candidate selector + rank-256 predecessor/successor
+ *     transition lattice -> best-first draft tree (configurable 1..63 nodes; 33 default for Fold8 Ultra)
+ *   - Exact greedy tree verification against LFM3-1.7B via lfm3_forward_tree() + O(1) path commit
+ */
+#ifndef HEXREX_DFLASH2_H
+#define HEXREX_DFLASH2_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "hexrex_types.h"
+#include "hexrex_hxr.h"
+#include "hexrex_lfm3.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DF2_NUM_LAYERS     5u
+#define DF2_HIDDEN         2048u
+#define DF2_INTER          6144u
+#define DF2_HEADS          16u
+#define DF2_KV_HEADS       4u
+#define DF2_HEAD_DIM       128u
+#define DF2_BLOCK          16u
+#define DF2_MASK_TOKEN     124893
+#define DF2_CONV_GROUP     16u
+#define DF2_CONV_NG        (DF2_HIDDEN / DF2_CONV_GROUP) /* 128 */
+#define DF2_SEL_RANK       256u
+#define DF2_SEL_TOPK       16u
+#define DF2_MAX_TREE_NODES 63u
+
+typedef struct {
+    const float *input_layernorm;         /* [2048] F32 */
+    const float *post_attention_layernorm;/* [2048] F32 */
+
+    /* Attention block-local 2-tap dynamic conv */
+    const float *attn_conv_base;          /* [2, 2, 2048] F32 */
+    hxr_tensor_t attn_conv_proj;          /* [512, 2048] */
+
+    /* Bidirectional GQA attention (no gate, no sandwich norm) */
+    hxr_tensor_t q_proj;                  /* [2048, 2048] */
+    hxr_tensor_t k_proj;                  /* [512, 2048] */
+    hxr_tensor_t v_proj;                  /* [512, 2048] */
+    hxr_tensor_t out_proj;                /* [2048, 2048] */
+    const float *q_layernorm;             /* [128] F32 */
+    const float *k_layernorm;             /* [128] F32 */
+
+    /* MLP block-local 2-tap dynamic conv */
+    const float *mlp_conv_base;           /* [2, 2, 2048] F32 */
+    hxr_tensor_t mlp_conv_proj;           /* [512, 2048] */
+
+    /* SwiGLU MLP */
+    hxr_tensor_t w1;                      /* [6144, 2048] */
+    hxr_tensor_t w2;                      /* [2048, 6144] */
+    hxr_tensor_t w3;                      /* [6144, 2048] */
+} dflash2_layer_w_t;
+
+typedef struct {
+    hxr_file_t hxr;
+    hexrex_dsp_session_t *dsp;
+
+    /* Context projection from 5 target tap layers */
+    hxr_tensor_t fc;             /* [2048, 10240] */
+    const float *hidden_norm;    /* [2048] F32 */
+    const float *final_norm;     /* [2048] F32 */
+
+    /* Rank-256 candidate selector */
+    hxr_tensor_t sel_hidden_proj;/* [256, 2048] */
+    hxr_tensor_t sel_pred_cb;    /* [128000, 256] */
+    hxr_tensor_t sel_succ_cb;    /* [128000, 256] */
+
+    dflash2_layer_w_t layers[DF2_NUM_LAYERS];
+
+    /* Precomputed interleaved RoPE frequencies [64] */
+    float inv_freq[DF2_HEAD_DIM / 2];
+} dflash2_model_t;
+
+/* Best-first draft tree structure (row 0 = root anchor, rows 1..num_nodes = drafted nodes) */
+typedef struct {
+    uint32_t num_rows;                           /* num_nodes + 1 (<= 64) */
+    int32_t tokens[DF2_MAX_TREE_NODES + 1];
+    uint32_t pos_ids[DF2_MAX_TREE_NODES + 1];
+    int32_t parent_idx[DF2_MAX_TREE_NODES + 1];
+    uint32_t depth[DF2_MAX_TREE_NODES + 1];
+} dflash2_tree_t;
+
+typedef struct {
+    uint32_t max_seq;
+    uint32_t ctx_len; /* Committed context positions in drafter KV cache (matches target cur_pos) */
+
+    /* Per-layer KV cache: [max_seq + DF2_BLOCK, 4 * 128] FP16 */
+    uint16_t *k_cache[DF2_NUM_LAYERS];
+    uint16_t *v_cache[DF2_NUM_LAYERS];
+
+    /* Scratch buffers for context projection & block-16 forward */
+    float *buf_ctx_y;     /* [64, 2048] */
+    float *buf_ctx_x;     /* [64, 2048] */
+    float *buf_ctx_k;     /* [64, 512] */
+    float *buf_ctx_v;     /* [64, 512] */
+    float *buf_tap_pack;  /* [64, 5 * 2048] */
+
+    float *buf_h;         /* [16, 2048] */
+    float *buf_x;         /* [16, 2048] */
+    float *buf_xc;        /* [16, 2048] */
+    float *buf_kc;        /* [16, 512] */
+    float *buf_q;         /* [16, 2048] */
+    float *buf_k;         /* [16, 512] */
+    float *buf_v;         /* [16, 512] */
+    float *buf_o;         /* [16, 2048] */
+    float *buf_ff1;       /* [16, 6144] */
+    float *buf_ff3;       /* [16, 6144] */
+    float *buf_dlogits;   /* [15, 128000] (block rows 1..15) */
+    float *buf_hp;        /* [15, 256]    (block rows 1..15) */
+    float *buf_vlogits;   /* [64, 128000] (target verify tree logits) */
+} dflash2_state_t;
+
+int dflash2_model_load(dflash2_model_t *dm, const char *hxr_path, hexrex_dsp_session_t *dsp);
+void dflash2_model_free(dflash2_model_t *dm);
+
+int dflash2_state_alloc(dflash2_state_t *ds, uint32_t max_seq);
+void dflash2_state_reset(dflash2_state_t *ds);
+void dflash2_state_free(dflash2_state_t *ds);
+
+/* Append `n` committed target tap hidden vectors [n, 5*2048] into drafter KV cache at `ds->ctx_len` */
+int dflash2_append_context(const dflash2_model_t *dm, dflash2_state_t *ds, const float *tap_hidden_n, uint32_t n);
+
+/* Prefill prompt on target LFM3-1.7B while streaming tap hidden states into DFlash2 KV cache.
+ * Writes last-token target logits into `out_last_logits[128000]`. */
+int dflash2_prefill_and_prime(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
+                              const int32_t *prompt_ids, uint32_t n_prompt, float *out_last_logits);
+
+/* Build best-first draft tree of `num_nodes` drafted nodes (plus root anchor = num_nodes + 1 rows)
+ * from precomputed transition lattice lpo[15][16][16] and candidate IDs cand[16][16].
+ * Exposed publicly for unit testing. */
+void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
+                                     const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                                     const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK],
+                                     dflash2_tree_t *out_tree);
+
+/* Execute one full DFlash2 speculative cycle:
+ *   1. Draft block-16 on DFlash2 + rank-256 selector + best-first tree (`tree_nodes` draft nodes)
+ *   2. Single-pass tree verification on target LFM3-1.7B (`lfm3_forward_tree`)
+ *   3. Exact greedy acceptance walk -> `out_tokens[0..*out_num_tokens-1]` (accepted + 1 bonus token)
+ *   4. Commit accepted path to BOTH target Conv-7/KV caches AND drafter context KV cache!
+ * Guaranteed mathematically identical to greedy target-only decoding! */
+int dflash2_step_greedy(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
+                        int32_t anchor_tok, uint32_t tree_nodes, int32_t *out_tokens, uint32_t *out_num_tokens);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HEXREX_DFLASH2_H */

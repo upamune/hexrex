@@ -1,0 +1,12 @@
+build/
+*.o
+*.so
+*.elf
+*.hxr
+*.hxen
+*.bin
+*.log
+__pycache__/
+*.pyc
+.hypothesis/
+.DS_Store
