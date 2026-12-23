@@ -935,12 +935,48 @@ static int df2_expand_code(const df2_code_block_t *block, uint32_t depth, int32_
     return HEXREX_OK;
 }
 
+/* A removed branch can have younger siblings anywhere in best-first
+ * order. Parents precede their children, so one pass can drop descendants
+ * and remap the retained rows. Bit zero always belongs to the anchor. */
+_Static_assert(DF2_MAX_TREE_NODES < 64u, "tree filter fits in a 64-bit mask");
+static void df2_filter_tree(dflash2_tree_t *tree, uint32_t budget, uint64_t drop) {
+    uint32_t count = 1u;
+    int32_t remap[DF2_MAX_TREE_NODES + 1u] = {0};
+    for (uint32_t r = 1u; r < tree->num_rows; ++r) {
+        int32_t parent = remap[tree->parent_idx[r]];
+        if (parent < 0 || tree->depth[r] >= budget || (drop & (UINT64_C(1) << r))) {
+            remap[r] = -1;
+            continue;
+        }
+        remap[r] = (int32_t)count;
+        tree->tokens[count] = tree->tokens[r];
+        tree->depth[count] = tree->depth[r];
+        tree->pos_ids[count] = tree->pos_ids[r];
+        tree->parent_idx[count] = parent;
+        ++count;
+    }
+    tree->num_rows = count;
+}
+
+/* On the wide path, several low-ranked tokens can consume much of the
+ * verification budget after transition scoring. Keep high-probability
+ * paths and allow more rank combinations for frequent C token pairs. */
+static bool df2_drop_code_path(int32_t prev, int32_t tok, float rank_product, float logp) {
+    const float rank_limit = 36.f;
+    const float keep_logp = -2.77258872f; /* log(1/16) */
+    if (rank_product <= rank_limit || logp >= keep_logp) return false;
+    float bonus = 0.f;
+    df2_pair_bonus(prev, &tok, 1u, &bonus);
+    return rank_product > rank_limit * (1.f + 8.f * bonus * bonus);
+}
+
 static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
                       const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                       const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree,
                       bool adaptive, bool code_prior, const df2_code_block_t *block) {
     if (num_nodes < 1u) num_nodes = 1u;
     if (num_nodes > DF2_MAX_TREE_NODES) num_nodes = DF2_MAX_TREE_NODES;
+    if (block && num_nodes > DF2_CODE_NODES) num_nodes = DF2_CODE_NODES;
     out_tree->num_rows = num_nodes + 1u;
     out_tree->tokens[0] = anchor_tok;
     out_tree->pos_ids[0] = anchor_pos;
@@ -953,6 +989,10 @@ static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_node
     const float marginal = block ? 0.45f : code_prior ? 0.85f : 1.0f;
     float frontier[DF2_MAX_TREE_NODES * DF2_CODE_WIDTH];
     float path = 0.0f, expected = 1.0f;
+    /* One-based ranks in the raw draft logits, before the transition
+     * and pair prior. At most 24^15, within the FP32 exponent range. */
+    float rank_product[DF2_CODE_NODES + 1u] = {1.f};
+    uint64_t drop = 0;
     uint32_t prev_col = 0u;
     for (uint32_t n = 0; n < num_nodes; ++n) {
         uint32_t depth = out_tree->depth[n];
@@ -996,7 +1036,14 @@ static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_node
         out_tree->depth[n + 1u] = dep;
         out_tree->pos_ids[n + 1u] = anchor_pos + dep;
         out_tree->tokens[n + 1u] = block ? block->ids[dep - 1u][prev_col] : cand[dep][prev_col];
+        if (block) {
+            rank_product[n + 1u] = rank_product[parent] * (float)(prev_col + 1u);
+            if (df2_drop_code_path(out_tree->tokens[parent], out_tree->tokens[n + 1u], rank_product[n + 1u], path))
+                drop |= UINT64_C(1) << (n + 1u);
+        }
     }
+    /* Removing branches earlier would let lower-scoring paths refill the tree. */
+    if (drop) df2_filter_tree(out_tree, DF2_BLOCK, drop);
     return HEXREX_OK;
 }
 
@@ -1506,7 +1553,6 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
                 block.ids[k][r] = (int32_t)vocab->ids[id];
             }
         }
-        if (tree_nodes > DF2_CODE_NODES) tree_nodes = DF2_CODE_NODES;
         int rc = build_tree(anchor_tok, c, tree_nodes, NULL, NULL, out_tree, true, true, &block);
         if (rc != HEXREX_OK) return rc;
         ds->last_tree_nodes = out_tree->num_rows - 1u;
@@ -1588,18 +1634,7 @@ void dflash2_limit_tree(dflash2_tree_t *tree, uint32_t budget) {
         tree->num_rows = 0u;
         return;
     }
-    uint32_t count = 1u;
-    int32_t remap[DF2_MAX_TREE_NODES + 1u] = {0};
-    for (uint32_t r = 1u; r < tree->num_rows; ++r) {
-        if (tree->depth[r] >= budget) continue;
-        remap[r] = (int32_t)count;
-        tree->tokens[count] = tree->tokens[r];
-        tree->depth[count] = tree->depth[r];
-        tree->pos_ids[count] = tree->pos_ids[r];
-        tree->parent_idx[count] = remap[tree->parent_idx[r]];
-        ++count;
-    }
-    tree->num_rows = count;
+    df2_filter_tree(tree, budget, 0u);
 }
 
 bool dflash2_build_opening_tree(const dflash2_state_t *ds, int32_t anchor_tok, uint32_t max_nodes,
