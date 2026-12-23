@@ -82,11 +82,10 @@ static int check_long_dot(hexrex_dsp_session_t *sess, uint32_t k) {
     return ok;
 }
 
-/* Exercise the inference ring with multiple full DMA panels, a final 32-column
- * panel and two rows in the second HMX tile. One-hot inputs make every
- * expected value exactly representable, including the last column. */
-static int check_panels(hexrex_dsp_session_t *sess, uint32_t k, uint32_t n, bool hx4) {
-    const uint32_t m = 34u;
+/* One-hot inputs make every expected value exactly representable,
+ * including the last column of a partially populated DMA panel. */
+static int check_panels(hexrex_dsp_session_t *sess, uint32_t m, uint32_t k, uint32_t n, bool hx4) {
+    if (m < 2u) return 0;
     const size_t wb = hx4 ? (size_t)(k / 32u) * (n / 32u) * sizeof(hx4_v81_tile_t) : (size_t)k * n * sizeof(uint16_t);
     const size_t ab = (size_t)m * (k + n) * sizeof(float);
     int wfd = -1, afd = -1;
@@ -525,11 +524,17 @@ int main(int argc, char **argv) {
     ok &= check_long_dot(sess, 2048u);
     ok &= check_long_dot(sess, 7680u);
     if (hw.dsp_arch == 0x81u && hw.hmx_available) {
-        ok &= check_panels(sess, 2048u, 1056u, true);
-        ok &= check_panels(sess, 7680u, 288u, true);
-        ok &= check_panels(sess, 6144u, 160u, true);
-        ok &= check_panels(sess, 10240u, 96u, true);
-        ok &= check_panels(sess, 2048u, 352u, false);
+        /* One partial panel, a partial sixth prefetch, a seventh panel
+         * submitted after startup, then two wraps with a partial tail. */
+        ok &= check_panels(sess, 2u, 2048u, 32u, true);
+        ok &= check_panels(sess, 12u, 2048u, 352u, true);
+        ok &= check_panels(sess, 17u, 2048u, 416u, true);
+        ok &= check_panels(sess, 32u, 2048u, 1056u, true);
+        ok &= check_panels(sess, 34u, 2048u, 1056u, true);
+        ok &= check_panels(sess, 34u, 7680u, 288u, true);
+        ok &= check_panels(sess, 34u, 6144u, 160u, true);
+        ok &= check_panels(sess, 34u, 10240u, 96u, true);
+        ok &= check_panels(sess, 34u, 2048u, 352u, false);
         ok &= check_ffn(sess, 6144u);
         ok &= check_ffn(sess, 7680u);
         ok &= check_commit(sess);

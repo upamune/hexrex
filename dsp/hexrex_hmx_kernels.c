@@ -161,8 +161,8 @@ static void dsp_pack_f16_wgt_worker(uint32_t kt0, uint32_t kt1, void *arg) {
                                     j->k_stride);
 }
 
-/* Normal projections use one weight slot per panel. OUT holds one FP16
- * result followed by three HX4 panels or two FP16 panels. LM reduction uses the MOE region.
+/* Normal projections use at most one weight slot per panel. OUT holds
+ * one FP16 result followed by the DMA queue. LM reduction uses MOE.
  * A worker owns complete pairs of HX4 tiles (128-byte aligned) or complete
  * 32x2048 FP16 blocks, since each transpose reads all 32 input rows. */
 #define FOLD8_FP16_BLOCK (32u * 2048u * sizeof(uint16_t))
@@ -172,7 +172,20 @@ _Static_assert(2048u + 2u * FOLD8_FP16_GROUP * FOLD8_FP16_BLOCK <= VTCM_SIZE_OUT
 _Static_assert(2048u + 3u * (VTCM_SIZE_WGT_SLOT / 2048u) * HX4_TILE_BYTES <= VTCM_SIZE_OUT, "HX4 staging");
 _Static_assert(64u * 10240u * sizeof(uint16_t) <= VTCM_SIZE_ACT, "two activation tiles");
 
-/* Keep up to two read-only DMA transfers in flight per HVX worker.
+/* Short 2048-wide projections can start HMX after two output tiles.
+ * Queue six 72 KiB panels across the workers to keep DMA busy. The
+ * seventh slot still belongs to the panel currently being unpacked. */
+#define FOLD8_SHORT_TILES 2u
+#define FOLD8_SHORT_DEPTH 7u
+_Static_assert(2048u + FOLD8_SHORT_DEPTH * FOLD8_SHORT_TILES * 64u * HX4_TILE_BYTES <= VTCM_SIZE_OUT,
+               "short HX4 staging");
+_Static_assert(FOLD8_SHORT_TILES * 64u * 2048u <= VTCM_SIZE_WGT_SLOT, "short HX4 panel");
+_Static_assert(6144u / 32u >= (FOLD8_SHORT_DEPTH - 1u) * FOLD8_SHORT_TILES,
+               "initial DMA submissions stay in the gate projection");
+_Static_assert((6144u / 32u) % FOLD8_SHORT_TILES == 0u && (7680u / 32u) % FOLD8_SHORT_TILES == 0u,
+               "no panel may cross the gate/up boundary");
+
+/* Each worker maintains its own queue of read-only DMA transfers.
  * Reuse a descriptor only after the corresponding packed panel has
  * been consumed. The expanded weight banks still alternate separately. */
 typedef struct __attribute__((aligned(128))) {
@@ -224,7 +237,7 @@ typedef struct {
     _Atomic uint32_t done[HEXREX_DSP_MAX_WORKERS];
 } fold8_product_job_t;
 
-/* Each FFN projection has a whole number of eight-tile panels. The
+/* Each FFN projection has a whole number of panels. The
  * gate and up projections share the same input and DMA pipeline. */
 #define FOLD8_FFN_INPUT (1024u * 1024u)
 _Static_assert(2u * 32u * 7680u * sizeof(uint16_t) <= VTCM_SIZE_MOE, "FFN gate and up");
@@ -273,6 +286,10 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
     uint32_t tile_bytes = kt * 2048u;
     uint32_t group = hx4 ? VTCM_SIZE_WGT_SLOT / tile_bytes : FOLD8_FP16_GROUP;
     const int lm = !ffn && j->lm_head && hx4 && kt == 64u;
+    /* The long LM projection sustains throughput with wider panels.
+     * Keep its layout and the two-tile prefill path unchanged. */
+    const int small = hx4 && kt == 64u && !lm && rows <= 32u;
+    if (small) group = FOLD8_SHORT_TILES;
     if (lm) group = LM_BANK_TILES;
     uint32_t split = j->width / 32u;
     uint32_t tiles = ffn ? 2u * split : split;
@@ -295,10 +312,10 @@ static inline __attribute__((always_inline)) void fold8_run_impl(uint32_t lane, 
      * truncate each worker's own stripe to the remaining units. */
     const uint32_t lo = group * units * id / lanes;
     const uint32_t limit = group * units * (id + 1u) / lanes;
-    const uint32_t depth = hx4 ? 3u : 2u;
+    const uint32_t depth = small ? FOLD8_SHORT_DEPTH : hx4 ? 3u : 2u;
     const uint32_t lead = depth - 1u;
     uint8_t *stage = tile + 2048u;
-    fold8_dma_slot_t slots[3];
+    fold8_dma_slot_t slots[FOLD8_SHORT_DEPTH];
     uint32_t read = 0u, tail = 0u;
     const int active = worker && lo < tiles * units;
     int staged = active;
