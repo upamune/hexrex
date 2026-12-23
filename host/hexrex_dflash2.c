@@ -21,6 +21,7 @@
 #endif
 
 #include "../include/hexrex_dflash2.h"
+#include "../include/hexrex_code_pairs.h"
 
 static inline uint64_t df2_align128(uint64_t v) {
     return (v + 127ull) & ~127ull;
@@ -345,14 +346,19 @@ static void df2_prepare_opening(dflash2_state_t *ds, const int32_t *prompt, uint
         {55645, 2083, 1094, 310, 4528}, /* Implement -> We need to implement */
     };
     ds->opening_len = 0u;
+    ds->code_prior = false;
     if (!ds->adaptive_tree || !prompt || n < 13u || memcmp(prompt, head, sizeof(head)) != 0 ||
         memcmp(prompt + n - 5u, tail, sizeof(tail)) != 0)
         return;
     for (size_t i = 0; i < sizeof(lead) / sizeof(lead[0]); ++i) {
         if (prompt[4] != lead[i][0]) continue;
         /* Reject embedded control tokens, including multi-turn history. */
-        for (uint32_t j = 5u; j < n - 5u; ++j)
+        bool has_c = false;
+        for (uint32_t j = 5u; j < n - 5u; ++j) {
             if ((uint32_t)prompt[j] >= DF2_MASK_TOKEN) return;
+            if (prompt[j] == 340) has_c = true; /* LFM3 token " C" */
+        }
+        ds->code_prior = has_c;
         uint32_t copy = n - 10u;
         if (copy > DF2_BLOCK - 5u) copy = DF2_BLOCK - 5u;
         memcpy(ds->opening, lead[i] + 1, 4u * sizeof(int32_t));
@@ -557,6 +563,7 @@ void dflash2_state_reset(dflash2_state_t *ds) {
     ds->pending_ctx = 0u;
     ds->last_tree_nodes = 0u;
     ds->opening_len = 0u;
+    ds->code_prior = false;
     if (ds->vocab) {
         ds->vocab->rows = DF2_BASE_ROWS;
         ds->vocab->dirty_bytes = 0u;
@@ -813,10 +820,43 @@ int dflash2_prefill_and_prime(const lfm3_model_t *tm, lfm3_state_t *ts, const df
     return HEXREX_OK;
 }
 
+/* Apply the C corpus prior only to expanded rows. Retain the original
+ * probability mass of the top 16, including the cost of a missed token. */
+static void df2_score_code_pairs(int32_t prev, const int32_t *ids, float *scores) {
+    const size_t count = sizeof(df2_code_pairs) / sizeof(df2_code_pairs[0]);
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (df2_code_pairs[mid].prev < prev)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    float bonus[DF2_SEL_TOPK] = {0};
+    bool matched = false;
+    for (size_t i = lo; i < count && df2_code_pairs[i].prev == prev; ++i) {
+        for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) {
+            if (ids[c] != df2_code_pairs[i].next) continue;
+            bonus[c] = df2_code_pairs[i].bonus;
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) return;
+    float before = 0.0f, after = 0.0f;
+    for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) {
+        before += expf(scores[c]);
+        after += expf(scores[c] + bonus[c]);
+    }
+    if (before <= 0.0f || after <= 0.0f) return;
+    float correction = logf(before / after);
+    for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) scores[c] = (scores[c] + bonus[c]) + correction;
+}
+
 static void build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
                        const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                        const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree,
-                       bool adaptive) {
+                       bool adaptive, bool code_prior) {
     if (num_nodes < 1u) num_nodes = 1u;
     if (num_nodes > DF2_MAX_TREE_NODES) num_nodes = DF2_MAX_TREE_NODES;
 
@@ -835,6 +875,7 @@ static void build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nod
     for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) {
         frontier[c] = lpo[0][0][c];
     }
+    if (code_prior) df2_score_code_pairs(anchor_tok, cand[1], frontier);
 
     uint32_t active_limit = DF2_SEL_TOPK;
     /* Expected accepted tokens include the guaranteed bonus. The Fold8
@@ -858,7 +899,7 @@ static void build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nod
             const float cost = 27.25f + 0.39f * prev + 0.08f * fmaxf(0.0f, prev - 15.0f);
             const float extra = n > 15u ? 0.47f : 0.39f;
             /* Keep a minimum of six rows for the six HVX lanes if available. */
-            if (n > 5u && next * cost < expected * extra) {
+            if (n > 5u && next * cost < expected * extra * (code_prior ? 0.85f : 1.0f)) {
                 out_tree->num_rows = n;
                 return;
             }
@@ -884,6 +925,7 @@ static void build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nod
             for (uint32_t c = 0; c < DF2_SEL_TOPK; ++c) {
                 frontier[base + c] = best_v + lpo[dep][pc][c];
             }
+            if (code_prior) df2_score_code_pairs(out_tree->tokens[n], cand[dep + 1u], frontier + base);
             active_limit = (n + 1u) * DF2_SEL_TOPK;
         }
     }
@@ -893,14 +935,14 @@ void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, ui
                                      const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                                      const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK],
                                      dflash2_tree_t *out_tree) {
-    build_tree(anchor_tok, anchor_pos, num_nodes, cand, lpo, out_tree, false);
+    build_tree(anchor_tok, anchor_pos, num_nodes, cand, lpo, out_tree, false, false);
 }
 
 void dflash2_build_fold8_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t max_nodes,
                               const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                               const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree) {
     if (max_nodes > DF2_FOLD8_MAX_NODES) max_nodes = DF2_FOLD8_MAX_NODES;
-    build_tree(anchor_tok, anchor_pos, max_nodes, cand, lpo, out_tree, true);
+    build_tree(anchor_tok, anchor_pos, max_nodes, cand, lpo, out_tree, true, false);
 }
 
 /* Precompute interleaved RoPE cos/sin once per block position */
@@ -1104,7 +1146,7 @@ static void df2_lattice_worker(uint32_t idx_start, uint32_t idx_end, void *arg) 
 
 /* Run 5-layer bidirectional block-16 drafter + rank-256 candidate selector -> draft tree */
 static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm, dflash2_state_t *ds,
-                              int32_t anchor_tok, uint32_t tree_nodes, dflash2_tree_t *out_tree) {
+                              int32_t anchor_tok, uint32_t tree_nodes, bool greedy, dflash2_tree_t *out_tree) {
     const uint32_t c = ds->ctx_len;
     const uint32_t pending = ds->pending_ctx;
     if (c > ds->max_seq || pending > DF2_BLOCK || pending > c) return HEXREX_ERR_INVALID;
@@ -1432,10 +1474,9 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
     hexrex_parallel_for(DF2_BLOCK - 1u, df2_lattice_worker, &ljob);
 
     /* 6. Selector Step 3 (df2_tree): Best-first draft tree expansion */
-    if (ds->adaptive_tree)
-        dflash2_build_fold8_tree(anchor_tok, c, tree_nodes, cand, lpo, out_tree);
-    else
-        dflash2_build_tree_from_lattice(anchor_tok, c, tree_nodes, cand, lpo, out_tree);
+    if (ds->adaptive_tree && tree_nodes > DF2_FOLD8_MAX_NODES) tree_nodes = DF2_FOLD8_MAX_NODES;
+    build_tree(anchor_tok, c, tree_nodes, cand, lpo, out_tree, ds->adaptive_tree,
+               ds->adaptive_tree && greedy && ds->code_prior);
     ds->last_tree_nodes = out_tree->num_rows - 1u;
     return HEXREX_OK;
 }
@@ -1564,7 +1605,7 @@ int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const 
     }
 
     /* 1. The opening and the learned draft use the same verification and dual commit. */
-    int rc = opening ? HEXREX_OK : dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, &tree);
+    int rc = opening ? HEXREX_OK : dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, true, &tree);
     if (rc != HEXREX_OK) return rc;
 
     dflash2_limit_tree(&tree, remaining);
@@ -1685,7 +1726,7 @@ int dflash2_step_sampled(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2
 
     /* 1. Deterministic best-first draft tree (depends only on prefix -> zero coupling bias!) */
     dflash2_tree_t tree;
-    int rc = dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, &tree);
+    int rc = dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, false, &tree);
     if (rc != HEXREX_OK) return rc;
 
     /* 2. Single-pass target tree verification:

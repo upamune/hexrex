@@ -291,10 +291,10 @@ static int test_opening_tree(void) {
     dflash2_state_t ds = {.ctx_len = n};
     dflash2_tree_t tree;
     dflash2_prepare_vocab(&ds, prompt, n);
-    if (ds.opening_len) return 1;
+    if (ds.opening_len || ds.code_prior) return 1;
     ds.adaptive_tree = true;
     dflash2_prepare_vocab(&ds, prompt, n);
-    if (ds.opening_len != 7u || ds.opening_pos != n) return 1;
+    if (ds.opening_len != 7u || ds.opening_pos != n || ds.code_prior) return 1;
     if (dflash2_build_opening_tree(&ds, 42, 31u, &tree)) return 1;
     ds.pending_ctx = 1;
     if (dflash2_build_opening_tree(&ds, DF2_THINK_OPEN, 31u, &tree)) return 1;
@@ -325,14 +325,21 @@ static int test_opening_tree(void) {
     }
 
     /* A new request must replace even an exact-length cache hit. */
+    prompt[5] = 340;
+    dflash2_prepare_vocab(&ds, prompt, n);
+    if (!ds.code_prior) return 1;
+    prompt[5] = 75;
     prompt[4] = 55645;
     prompt[7] = 123;
     dflash2_prepare_vocab(&ds, prompt, n);
-    if (!dflash2_build_opening_tree(&ds, DF2_THINK_OPEN, 31u, &tree) || tree.num_rows != 8u || tree.tokens[4] != 4528 ||
-        tree.tokens[7] != 123)
+    if (ds.code_prior || !dflash2_build_opening_tree(&ds, DF2_THINK_OPEN, 31u, &tree) || tree.num_rows != 8u ||
+        tree.tokens[4] != 4528 || tree.tokens[7] != 123)
         return 1;
+    prompt[6] = 340;
+    dflash2_prepare_vocab(&ds, prompt, n);
+    if (!ds.code_prior) return 1;
     dflash2_state_reset(&ds);
-    if (ds.opening_len) return 1;
+    if (ds.opening_len || ds.code_prior) return 1;
     int32_t longer[32] = {0};
     memcpy(longer, prompt, 8 * sizeof(int32_t));
     memcpy(longer + 27, prompt + 8, 5 * sizeof(int32_t));
@@ -340,10 +347,10 @@ static int test_opening_tree(void) {
     if (ds.opening_len != DF2_BLOCK - 1u) return 1;
     longer[25] = 124900;
     dflash2_prepare_vocab(&ds, longer, 32u);
-    if (ds.opening_len) return 1;
+    if (ds.opening_len || ds.code_prior) return 1;
     prompt[4] = 999;
     dflash2_prepare_vocab(&ds, prompt, n);
-    if (ds.opening_len) return 1;
+    if (ds.opening_len || ds.code_prior) return 1;
     printf("[TEST_DFLASH2] Prompt lookup, branch limits and request isolation: PASS\n");
     return 0;
 }

@@ -112,6 +112,7 @@ typedef struct {
     bool batch_context;
     uint32_t pending_ctx; /* Trailing rows of ctx_len still in buf_tap_pack. */
     bool adaptive_tree; /* Use the Fold8 cost model to stop expanding the tree. */
+    bool code_prior; /* Request-local C token pair scores for adaptive greedy. */
     uint32_t last_tree_nodes; /* Excludes the already verified anchor. */
     uint32_t opening_pos, opening_len;
     int32_t opening[DF2_BLOCK - 1u]; /* Request-local prompt lookup, excluding the anchor. */

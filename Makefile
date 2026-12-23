@@ -289,6 +289,8 @@ $(AND_DIR)/hexrex-quant: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_quant.c $(HOST
 		-o $@ $(AND_LDFLAGS)
 	@echo "[ANDROID ARM64] Built $@ ($$(wc -c < $@) bytes)"
 
+$(AND_DIR)/hexrex-cli $(AND_DIR)/hexrex-server: include/hexrex_code_pairs.h include/hexrex_dflash2.h
+
 $(AND_DIR)/hexrex-cli: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_cli.c $(HOST_LFM3_SRCS)
 	@mkdir -p $(AND_DIR)
 	$(ANDROID_CC) $(AND_CFLAGS) -DHEXREX_WITH_DFLASH2=1 -Wno-deprecated-declarations \
