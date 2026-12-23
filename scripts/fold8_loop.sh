@@ -193,34 +193,32 @@ AND_PROBE="$ROOT/build/android/hexrex-probe"
 SDK_ROOT="${HEXAGON_SDK_ROOT:-/home/antigravity/toolchains/6.7.0.0}"
 NDK_ROOT="${ANDROID_NDK_HOME:-/opt/android-sdk/ndk/28.2.13676358}"
 
+PREBUILT_TGZ="$ROOT/prebuilt/fold8-v81/hexrex-fold8-v81-prebuilt.tar.gz"
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if [[ -d "$SDK_ROOT" && -d "$NDK_ROOT" ]]; then
         echo "[1/6] Building Hexagon v81 skel + Android ARM64 binaries (-j$(host_cpus))..."
         make -C "$ROOT" -j"$(host_cpus)" android-all
     elif [[ -f "$HEX_SKEL" && -f "$AND_PROBE" ]]; then
         echo "[1/6] Hexagon SDK/NDK not found locally; reusing prebuilt binaries in build/."
-    elif command -v gh >/dev/null 2>&1; then
-        echo "[1/6] Hexagon SDK/NDK not found locally; downloading prebuilt Fold8 v81 binaries from GitHub Release..."
-        TMP_TGZ="$ROOT/build/hexrex-fold8-v81-prebuilt.tar.gz"
-        if gh release download --repo "${HEXREX_GH_REPO:-upamune/hexrex}" --pattern "hexrex-fold8-v81-prebuilt.tar.gz" --output "$TMP_TGZ" --clobber; then
-            tar -xzf "$TMP_TGZ" -C "$ROOT"
-            rm -f "$TMP_TGZ"
-            echo "  Extracted prebuilt build/hexagon/libhexrex_skel.so + build/android/hexrex-* OK."
-        else
-            echo "[ERROR] Failed to download prebuilt binaries via 'gh release download'."
-            echo "        Run 'gh auth login' or set HEXAGON_SDK_ROOT & ANDROID_NDK_HOME."
-            exit 1
-        fi
+    elif [[ -f "$PREBUILT_TGZ" ]]; then
+        echo "[1/6] Hexagon SDK/NDK not found locally; extracting bundled Fold8 v81 binaries ($PREBUILT_TGZ)..."
+        tar -xzf "$PREBUILT_TGZ" -C "$ROOT"
+        echo "  Extracted prebuilt build/hexagon/libhexrex_skel.so + build/android/hexrex-* OK."
     else
-        echo "[ERROR] Hexagon SDK ($SDK_ROOT) / Android NDK ($NDK_ROOT) not found and no prebuilt binaries in build/."
-        echo "        Install GitHub CLI ('gh') to auto-download prebuilt binaries, or set HEXAGON_SDK_ROOT & ANDROID_NDK_HOME."
+        echo "[ERROR] Hexagon SDK ($SDK_ROOT) / Android NDK ($NDK_ROOT) not found and no prebuilt binaries found."
+        echo "        Set HEXAGON_SDK_ROOT & ANDROID_NDK_HOME or run git pull to fetch prebuilt/fold8-v81/."
         exit 1
     fi
 else
     echo "[1/6] Skipping build (--no-build); checking prebuilt binaries..."
     if [[ ! -f "$HEX_SKEL" || ! -f "$AND_PROBE" ]]; then
-        echo "[ERROR] Missing prebuilt $HEX_SKEL or $AND_PROBE."
-        exit 1
+        if [[ -f "$PREBUILT_TGZ" ]]; then
+            echo "  Extracting bundled Fold8 v81 binaries from $PREBUILT_TGZ..."
+            tar -xzf "$PREBUILT_TGZ" -C "$ROOT"
+        else
+            echo "[ERROR] Missing prebuilt $HEX_SKEL or $AND_PROBE."
+            exit 1
+        fi
     fi
 fi
 
