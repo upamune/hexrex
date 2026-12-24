@@ -150,3 +150,30 @@ The SM-F976Q ran the same ARM64 server from `1c7b472`, full HX4 weights, tokeniz
 A separate back-to-back test included the follow-up `そのうちお金がかからないものを一つ選んで、やり方を教えて。`. Both libraries reproduced all 1,188 IDs and both follow-ups began at thermal status 2. Original and blocked decode rates were 10.99 and 23.64 tok/s. Their slowest windows were 0.56 and 1.48 tok/s. Cooling time is included and varies between runs. This single exchange is insufficient to estimate steady-state speed across conversations.
 
 The device probe checks tree and bidirectional attention through 4,097 cached positions. Above 512 it requires bitwise agreement with the direct HVX path. At or below that boundary the bidirectional HMX path uses FP16 and is checked with cosine and maximum absolute error.
+
+### W4A8, 34-row verification and long replies
+
+These Fold8 measurements use the [calibrated W4A8 backbone](W4A8.md), HX4 tied head and HX4 DFlash2. The Android model is SM-F976Q with SM8850, Android 17 and an 8 MiB VTCM allocation. The target verifier preserves FP32 online attention. It can now use the projection scratch space between the bias and persistent state for 1,792 cached positions at a time. A fixed 33-node tree includes an anchor, so the verifier must handle 34 rows. The earlier 32-row cutoff missed this case. The draft reuses the packed key storage after all QK products finish. This extends its FP16 bidirectional HMX path from 256 to 2,944 positions.
+
+The same probe ran once per library. Counts are the sum of DSP cycles for that probe's cases, excluding the host and all other layers.
+
+| Kernel | `ea3917b` | Updated | Check |
+| --- | ---: | ---: | --- |
+| Target, 32 rows | 106,158,191 | 104,377,508 | Exact in 8/8 cases |
+| Target, 34 rows | 649,121,783 | 110,377,704 | Exact in 8/8 cases |
+| Draft, 16 rows | 63,141,835 | 31,345,896 | 59/59 passed, minimum cosine 0.999999858 |
+
+The target cases span 513 to 4,097 positions. The draft probe covers both sides of 2,944 and requires bitwise equality above that limit. While the command ring is empty for at least 24 million DSP cycles, the updated worker requests default clock policy and sleeps between polls. It requests turbo again on work. The server keeps Android's thermal pauses in the rates and reports the measured sleep time during decode in `decode_cooling_s`.
+
+The two-turn Japanese development conversation above used greedy decoding with `--adaptive-tree --tree-nodes 31 --ja-draft`. Each configuration ran once. The opening turn started at thermal status 1, the follow-up at 2. Both DFlash2 runs matched all 3,460 sequential W4A8 token IDs and decoded messages through EOS. The updated run logged per-step timings on the host. Thermal pauses can occur during reasoning or during the answer, so compare the full response and the windows together.
+
+| Version | Turn | Generated / answer | Decode tok/s | Answer tok/s | Last 32 | Slowest 32 | Tokens per step | Cooling s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sequential | 1 | 1,393 / 245 | 24.88 | 37.81 | 37.22 | 35.92 | 1.00 | unmeasured |
+| Sequential | 2 | 2,067 / 632 | 18.41 | 34.05 | 31.18 | 31.18 | 1.00 | unmeasured |
+| `ea3917b` | 1 | 1,393 / 245 | 90.10 | 167.52 | 153.71 | 84.18 | 3.58 | unmeasured |
+| `ea3917b` | 2 | 2,067 / 632 | 28.68 | 17.41 | 37.65 | 1.24 | 3.66 | unmeasured |
+| Updated | 1 | 1,393 / 245 | 48.93 | 203.66 | 180.69 | 104.07 | 3.58 | 15.01 |
+| Updated | 2 | 2,067 / 632 | 47.60 | 72.11 | 48.39 | 42.36 | 3.66 | 19.02 |
+
+Across 952 traced steps, the draft averaged 6.87 ms, target verification 32.64 ms and commit 0.06 ms, excluding cooling between steps. Attention used 35.13% of batched DSP cycles and fused W4A8 FFN used 31.28%. At 3.6 tokens per step, sustaining 300 tok/s would require 12 ms per step including pauses. This subset falls short. Matching the sequential tokens guards speculative correctness. It does not establish language quality relative to BF16 or HX4.

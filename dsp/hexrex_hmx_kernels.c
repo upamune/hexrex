@@ -1440,12 +1440,15 @@ static inline void dsp_apply_rope_precomp(float *restrict v, const float *restri
 
 /* A complete block of keys visits every query before the next block.
  * Keep the unnormalized output, running max and denominator in VTCM. */
-enum { FOLD8_GQA_BLOCK = 416, FOLD8_GQA_QUERIES = 32 * 16 };
+/* No projection runs during attention. Use the scratch span between bias
+ * and persistent state for longer blocks, including a full 34-row tree. */
+enum { FOLD8_GQA_BLOCK = 1792, FOLD8_GQA_QUERIES = 34 * 16 };
 typedef struct {
     float acc[FOLD8_GQA_QUERIES][128];
     float peak[FOLD8_GQA_QUERIES], sum[FOLD8_GQA_QUERIES];
 } fold8_carry_t;
-_Static_assert(sizeof(fold8_carry_t) + FOLD8_GQA_BLOCK * 4096u <= VTCM_SIZE_MOE, "online attention scratch");
+_Static_assert(sizeof(fold8_carry_t) + FOLD8_GQA_BLOCK * 4096u <= VTCM_OFF_STATE - VTCM_OFF_WGT_A,
+               "online attention scratch");
 typedef struct {
     const hexrex_gqa_desc_t *desc;
     const uint8_t *a_base;
@@ -2037,10 +2040,15 @@ static void dsp_gqa_prep_m1_worker(uint32_t h_start, uint32_t h_end, void *arg) 
 /* One DFlash2 block shares its entire prefix across 16 positions and
  * four query heads per KV head. Each KV head therefore supplies two
  * complete 32-row HMX tiles. The causal target retains online FP32 GQA. */
-#define DRAFT_KV_TILES 8u
+#define DRAFT_KV_TILES 92u
 typedef struct __attribute__((aligned(128))) {
     uint8_t query[8][8192];
-    uint8_t key[4][DRAFT_KV_TILES][8192];
+    /* All QK products finish before softmax. Their keys occupy exactly
+     * the space for the widened score pairs, off the worker stacks. */
+    union {
+        uint8_t key[4][DRAFT_KV_TILES][8192];
+        HVX_Vector rows[128][DRAFT_KV_TILES][2];
+    };
     uint8_t value[4][4][DRAFT_KV_TILES][2048];
     union {
         uint16_t tail[4][32 * 128];
@@ -2048,7 +2056,7 @@ typedef struct __attribute__((aligned(128))) {
     };
     uint8_t out[8][4][2048];
 } draft_gqa_scratch_t;
-_Static_assert(sizeof(draft_gqa_scratch_t) <= VTCM_SIZE_MOE, "draft GQA scratch");
+_Static_assert(sizeof(draft_gqa_scratch_t) <= VTCM_OFF_STATE - VTCM_OFF_WGT_A, "draft GQA scratch");
 
 typedef struct {
     const dsp_gqa_job_t *j;
@@ -2120,7 +2128,7 @@ static void draft_gqa_softmax(uint32_t start, uint32_t end, void *arg) {
     HVX_Vector scale = hexrex_hvx_splat_f32(b->j->desc->attn_scale);
     for (uint32_t ix = start; ix < end; ++ix) {
         HVX_Vector *base = (HVX_Vector *)(b->work->scores[ix / 16]) + (ix % 16);
-        HVX_Vector s[DRAFT_KV_TILES][2];
+        HVX_Vector(*s)[2] = b->work->rows[ix];
         HVX_Vector z = Q6_V_vzero(), lo = hexrex_hvx_splat_f32(-1e10f);
         HVX_Vector peak[2] = {lo, lo};
         for (uint32_t t = 0; t < b->nt; t++) {
@@ -2165,7 +2173,7 @@ static void draft_gqa_finish(uint32_t start, uint32_t end, void *arg) {
 
 static void draft_gqa_hmx(const hexrex_vtcm_t *vtcm, dsp_gqa_job_t *j, uint32_t len) {
     uint32_t nt = (len + 31) / 32;
-    draft_gqa_scratch_t *work = (draft_gqa_scratch_t *)hexrex_vtcm_moe_ptr(vtcm);
+    draft_gqa_scratch_t *work = (draft_gqa_scratch_t *)hexrex_vtcm_wgt_a(vtcm);
     draft_gqa_t b = {j, work, len, nt};
     uint8_t *bias = hexrex_vtcm_bias_ptr(vtcm);
     hexrex_hmx_init_identity_bias(bias);
@@ -2255,9 +2263,9 @@ int hexrex_v81_gqa_attn_hvx(const hexrex_vtcm_t *vtcm, const hexrex_gqa_desc_t *
             if (first >= desc->sliding_win) job.expanded_base = first - (desc->sliding_win - 1u);
         }
         const uint64_t span = len - job.expanded_base;
-        if (span > 512u && len <= UINT32_MAX && M <= 32u && !desc->sliding_win &&
+        if (span > 512u && len <= UINT32_MAX && M <= FOLD8_GQA_QUERIES / 16u && !desc->sliding_win &&
             (tree_mode || (flags & HEXREX_FLAG_ATTN_BIDIR))) {
-            job.expanded = (float *)hexrex_vtcm_moe_ptr(vtcm);
+            job.expanded = (float *)hexrex_vtcm_wgt_a(vtcm);
             job.carry = (fold8_carry_t *)(job.expanded + FOLD8_GQA_BLOCK * 1024u);
             for (uint32_t base = 0; base < len; base += job.expanded_len) {
                 const uint32_t left = (uint32_t)len - base;

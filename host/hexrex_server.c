@@ -80,6 +80,7 @@ typedef struct {
     hexrex_sampler_cfg_t sampler;
     double prefill_tok_s;
     double decode_tok_s;
+    double decode_cooling_s;
     double dflash2_accept;
     bool ja_draft;
     hexrex_answer_stats_t answer;
@@ -195,7 +196,9 @@ static bool srv_can_run(srv_ctx_t *ctx) {
         }
         if (atomic_load(&ctx->cooling)) {
             struct timespec ts = {0, 100000000};
+            double before = hexrex_now_sec();
             nanosleep(&ts, NULL);
+            ctx->cur_job.decode_cooling_s += hexrex_now_sec() - before;
             continue;
         }
 #endif
@@ -447,6 +450,9 @@ static void *inference_worker_main(void *arg) {
         }
 
         hexrex_answer_clock_t answer = {.thinking = next_tok == think_open};
+        /* Exclude prefill pauses from this counter. Decode throughput
+         * always includes wall time spent waiting for Android to cool. */
+        job->decode_cooling_s = 0;
         double t_dec0 = hexrex_now_sec(), step_begin = t_dec0;
         uint32_t cycles = 0u, accepted = 0u;
         while (!cancelled && n_gen < job->max_tokens && next_tok != eos_id) {
@@ -1813,10 +1819,11 @@ static void append_generation_metrics(sbuf_t *out, const srv_job_t *job) {
              ",\"hexrex_metrics\":{\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,"
              "\"completion_tokens\":%d,\"prompt_tokens\":%d,\"prefix_reused\":%d,\"dflash2_accept\":%.2f,"
              "\"ja_draft\":%s,\"answer_tokens\":%u,\"answer_tok_s\":%.4f,\"answer_tail32_tok_s\":%.4f,"
-             "\"answer_min32_tok_s\":%.4f,\"peak_rss_mib\":%.2f}",
+             "\"answer_min32_tok_s\":%.4f,\"decode_cooling_s\":%.3f,\"peak_rss_mib\":%.2f}",
              job->prefill_tok_s, job->decode_tok_s, job->gen_count, job->n_prompt, job->prefix_reused,
              job->dflash2_accept, job->ja_draft ? "true" : "false", job->answer.tokens, job->answer.rate,
-             job->answer.tail_rate, job->answer.min_rate, hexrex_get_peak_rss_bytes() / 1048576.0);
+             job->answer.tail_rate, job->answer.min_rate, job->decode_cooling_s,
+             hexrex_get_peak_rss_bytes() / 1048576.0);
     sb_append(out, stats);
 }
 

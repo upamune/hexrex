@@ -26,6 +26,7 @@
 #include "qurt_hvx.h"
 #include "qurt_cycles.h"
 #include "qurt_memory.h"
+#include "qurt_timer.h"
 
 #include "hexrex_dsp.h"
 #include "../include/hexrex_types.h"
@@ -214,8 +215,7 @@ static void skel_coproc_release(const hexrex_skel_ctx_t *ctx, skel_coproc_guard_
     }
 }
 
-static int skel_vote_turbo(hexrex_skel_ctx_t *ctx) {
-    ctx->power_ctx = HAP_utils_create_context();
+static int skel_vote_active(hexrex_skel_ctx_t *ctx) {
     HAP_power_request_t req;
     memset(&req, 0, sizeof(req));
     req.type = HAP_power_set_DCVS_v3;
@@ -245,15 +245,19 @@ static int skel_vote_turbo(hexrex_skel_ctx_t *ctx) {
         rc = HAP_power_set(ctx->power_ctx, &req);
     }
 
-    /* Also enable HMX power rail explicitly */
+    ctx->turbo_voted = (rc == 0) ? 1 : 0;
+    return rc;
+}
+
+static void skel_vote_turbo(hexrex_skel_ctx_t *ctx) {
+    ctx->power_ctx = HAP_utils_create_context();
+    (void)skel_vote_active(ctx);
+    /* Keep the HMX power rail across DCVS changes. */
     HAP_power_request_t hmx_req;
     memset(&hmx_req, 0, sizeof(hmx_req));
     hmx_req.type = HAP_power_set_HMX;
     hmx_req.hmx.power_up = TRUE;
     (void)HAP_power_set(ctx->power_ctx, &hmx_req);
-
-    ctx->turbo_voted = (rc == 0) ? 1 : 0;
-    return rc;
 }
 
 static int skel_try_acquire_vtcm_once(hexrex_skel_ctx_t *ctx, uint32_t req_vtcm, unsigned char single_page,
@@ -323,7 +327,7 @@ int hexrex_dsp_open(const char *uri, remote_handle64 *h) {
     qurt_sysenv_get_max_hw_threads(&mhwt);
     ctx->max_hw_threads = (uint32_t)mhwt.max_hthreads;
 
-    (void)skel_vote_turbo(ctx);
+    skel_vote_turbo(ctx);
     (void)skel_acquire_vtcm(ctx);
 
     /* Probe HVX+HMX availability then immediately release (locks are per-thread on QuRT) */
@@ -902,6 +906,12 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
     atomic_store_explicit(&shm->dsp_ready, 1u, memory_order_release);
     qurt_mem_cache_clean((qurt_addr_t)shm, sizeof(*shm), QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
 
+    /* Leave short ARM round trips on the low-latency path. During a
+     * thermal pause or between messages, drop only our clock vote and
+     * poll at 1 ms intervals. No shared memory changes are required. */
+    uint64_t idle_start = 0;
+    uint32_t polls = 0;
+    bool idle = false;
     while (atomic_load_explicit(&shm->shutdown, memory_order_acquire) == 0u) {
         qurt_mem_cache_clean((qurt_addr_t)&shm->sq_tail, HEXREX_CACHELINE, QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
         uint32_t head = atomic_load_explicit(&shm->sq_head, memory_order_relaxed);
@@ -909,7 +919,24 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
         if (head == tail) {
             qurt_mem_cache_clean((qurt_addr_t)&shm->shutdown, HEXREX_CACHELINE, QURT_MEM_CACHE_INVALIDATE,
                                  QURT_MEM_DCACHE);
+            if (idle) {
+                (void)qurt_timer_sleep(1000u);
+            } else if ((polls++ & 127u) == 0u) {
+                uint64_t now = qurt_get_core_pcycles();
+                if (polls == 1u) idle_start = now;
+                if (now - idle_start >= 24000000u) {
+                    HAP_power_request_t reset;
+                    HAP_power_set_dcvs_v3_init(&reset);
+                    (void)HAP_power_set(ctx->power_ctx, &reset);
+                    idle = true;
+                }
+            }
             continue;
+        }
+        polls = 0;
+        if (idle) {
+            (void)skel_vote_active(ctx);
+            idle = false;
         }
         /* Invalidate the exact 128B SQ payload slot across non-coherent SMMU before reading! */
         qurt_mem_cache_clean((qurt_addr_t)&shm->sq[head & HEXREX_RING_MASK], sizeof(hexrex_cmd_t),
@@ -982,6 +1009,7 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
         qurt_mem_cache_clean((qurt_addr_t)&shm->cq_tail, HEXREX_CACHELINE, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
     }
 
+    if (idle) (void)skel_vote_active(ctx);
     skel_pool_deactivate(ctx, pool_owned);
     skel_coproc_release(ctx, &g);
     for (uint32_t s = 0u; s < HEXREX_MAX_ARENAS; ++s) {

@@ -266,6 +266,7 @@ def main():
         stats = frames[-1]["hexrex_metrics"]
         assert st == 200 and stats["completion_tokens"] == 24 and stats["prompt_tokens"] > 0
         assert stats["decode_tok_s"] > 0 and "data: [DONE]" in measured
+        assert stats["decode_cooling_s"] == 0
         assert not stats["ja_draft"]
         assert stats["answer_tokens"] <= stats["completion_tokens"] - 1
         assert stats["answer_min32_tok_s"] == stats["answer_tail32_tok_s"] == stats["answer_tok_s"]
@@ -281,6 +282,7 @@ def main():
             result = json.loads(response)
             stats = result["hexrex_metrics"]
             assert st == 200 and stats["ja_draft"] == (temperature == 0.0)
+            assert stats["decode_cooling_s"] == 0
             ids = result["hexrex_token_ids"]
             assert len(ids) == stats["completion_tokens"] == result["usage"]["completion_tokens"]
             if first is not None:
