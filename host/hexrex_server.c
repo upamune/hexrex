@@ -29,6 +29,12 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <time.h>
+#ifdef __ANDROID__
+/* NDK r27 thermal.h uses the C++ short names in its C declarations. */
+typedef enum AThermalStatus AThermalStatus;
+typedef struct AThermalHeadroomThreshold AThermalHeadroomThreshold;
+#include <android/thermal.h>
+#endif
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -49,75 +55,7 @@
 #define SRV_MAX_STOP_LEN  128
 #define SRV_MAX_CLIENTS   32
 
-/* ============================================================================
- * Embedded Single-File Dark-Mode Chat + Live NPU Telemetry UI (GET /)
- * ============================================================================ */
-static const char k_embedded_ui_html[] =
-    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-    "<title>HEXREX — Hexagon v81 Bare-Metal LLM Engine</title>"
-    "<style>"
-    ":root{--bg:#0b0f17;--card:#131a26;--bd:#233044;--fg:#e6edf7;--mut:#8b9bb4;--acc:#38bdf8;--ok:#34d399;}"
-    "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 "
-    "system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;height:100vh}"
-    "header{padding:12px 18px;border-bottom:1px solid "
-    "var(--bd);display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:var(--"
-    "card)}"
-    ".brand{font-weight:700;letter-spacing:.04em;color:var(--acc)}.stats{display:flex;flex-wrap:wrap;gap:14px;font-"
-    "size:12px;color:var(--mut)}"
-    ".stats b{color:var(--ok);font-family:ui-monospace,monospace}"
-    "main{flex:1;overflow-y:auto;padding:16px;max-width:920px;width:100%;margin:0 "
-    "auto;display:flex;flex-direction:column;gap:12px}"
-    ".msg{padding:12px 14px;border-radius:10px;border:1px solid var(--bd);white-space:pre-wrap;word-break:break-word}"
-    ".user{background:#172235;align-self:flex-end;max-width:85%}.asst{background:var(--card);align-self:flex-start;max-"
-    "width:92%}"
-    ".think{font-size:12px;color:var(--mut);border-left:2px solid var(--acc);padding-left:8px;margin-bottom:8px}"
-    "footer{border-top:1px solid var(--bd);background:var(--card);padding:12px 16px}"
-    "form{max-width:920px;margin:0 auto;display:flex;gap:8px}"
-    "textarea{flex:1;resize:none;height:44px;background:var(--bg);color:var(--fg);border:1px solid "
-    "var(--bd);border-radius:8px;padding:10px;font:inherit}"
-    "button{background:var(--acc);color:#06121f;border:0;border-radius:8px;padding:0 "
-    "18px;font-weight:700;cursor:pointer}"
-    "button:disabled{opacity:.5;cursor:default}"
-    "</style></head><body>"
-    "<header><div class=\"brand\">HEXREX // Hexagon v81 Bare-Metal Engine</div>"
-    "<div class=\"stats\" id=\"st\">Loading metrics...</div></header>"
-    "<main id=\"chat\"></main>"
-    "<footer><form id=\"f\"><textarea id=\"inp\" placeholder=\"Ask HEXREX (LFM3+DFlash2 / Qwen4)...\"></textarea>"
-    "<button id=\"btn\" type=\"submit\">Send</button></form></footer>"
-    "<script>"
-    "const "
-    "chat=document.getElementById('chat'),st=document.getElementById('st'),inp=document.getElementById('inp'),btn="
-    "document.getElementById('btn');"
-    "const hist=[];let modelId='hexrex';"
-    "async function poll(){try{const r=await fetch('/metrics');const m=await r.json();if(m.model)modelId=m.model;"
-    "st.innerHTML=`Model <b>${modelId}</b> | Prefill <b>${m.prefill_tok_s.toFixed(1)} tok/s</b> | Decode "
-    "<b>${m.decode_tok_s.toFixed(1)} tok/s</b> | "
-    "DFlash2 <b>${m.dflash2_enabled?m.dflash2_accept.toFixed(2)+' tok/cyc (T='+m.tree_nodes+')':'OFF'}</b> | "
-    "Cache <b>${m.prefix_cache_hits} (${m.prefix_tokens_reused} tok)</b> | "
-    "RSS <b>${m.peak_rss_mib.toFixed(0)} MiB</b> | Ring <b>${m.ring_ops}</b>`;}"
-    "catch(e){}}poll();setInterval(poll,2000);"
-    "function addMsg(role,txt){const d=document.createElement('div');d.className='msg "
-    "'+(role==='user'?'user':'asst');d.textContent=txt;chat.appendChild(d);chat.scrollTop=chat.scrollHeight;return d;}"
-    "document.getElementById('f').onsubmit=async(e)=>{e.preventDefault();const "
-    "q=inp.value.trim();if(!q)return;inp.value='';"
-    "hist.push({role:'user',content:q});addMsg('user',q);const el=addMsg('assistant','...');btn.disabled=true;"
-    "let acc='',racc='';let th=null,bd=null;try{const resp=await "
-    "fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},"
-    "body:JSON.stringify({model:modelId,messages:hist,max_tokens:128,stream:true})});"
-    "const rd=resp.body.getReader(),dec=new TextDecoder();let buf='';"
-    "while(true){const{value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});"
-    "let idx;while((idx=buf.indexOf('\\n\\n'))>=0){const line=buf.slice(0,idx).trim();buf=buf.slice(idx+2);"
-    "if(!line.startsWith('data:'))continue;const data=line.slice(5).trim();if(data==='[DONE]')break;"
-    "const j=JSON.parse(data);const dl=j.choices&&j.choices[0]&&j.choices[0].delta;"
-    "if(dl&&dl.reasoning_content){if(!th){el.textContent='';th=document.createElement('div');th.className='think';"
-    "bd=document.createElement('div');el.appendChild(th);el.appendChild(bd);}racc+=dl.reasoning_content;"
-    "th.textContent=racc;chat.scrollTop=chat.scrollHeight;}"
-    "if(dl&&dl.content){acc+=dl.content;if(bd)bd.textContent=acc;else el.textContent=acc;"
-    "chat.scrollTop=chat.scrollHeight;}}}hist.push({role:'assistant',content:acc});"
-    "poll();}"
-    "catch(err){el.textContent='Error: '+err;}btn.disabled=false;};"
-    "</script></body></html>";
+#include "../include/hexrex_chat_ui.h"
 
 /* ============================================================================
  * Server State + Lock-Free C11 SPSC Ring Worker + Multi-Turn Prefix Cache
@@ -178,6 +116,12 @@ typedef struct {
     pthread_cond_t cli_cv;
     int active_clients;
     pthread_t worker_tid;
+    _Atomic uint32_t prefilled;
+    _Atomic bool cooling;
+#ifdef __ANDROID__
+    AThermalManager *thermal;
+    double thermal_check;
+#endif
     _Atomic int req_cancel; /* Set by HTTP thread if client disconnects or stop sequence triggers */
 
     /* Telemetry (atomic counters + mutex-guarded float rates for TSan-clean GET /metrics) */
@@ -233,20 +177,54 @@ static uint32_t srv_qsnap_match_len(const qwen4_prefix_snap_t *s, const int32_t 
     return s->cur_pos;
 }
 
+/* Keep a long prefill interruptible, including while Android requests cooling. */
+static bool srv_can_run(srv_ctx_t *ctx) {
+    while (!g_stop && !atomic_load_explicit(&ctx->req_cancel, memory_order_acquire) &&
+           !atomic_load_explicit(&ctx->ring->shutdown, memory_order_acquire)) {
+#ifdef __ANDROID__
+        if (ctx->thermal && hexrex_now_sec() >= ctx->thermal_check) {
+            bool hot = AThermal_getCurrentThermalStatus(ctx->thermal) >= ATHERMAL_STATUS_SEVERE;
+            atomic_store(&ctx->cooling, hot);
+            ctx->thermal_check = hexrex_now_sec() + 1.0;
+        }
+        if (atomic_load(&ctx->cooling)) {
+            struct timespec ts = {0, 100000000};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+#endif
+        return true;
+    }
+    return false;
+}
+
 static int srv_lfm3_prefill_range(srv_ctx_t *ctx, const int32_t *ids, uint32_t start, uint32_t count,
                                   float *out_logits) {
-    if (count == 0u) return HEXREX_OK;
-    int rc;
-    if (ctx->use_draft) {
-        rc = dflash2_prefill_and_prime(&ctx->model, &ctx->state, &ctx->draft, &ctx->dstate, ids + start, count,
-                                       out_logits);
-    } else {
-        rc = lfm3_forward_seq(&ctx->model, &ctx->state, ids + start, count, false, false, out_logits);
+    const uint32_t end = start + count;
+    const bool resident = end <= ctx->state.resident_seq;
+    for (uint32_t pos = start; pos < end;) {
+        if (!srv_can_run(ctx)) return HEXREX_ERR_INVALID;
+        if (pos == ctx->state.max_seq) {
+            int rc = lfm3_state_page_kv(&ctx->state, (uint32_t)ctx->max_seq);
+            if (rc != HEXREX_OK) return rc;
+        }
+        uint32_t n = end - pos;
+        if (n > ctx->state.max_batch) n = ctx->state.max_batch;
+        if (n > ctx->state.max_seq - pos) n = ctx->state.max_seq - pos;
+        float *dst = pos + n == end ? out_logits : NULL;
+        int rc;
+        if (resident && ctx->use_draft) {
+            rc = dflash2_prefill_and_prime(&ctx->model, &ctx->state, &ctx->draft, &ctx->dstate, ids + pos, n, dst);
+        } else {
+            rc = lfm3_forward_seq(&ctx->model, &ctx->state, ids + pos, n, false, false, dst);
+        }
+        if (rc != HEXREX_OK) return rc;
+        pos += n;
+        atomic_store(&ctx->prefilled, pos);
     }
-    if (rc != HEXREX_OK) return rc;
-    if (ctx->kv_tokens && start + count <= (uint32_t)ctx->max_seq) {
+    if (resident && ctx->kv_tokens) {
         memcpy(ctx->kv_tokens + start, ids + start, (size_t)count * sizeof(int32_t));
-        ctx->kv_len = start + count;
+        ctx->kv_len = end;
     }
     return HEXREX_OK;
 }
@@ -367,6 +345,16 @@ static void *inference_worker_main(void *arg) {
                 next_tok = greedy ? lfm3_argmax(logits, vocab_sz)
                                   : hexrex_sample_logits(logits, vocab_sz, &job->sampler, hist, hist_len);
             }
+        } else if (hist_len > ctx->state.resident_seq) {
+            /* Use the target alone for long prompts. Fill the resident prefix
+             * in ordinary batches before paging the same FP16 rows. */
+            ctx->kv_len = 0;
+            lfm3_state_reset(&ctx->state);
+            if (ctx->use_draft) dflash2_state_reset(&ctx->dstate);
+            rc = srv_lfm3_prefill_range(ctx, hist, 0u, hist_len, logits);
+            if (rc == HEXREX_OK)
+                next_tok = greedy ? lfm3_argmax(logits, vocab_sz)
+                                  : hexrex_sample_logits(logits, vocab_sz, &job->sampler, hist, hist_len);
         } else {
             /* Exact Multi-Turn KV + ShortConv-7 Prefix Cache lookup (zero stale KV!) */
             const lfm3_prefix_snap_t *best = NULL;
@@ -428,9 +416,11 @@ static void *inference_worker_main(void *arg) {
         }
 
         double pre_sec = hexrex_now_sec() - t_pre0;
-        job->prefill_tok_s = job->n_prompt / (pre_sec > 1e-9 ? pre_sec : 1e-9);
+        job->prefill_tok_s = (job->n_prompt - job->prefix_reused) / (pre_sec > 1e-9 ? pre_sec : 1e-9);
 
         if (rc != HEXREX_OK) {
+            if (ctx->state.paged) lfm3_state_reset(&ctx->state);
+            ctx->kv_len = 0;
             ring_push_token(ctx, cmd.seq, 0, -1);
             continue;
         }
@@ -449,10 +439,13 @@ static void *inference_worker_main(void *arg) {
         double t_dec0 = hexrex_now_sec();
         uint32_t cycles = 0u, accepted = 0u;
         while (!cancelled && n_gen < job->max_tokens && next_tok != eos_id) {
-            if (atomic_load_explicit(&ctx->ring->shutdown, memory_order_acquire) != 0u ||
-                atomic_load_explicit(&ctx->req_cancel, memory_order_acquire) != 0) {
+            if (!srv_can_run(ctx)) {
                 cancelled = true;
                 break;
+            }
+            if (!ctx->is_qwen4 && ctx->state.cur_pos == ctx->state.max_seq) {
+                rc = lfm3_state_page_kv(&ctx->state, (uint32_t)ctx->max_seq);
+                if (rc != HEXREX_OK) break;
             }
             if (ctx->is_qwen4) {
                 uint32_t pos_before = ctx->qstate.cur_pos;
@@ -479,7 +472,7 @@ static void *inference_worker_main(void *arg) {
                 }
                 if (hist_len < hist_cap) hist[hist_len++] = next_tok;
                 n_gen++;
-            } else if (ctx->use_draft) {
+            } else if (ctx->use_draft && !ctx->state.paged) {
                 int32_t chunk[32];
                 uint32_t n_acc = 0u;
                 uint32_t pos_before = ctx->state.cur_pos;
@@ -492,7 +485,8 @@ static void *inference_worker_main(void *arg) {
                     rc = dflash2_step_sampled(&ctx->model, &ctx->state, &ctx->draft, &ctx->dstate, anchor,
                                               (uint32_t)job->tree_nodes, &job->sampler, hist, hist_len, chunk, &n_acc);
                 }
-                if (rc != HEXREX_OK || n_acc == 0u) break;
+                if (rc == HEXREX_OK && !n_acc) rc = HEXREX_ERR_INVALID;
+                if (rc != HEXREX_OK) break;
                 uint32_t n_comm = (ctx->state.cur_pos > pos_before) ? (ctx->state.cur_pos - pos_before) : 0u;
                 if (ctx->kv_tokens && n_comm > 0u) {
                     if (pos_before < (uint32_t)ctx->max_seq) ctx->kv_tokens[pos_before] = anchor;
@@ -542,7 +536,13 @@ static void *inference_worker_main(void *arg) {
         }
 
         /* Keep the drafter's physical KV up to date even if generation was cancelled. */
-        if (!ctx->is_qwen4 && ctx->use_draft && rc == HEXREX_OK) rc = dflash2_flush_context(&ctx->draft, &ctx->dstate);
+        if (ctx->state.paged) {
+            lfm3_state_reset(&ctx->state);
+            if (ctx->use_draft) dflash2_state_reset(&ctx->dstate);
+            ctx->kv_len = 0;
+        } else if (!ctx->is_qwen4 && ctx->use_draft && rc == HEXREX_OK) {
+            rc = dflash2_flush_context(&ctx->draft, &ctx->dstate);
+        }
         if (rc != HEXREX_OK) {
             ctx->kv_len = 0u;
             ring_push_token(ctx, cmd.seq, 0, -1);
@@ -564,7 +564,7 @@ static void *inference_worker_main(void *arg) {
 
         double dec_sec = hexrex_now_sec() - t_dec0;
         job->gen_count = n_gen;
-        job->decode_tok_s = (n_gen > 1 ? (n_gen - 1) : 1) / (dec_sec > 1e-9 ? dec_sec : 1e-9);
+        job->decode_tok_s = (n_gen > 1 ? (n_gen - 1) : 0) / (dec_sec > 1e-9 ? dec_sec : 1e-9);
         job->dflash2_accept = cycles ? ((double)accepted / (double)cycles) : 1.0;
 
         pthread_mutex_lock(&ctx->stats_mu);
@@ -1055,7 +1055,7 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
                                  bool *out_cache_prompt, srv_stops_t *out_stops, int max_gen_limit) {
     if (!body || !out_prompt || !out_prompt->data || !out_max_tokens || !out_stream) return -1;
     if (max_gen_limit <= 0) max_gen_limit = SRV_MAX_GEN_TOKS;
-    *out_max_tokens = 128;
+    *out_max_tokens = max_gen_limit;
     *out_stream = false;
     if (out_sampler) hexrex_sampler_init(out_sampler, 0.0f, 0u, 1.0f, 0.0f, 1.0f, 42ull);
     if (out_sys_prefix_bytes) *out_sys_prefix_bytes = 0u;
@@ -1108,7 +1108,13 @@ static int parse_chat_request_ex(const char *body, sbuf_t *out_prompt, int *out_
 
         if (strcmp(key.data, "max_tokens") == 0 || strcmp(key.data, "max_completion_tokens") == 0) {
             long mt = strtol(p, NULL, 10);
-            if (mt > 0 && mt <= max_gen_limit) *out_max_tokens = (int)mt;
+            if (mt <= 0) {
+                sb_free(&key);
+                sb_free(&tools_doc);
+                sb_free(&msgs_buf);
+                return -1;
+            }
+            *out_max_tokens = mt > max_gen_limit ? max_gen_limit : (int)mt;
             p = skip_json_val(p);
         } else if (strcmp(key.data, "stream") == 0) {
             if (strncmp(p, "true", 4) == 0) *out_stream = true;
@@ -1517,6 +1523,8 @@ typedef struct {
     sse_mode_t mode;
     bool strip_leading_ws;
     int num_tool_calls;
+    unsigned received;
+    double first_token, last_update;
     sbuf_t pend;
 } sse_stream_t;
 
@@ -1532,7 +1540,20 @@ static void sse_emit_text(sse_stream_t *st, const char *field, const char *txt, 
     sb_append(&chunk, field);
     sb_append(&chunk, "\":\"");
     sb_append_json_escaped(&chunk, txt, len);
-    sb_append(&chunk, "\"},\"finish_reason\":null}]}\n\n");
+    sb_append(&chunk, "\"},\"finish_reason\":null}]");
+    /* Count model tokens at the ring, since one text delta may combine
+     * several tokens or only part of a token. Rate-limit live updates. */
+    if (st->received > 1u) {
+        double now = hexrex_now_sec();
+        if (now - st->last_update >= 0.15) {
+            char live[144];
+            snprintf(live, sizeof(live), ",\"hexrex_progress\":{\"tokens\":%u,\"decode_tok_s\":%.2f}", st->received,
+                     (st->received - 1u) / (now - st->first_token));
+            sb_append(&chunk, live);
+            st->last_update = now;
+        }
+    }
+    sb_append(&chunk, "}\n\n");
     if (!send_all(st->cfd, chunk.data, chunk.len)) st->alive = false;
     sb_free(&chunk);
 }
@@ -1550,6 +1571,17 @@ static void sse_emit_tool_call(sse_stream_t *st, const char *tc_obj, size_t len)
     sb_append(&chunk, "]},\"finish_reason\":null}]}\n\n");
     if (!send_all(st->cfd, chunk.data, chunk.len)) st->alive = false;
     sb_free(&chunk);
+}
+
+/* Byte-level BPE can split a UTF-8 code point across model tokens.
+ * Keep its leading bytes in pend until a complete JSON string can be sent. */
+static size_t sse_complete_prefix(const char *s, size_t n) {
+    if (!n) return 0;
+    size_t i = n - 1;
+    while (i && ((unsigned char)s[i] & 0xc0) == 0x80) --i;
+    unsigned char lead = (unsigned char)s[i];
+    size_t need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+    return n - i < need ? i : n;
 }
 
 static void sse_feed_piece(sse_stream_t *st, const char *piece, size_t plen) {
@@ -1589,7 +1621,7 @@ static void sse_feed_piece(sse_stream_t *st, const char *piece, size_t plen) {
             }
             size_t hold = sse_partial_suffix(st->pend.data, st->pend.len, k_think_close, 1u);
             if (st->pend.len > hold) {
-                size_t emit = st->pend.len - hold;
+                size_t emit = sse_complete_prefix(st->pend.data, st->pend.len - hold);
                 sse_emit_text(st, "reasoning_content", st->pend.data, emit);
                 sb_erase_prefix(&st->pend, emit);
             }
@@ -1645,7 +1677,7 @@ static void sse_feed_piece(sse_stream_t *st, const char *piece, size_t plen) {
 
         size_t hold = sse_partial_suffix(st->pend.data, st->pend.len, k_content_tags, 2u);
         if (st->pend.len > hold) {
-            size_t emit = st->pend.len - hold;
+            size_t emit = sse_complete_prefix(st->pend.data, st->pend.len - hold);
             sse_emit_text(st, "content", st->pend.data, emit);
             sb_erase_prefix(&st->pend, emit);
         }
@@ -1655,6 +1687,8 @@ static void sse_feed_piece(sse_stream_t *st, const char *piece, size_t plen) {
 
 static void sse_flush_eof(sse_stream_t *st) {
     if (!st->alive || st->pend.len == 0u) return;
+    st->pend.len = sse_complete_prefix(st->pend.data, st->pend.len);
+    st->pend.data[st->pend.len] = 0;
     if (st->mode == SSE_MODE_THINK) {
         sse_emit_text(st, "reasoning_content", st->pend.data, st->pend.len);
     } else if (st->mode == SSE_MODE_TOOL) {
@@ -1755,10 +1789,10 @@ static void stop_filter_free(stop_filter_t *sf) {
     sb_free(&sf->buf);
 }
 
-static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
+static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body, bool metrics) {
     sbuf_t prompt_str;
     sb_init(&prompt_str, 4096);
-    int max_tokens = 128;
+    int max_tokens = ctx->max_seq;
     bool stream = false;
     hexrex_sampler_cfg_t sampler;
     size_t sys_prefix_bytes = 0u;
@@ -1774,6 +1808,7 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
     }
 
     pthread_mutex_lock(&ctx->req_mu);
+    atomic_store(&ctx->prefilled, 0u);
     atomic_store_explicit(&ctx->req_cancel, 0, memory_order_release);
 
     srv_job_t *job = &ctx->cur_job;
@@ -1804,9 +1839,9 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
     }
     sb_free(&prompt_str);
 
-    if (job->n_prompt <= 0) {
+    if (job->n_prompt <= 0 || job->n_prompt >= ctx->max_seq) {
         pthread_mutex_unlock(&ctx->req_mu);
-        const char *err = "{\"error\":{\"message\":\"Failed to tokenize prompt\"}}";
+        const char *err = "{\"error\":{\"message\":\"Prompt too long or failed to tokenize\"}}";
         send_http_response(cfd, "400 Bad Request", "application/json", err, strlen(err));
         return;
     }
@@ -1851,21 +1886,38 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
         stop_filter_init(&sf, &stops, &sst, NULL);
         if (!sst.alive) atomic_store_explicit(&ctx->req_cancel, 1, memory_order_release);
 
+        bool failed = false;
         int hit_eos = 0;
+        double heartbeat = hexrex_now_sec();
         for (;;) {
             hexrex_cpl_t cpl;
             if (!hexrex_ring_cq_pop(ctx->ring, &cpl)) {
                 if (atomic_load_explicit(&ctx->ring->shutdown, memory_order_acquire) != 0u) break;
+                /* A write also detects a browser abort before the first token. */
+                if (metrics && sst.alive && hexrex_now_sec() - heartbeat > 0.5) {
+                    heartbeat = hexrex_now_sec();
+                    bool cooling = atomic_load(&ctx->cooling);
+                    if (!sst.received || cooling) {
+                        char line[192];
+                        int n = snprintf(line, sizeof(line),
+                                         "data: {\"hexrex_prefill\":{\"tokens\":%u,\"total\":%d,\"cooling\":%s}}\n\n",
+                                         atomic_load(&ctx->prefilled), job->n_prompt, cooling ? "true" : "false");
+                        sst.alive = send_all(cfd, line, (size_t)n);
+                        if (!sst.alive) atomic_store_explicit(&ctx->req_cancel, 1, memory_order_release);
+                    }
+                }
                 struct timespec ts = {0, 100000};
                 nanosleep(&ts, NULL);
                 continue;
             }
             atomic_fetch_add_explicit(&ctx->ring_ops, 1u, memory_order_relaxed);
             if (cpl.status != 0) {
+                failed = cpl.status < 0;
                 hit_eos = (cpl.checksum != 0u);
                 break;
             }
             if (!sst.alive || sf.triggered) continue;
+            if (metrics && ++sst.received == 1u) sst.first_token = sst.last_update = hexrex_now_sec();
             int32_t tid = (int32_t)cpl.checksum;
             char *piece = hexrex_tok_decode(ctx->tok, &tid, 1);
             if (piece) {
@@ -1878,7 +1930,11 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
         }
         stop_filter_flush_eof(&sf);
         sse_flush_eof(&sst);
-        if (sst.alive) {
+        if (sst.alive && failed) {
+            const char *err = "data: {\"error\":{\"message\":\"Inference failed. Check device memory and KV "
+                              "storage.\"}}\n\ndata: [DONE]\n\n";
+            (void)send_all(cfd, err, strlen(err));
+        } else if (sst.alive) {
             sbuf_t fin;
             sb_init(&fin, 256);
             sb_append(&fin, "data: {\"id\":\"");
@@ -1887,7 +1943,20 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
             sb_append(&fin, ctx->model_id);
             sb_append(&fin, "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"");
             sb_append(&fin, sst.num_tool_calls > 0 ? "tool_calls" : ((hit_eos || sf.triggered) ? "stop" : "length"));
-            sb_append(&fin, "\"}]}\n\ndata: [DONE]\n\n");
+            sb_append(&fin, "\"}]");
+            /* Snapshot the worker's final rates while this request still owns
+             * the job. The global /metrics may already refer to another client
+             * by the time the browser has processed the final event. */
+            if (metrics) {
+                char stats[256];
+                snprintf(stats, sizeof(stats),
+                         ",\"hexrex_metrics\":{\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,"
+                         "\"completion_tokens\":%d,\"prompt_tokens\":%d,\"prefix_reused\":%d,\"dflash2_accept\":%.2f}",
+                         job->prefill_tok_s, job->gen_count > 1 ? job->decode_tok_s : 0.0, job->gen_count,
+                         job->n_prompt, job->prefix_reused, job->dflash2_accept);
+                sb_append(&fin, stats);
+            }
+            sb_append(&fin, "}\n\ndata: [DONE]\n\n");
             (void)send_all(cfd, fin.data, fin.len);
             sb_free(&fin);
         }
@@ -1898,6 +1967,7 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
         sb_init(&raw_buf, 1024);
         stop_filter_t sf;
         stop_filter_init(&sf, &stops, NULL, &raw_buf);
+        bool failed = false;
         int n_gen = 0, hit_eos = 0;
         for (;;) {
             hexrex_cpl_t cpl;
@@ -1909,6 +1979,7 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
             }
             atomic_fetch_add_explicit(&ctx->ring_ops, 1u, memory_order_relaxed);
             if (cpl.status != 0) {
+                failed = cpl.status < 0;
                 hit_eos = (cpl.checksum != 0u);
                 break;
             }
@@ -1927,6 +1998,13 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body) {
         const bool stopped = (hit_eos != 0 || sf.triggered);
         stop_filter_free(&sf);
 
+        if (failed) {
+            sb_free(&raw_buf);
+            pthread_mutex_unlock(&ctx->req_mu);
+            const char *err = "{\"error\":{\"message\":\"Inference failed. Check device memory and KV storage.\"}}";
+            send_http_response(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
+            return;
+        }
         sbuf_t reasoning, content, tc_json;
         sb_init(&reasoning, 512);
         sb_init(&content, 512);
@@ -2179,9 +2257,16 @@ static void handle_client(srv_ctx_t *ctx, int cfd) {
         int n = snprintf(buf, sizeof(buf),
                          "{\"status\":\"ok\",\"engine\":\"hexrex\",\"arch\":\"%s\","
                          "\"target\":\"Hexagon v81 / Fold8 Ultra\",\"model\":\"%s\","
-                         "\"dflash2\":%s,\"tree_nodes\":%d,\"adaptive_tree\":%s}",
+                         "\"dflash2\":%s,\"tree_nodes\":%d,\"adaptive_tree\":%s,"
+                         "\"max_seq\":%d,\"resident_seq\":%u,\"cdsp\":%s}",
                          ctx->is_qwen4 ? "qwen4" : "lfm3", ctx->model_id, ctx->use_draft ? "true" : "false",
-                         ctx->tree_nodes, ctx->use_draft && ctx->dstate.adaptive_tree ? "true" : "false");
+                         ctx->tree_nodes, ctx->use_draft && ctx->dstate.adaptive_tree ? "true" : "false", ctx->max_seq,
+                         ctx->is_qwen4 ? (uint32_t)ctx->max_seq : ctx->state.resident_seq,
+                         ctx->dsp && hexrex_sess_is_cdsp(ctx->dsp) &&
+                                 (ctx->is_qwen4 ? ctx->qstate.dsp_ring_active
+                                                : (ctx->state.dsp_ring_active && ctx->model.all_layers_ring_ready))
+                             ? "true"
+                             : "false");
         send_http_response(cfd, "200 OK", "application/json", buf, (size_t)n);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
         char buf[384];
@@ -2216,7 +2301,9 @@ static void handle_client(srv_ctx_t *ctx, int cfd) {
         send_http_response(cfd, "200 OK", "application/json", buf, (size_t)n);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
-        handle_chat_completions(ctx, cfd, body);
+        handle_chat_completions(ctx, cfd, body, false);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions?metrics=1") == 0) {
+        handle_chat_completions(ctx, cfd, body, true);
     } else {
         const char *nf = "{\"error\":{\"message\":\"Not Found\"}}";
         send_http_response(cfd, "404 Not Found", "application/json", nf, strlen(nf));
@@ -2255,7 +2342,8 @@ int main(int argc, char **argv) {
     int port = 8080;
     bool adaptive_tree = false;
     int tree_nodes = 33;
-    int max_seq = 2048;
+    int max_seq = 0;
+    int resident_seq = LFM3_RESIDENT;
     int ram_budget_mb = 2048;
     int nthreads = 4;
     bool ufs_stream = true;
@@ -2282,6 +2370,8 @@ int main(int argc, char **argv) {
             tree_nodes = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc)
             max_seq = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--resident-seq") == 0 && i + 1 < argc)
+            resident_seq = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ram-budget-mb") == 0 && i + 1 < argc)
             ram_budget_mb = atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-ufs-stream") == 0)
@@ -2292,15 +2382,15 @@ int main(int argc, char **argv) {
             use_cpu = true;
     }
 
-    if (!model_path || !tok_path) {
+    if (!model_path || !tok_path || (custom_model_id && strlen(custom_model_id) > 96u)) {
         fprintf(stderr,
                 "Usage: %s --model <lfm3_or_qwen4.hxr> --tokenizer <tokenizer.json> "
                 "[--draft <dflash2.hxr>] [--engram <table.hxen>] [--ram-budget-mb 2048] "
-                "[--tree-nodes 33] [--adaptive-tree] [--host 127.0.0.1] [--port 8080] [--threads 4] [--cpu]\n",
+                "[--max-seq N] [--resident-seq N] [--tree-nodes 33] [--adaptive-tree] [--host 127.0.0.1] [--port 8080] "
+                "[--threads 4] [--cpu]\n",
                 argv[0]);
         return 1;
     }
-    if (max_seq < 64) max_seq = 64;
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -2321,6 +2411,14 @@ int main(int argc, char **argv) {
     ctx.is_qwen4 = (arch == HXR_ARCH_QWEN4_35B_A3B);
     if (adaptive_tree && tree_nodes > (int)DF2_FOLD8_MAX_NODES) tree_nodes = DF2_FOLD8_MAX_NODES;
     ctx.tree_nodes = tree_nodes;
+    if (!max_seq) max_seq = ctx.is_qwen4 ? 2048 : (int)LFM3_CONTEXT;
+    if (resident_seq > max_seq) resident_seq = max_seq;
+    if (max_seq < 64 || (!ctx.is_qwen4 && (max_seq > (int)LFM3_CONTEXT || resident_seq < 64 ||
+                                           resident_seq > (int)LFM3_RESIDENT || max_seq > resident_seq * 11))) {
+        fprintf(stderr, "[ERROR] Invalid --max-seq or --resident-seq (LFM3 needs 64..24576 resident rows and up to 11x "
+                        "total, max 262144)\n");
+        return 1;
+    }
     ctx.max_seq = max_seq;
     ctx.model_id = custom_model_id ? custom_model_id : (ctx.is_qwen4 ? "qwen4-35b-a3b-hx4" : "lfm3-1.7b-hx4");
     pthread_mutex_init(&ctx.req_mu, NULL);
@@ -2328,6 +2426,8 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&ctx.cli_mu, NULL);
     pthread_cond_init(&ctx.cli_cv, NULL);
     atomic_init(&ctx.req_cancel, 0);
+    atomic_init(&ctx.prefilled, 0u);
+    atomic_init(&ctx.cooling, false);
     atomic_init(&ctx.total_requests, 0u);
     atomic_init(&ctx.total_tokens, 0u);
     atomic_init(&ctx.ring_ops, 0u);
@@ -2365,17 +2465,18 @@ int main(int argc, char **argv) {
         (void)qwen4_prefix_snap_init(&ctx.qsnap_post, &ctx.qmodel, (uint32_t)max_seq, false);
     } else {
         if (lfm3_model_load(&ctx.model, model_path, ctx.dsp) != HEXREX_OK ||
-            lfm3_state_alloc(&ctx.state, &ctx.model, (uint32_t)max_seq, 64u) != HEXREX_OK) {
+            lfm3_state_alloc(&ctx.state, &ctx.model, (uint32_t)resident_seq, 64u) != HEXREX_OK) {
             fprintf(stderr, "[ERROR] Failed to load LFM3 model: %s\n", model_path);
             return 1;
         }
-        (void)lfm3_prefix_snap_init(&ctx.snap_sys, (uint32_t)max_seq, false);
-        (void)lfm3_prefix_snap_init(&ctx.snap_turn, (uint32_t)max_seq, true);
-        (void)lfm3_prefix_snap_init(&ctx.snap_post, (uint32_t)max_seq, false);
+        (void)lfm3_prefix_snap_init(&ctx.snap_sys, (uint32_t)resident_seq, false);
+        (void)lfm3_prefix_snap_init(&ctx.snap_turn, (uint32_t)resident_seq, true);
+        (void)lfm3_prefix_snap_init(&ctx.snap_post, (uint32_t)resident_seq, false);
 
         if (draft_path) {
             if (dflash2_model_load(&ctx.draft, draft_path, ctx.dsp) != HEXREX_OK ||
-                dflash2_state_alloc_for_pair(&ctx.dstate, &ctx.draft, &ctx.model, (uint32_t)max_seq) != HEXREX_OK) {
+                dflash2_state_alloc_for_pair(&ctx.dstate, &ctx.draft, &ctx.model, (uint32_t)resident_seq) !=
+                    HEXREX_OK) {
                 fprintf(stderr, "[ERROR] Failed to load DFlash2 drafter: %s\n", draft_path);
                 return 1;
             }
@@ -2391,6 +2492,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     hexrex_ring_init(ctx.ring);
+#ifdef __ANDROID__
+    ctx.thermal = AThermal_acquireManager();
+#endif
     pthread_create(&ctx.worker_tid, NULL, inference_worker_main, &ctx);
     while (!atomic_load_explicit(&ctx.ring->dsp_ready, memory_order_acquire)) {
         struct timespec ts = {0, 100000};
@@ -2481,6 +2585,9 @@ int main(int argc, char **argv) {
 
     atomic_store_explicit(&ctx.ring->shutdown, 1u, memory_order_release);
     pthread_join(ctx.worker_tid, NULL);
+#ifdef __ANDROID__
+    if (ctx.thermal) AThermal_releaseManager(ctx.thermal);
+#endif
     free(ctx.ring);
     if (ctx.is_qwen4) {
         qwen4_prefix_snap_free(&ctx.qsnap_sys);

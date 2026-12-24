@@ -194,12 +194,32 @@ static int test_tree_vs_seq_lfm3(const char *hxr_path) {
     printf("[TEST_DFLASH2] Tree vs Sequential LFM3 logits max_abs_diff=%.6f (gate < 1e-3)\n", max_diff);
     printf("[TEST_DFLASH2] Post-Commit Conv-7+KV state max_abs_diff=%.6f (gate < 1e-3)\n", post_diff);
 
+    /* Move a nonempty prefix to a shared per-layer working pair. Validate
+     * all logits for a batch and a subsequent single-row decode. */
+    int paging = lfm3_state_page_kv(&st_tree, 704u);
+    if (paging == HEXREX_OK) {
+        for (uint32_t n = 2u; n > 0u; --n) {
+            if (lfm3_forward_seq(&m, &st_seq, post_toks, n, false, false, lg_seq) != HEXREX_OK ||
+                lfm3_forward_seq(&m, &st_tree, post_toks, n, false, false, lg_tree) != HEXREX_OK ||
+                memcmp(lg_seq, lg_tree, LFM3_VOCAB * sizeof(float))) {
+                paging = HEXREX_ERR_INVALID;
+                break;
+            }
+        }
+    }
+    lfm3_state_reset(&st_tree);
+    if (st_tree.paged || st_tree.max_seq != 128u || st_tree.cur_pos) paging = HEXREX_ERR_INVALID;
     free(lg_seq);
     free(lg_tree);
     lfm3_state_free(&st_seq);
     lfm3_state_free(&st_tree);
     lfm3_model_free(&m);
 
+    if (paging != HEXREX_OK) {
+        fprintf(stderr, "[FAIL] Paged KV vs resident logits or reset mismatch!\n");
+        return 1;
+    }
+    printf("[TEST_DFLASH2] Paged KV, resident logits and reset: BIT-EXACT PASS\n");
     if (max_diff >= 1e-3f || post_diff >= 1e-3f) {
         fprintf(stderr, "[FAIL] Tree/commit mismatch vs sequential!\n");
         return 1;

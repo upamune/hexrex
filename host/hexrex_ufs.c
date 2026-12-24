@@ -125,8 +125,10 @@ int hexrex_ufs_cache_init_shared(hexrex_ufs_cache_t *c, hexrex_dsp_session_t *ds
     c->ram_budget_bytes = ram_budget_bytes;
     c->evict_page_cache = evict_page_cache;
 
+#ifdef POSIX_FADV_RANDOM
     /* Advise kernel that this file is accessed randomly (2.1x faster than O_DIRECT on Android UFS 4.0) */
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
 
     uint64_t nslots = ram_budget_bytes / c->slot_stride;
     if (nslots < 1u) nslots = 1u;
@@ -265,9 +267,11 @@ static int ufs_cache_pin_slot_impl(hexrex_ufs_cache_t *c, uint32_t layer, uint32
         double t0 = hexrex_now_sec();
         int rc = pread_exact(c->fd, slot_data, c->slab_bytes, file_offset);
         double dt = hexrex_now_sec() - t0;
+#ifdef POSIX_FADV_DONTNEED
         if (rc == HEXREX_OK && c->evict_page_cache) {
             (void)posix_fadvise(c->fd, (off_t)file_offset, (off_t)c->slab_bytes, POSIX_FADV_DONTNEED);
         }
+#endif
 
         pthread_mutex_lock(&c->mu);
         c->read_sec += dt;
@@ -474,7 +478,9 @@ int hexrex_engram_open(hexrex_engram_ufs_t *e, const char *path, bool evict_page
         e->fd = -1;
         return HEXREX_ERR_FORMAT;
     }
+#ifdef POSIX_FADV_RANDOM
     (void)posix_fadvise(e->fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
     return HEXREX_OK;
 }
 
@@ -517,10 +523,12 @@ static void engram_head_worker(uint32_t h_start, uint32_t h_end, void *arg) {
             atomic_compare_exchange_strong(&j->first_err, &expected, rc);
             break;
         }
+#ifdef POSIX_FADV_DONTNEED
         if (e->evict_page_cache) {
             uint64_t pg_off = off & ~4095ULL;
             (void)posix_fadvise(e->fd, (off_t)pg_off, (off_t)(off - pg_off + rb), POSIX_FADV_DONTNEED);
         }
+#endif
         hexrex_engram_dequant_row(j->out_vec + (size_t)h * D, row_buf, D);
     }
     if (row_buf != stack_buf) free(row_buf);

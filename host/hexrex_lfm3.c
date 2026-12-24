@@ -14,6 +14,8 @@
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
+#include <errno.h>
+#include <unistd.h>
 
 #include "../include/hexrex_lfm3.h"
 
@@ -247,7 +249,7 @@ void lfm3_model_free(lfm3_model_t *m) {
 int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, uint32_t max_batch) {
     if (!st || !m || max_seq == 0 || max_batch == 0) return HEXREX_ERR_INVALID;
     memset(st, 0, sizeof(*st));
-    st->max_seq = max_seq;
+    st->max_seq = st->resident_seq = max_seq;
     st->max_batch = max_batch;
     st->acts_fd = -1;
 
@@ -298,15 +300,20 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
         } else {
             st->off_gqa_desc[l] = cur;
             cur = lfm3_align128(cur + sizeof(hexrex_gqa_desc_t));
-            st->off_k_cache[l] = cur;
-            cur = lfm3_align128(cur + (uint64_t)max_seq * kv_dim * sizeof(uint16_t));
-            st->off_v_cache[l] = cur;
-            cur = lfm3_align128(cur + (uint64_t)max_seq * kv_dim * sizeof(uint16_t));
             st->off_tree_k[l] = cur;
             cur = lfm3_align128(cur + (uint64_t)max_batch * kv_dim * sizeof(uint16_t));
             st->off_tree_v[l] = cur;
             cur = lfm3_align128(cur + (uint64_t)max_batch * kv_dim * sizeof(uint16_t));
         }
+    }
+    /* Group the 11 K/V pairs so their space can also hold a single
+     * 262144-row pair without binding another DMA-BUF. */
+    for (uint32_t l = 0; l < LFM3_NUM_LAYERS; ++l) {
+        if (m->layers[l].type == 0u) continue;
+        st->off_k_cache[l] = cur;
+        cur = lfm3_align128(cur + (uint64_t)max_seq * kv_dim * sizeof(uint16_t));
+        st->off_v_cache[l] = cur;
+        cur = lfm3_align128(cur + (uint64_t)max_seq * kv_dim * sizeof(uint16_t));
     }
     st->acts_bytes = (size_t)cur;
 
@@ -363,9 +370,11 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
             st->commit_desc->tree_v_off[a_idx] = st->off_tree_v[l];
             a_idx++;
 
-            if (m->weights_ring_ready) {
+            {
                 hexrex_gqa_desc_t *gd = (hexrex_gqa_desc_t *)lfm3_arena_ptr(st->acts_arena, st->off_gqa_desc[l]);
                 memset(gd, 0, sizeof(*gd));
+                gd->sliding_win = (m->layers[l].type == 2u) ? LFM3_SLIDING_WIN : 0u;
+                if (!m->weights_ring_ready) continue;
                 gd->q_off = st->off_q;
                 gd->k_off = st->off_k;
                 gd->v_off = st->off_v;
@@ -382,7 +391,6 @@ int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, 
                 gd->num_heads = LFM3_HEADS;
                 gd->num_kv_heads = LFM3_KV_HEADS;
                 gd->head_dim = LFM3_HEAD_DIM;
-                gd->sliding_win = (m->layers[l].type == 2u) ? LFM3_SLIDING_WIN : 0u;
                 gd->norm_eps = eps;
                 gd->attn_scale = attn_scale;
             }
@@ -406,8 +414,98 @@ oom:
     return HEXREX_ERR_NOMEM;
 }
 
+#define KV_ROW_BYTES (LFM3_KV_HEADS * LFM3_HEAD_DIM * sizeof(uint16_t))
+
+/* Stop using separate K/V pairs only when a request outgrows resident memory.
+ * Both layouts use absolute positions on the DSP, including RoPE and sliding
+ * attention. Only the backing file wraps sliding rows. No KV requantization. */
+static void kv_layout(lfm3_state_t *st, uint32_t limit, bool paged) {
+    uint64_t base = 0;
+    for (uint32_t l = 0; l < LFM3_NUM_LAYERS; ++l) {
+        if (!st->off_k_cache[l]) continue;
+        if (!base) base = st->off_k_cache[l];
+        uint64_t k = paged ? base : st->off_k_cache[l];
+        uint64_t v = paged ? base + limit * KV_ROW_BYTES : st->off_v_cache[l];
+        st->k_cache[l] = lfm3_arena_ptr(st->acts_arena, k);
+        st->v_cache[l] = lfm3_arena_ptr(st->acts_arena, v);
+        hexrex_gqa_desc_t *gd = lfm3_arena_ptr(st->acts_arena, st->off_gqa_desc[l]);
+        gd->k_cache_off = k;
+        gd->v_cache_off = v;
+    }
+    st->max_seq = limit;
+    st->paged = paged;
+    st->needs_full_inval = true;
+}
+
+static int kv_io(lfm3_state_t *st, uint32_t l, bool sliding, uint32_t start, uint32_t end, bool save) {
+    if (sliding && end - start > LFM3_SLIDING_WIN) start = end - LFM3_SLIDING_WIN;
+    for (uint32_t side = 0; side < 2; ++side) {
+        uint8_t *data = (uint8_t *)(side ? st->v_cache[l] : st->k_cache[l]);
+        off_t base = (off_t)(2 * l + side) * LFM3_CONTEXT * KV_ROW_BYTES;
+        for (uint32_t row = start; row < end;) {
+            uint32_t slot = sliding ? row % LFM3_SLIDING_WIN : row;
+            uint32_t count = end - row;
+            if (sliding && count > LFM3_SLIDING_WIN - slot) count = LFM3_SLIDING_WIN - slot;
+            size_t remaining = count * KV_ROW_BYTES;
+            off_t offset = base + slot * KV_ROW_BYTES;
+            uint8_t *ptr = data + row * KV_ROW_BYTES;
+            while (remaining) {
+                ssize_t n =
+                    save ? pwrite(st->kv_file, ptr, remaining, offset) : pread(st->kv_file, ptr, remaining, offset);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return HEXREX_ERR_IO;
+                remaining -= (size_t)n;
+                offset += n;
+                ptr += n;
+            }
+            row += count;
+        }
+    }
+    return HEXREX_OK;
+}
+
+int lfm3_state_page_kv(lfm3_state_t *st, uint32_t limit) {
+    if (!st || !st->acts_arena || st->paged || limit <= st->resident_seq || limit > LFM3_CONTEXT)
+        return HEXREX_ERR_INVALID;
+    uint32_t first = 0;
+    while (first < LFM3_NUM_LAYERS && !st->off_k_cache[first]) ++first;
+    if (first == LFM3_NUM_LAYERS || st->off_k_cache[first] + 2 * limit * KV_ROW_BYTES > st->acts_bytes)
+        return HEXREX_ERR_NOMEM;
+    if (st->cur_pos && st->dsp_ring_active) {
+        /* Publish dirty KV and conv lines before reusing the resident arena. */
+        hexrex_cmd_t flush = {.opcode = HEXREX_OP_NOP, .flags = HEXREX_FLAG_SKIP_CACHE_INVAL};
+        int rc = hexrex_sess_ring_exec_batch(st->acts_sess, &flush, NULL, 1u);
+        if (rc != HEXREX_OK) return rc;
+    }
+#ifdef __ANDROID__
+    char tmp[] = "/data/local/tmp/hexrex-kv-XXXXXX";
+#else
+    char tmp[] = "/tmp/hexrex-kv-XXXXXX";
+#endif
+    st->kv_file = mkstemp(tmp);
+    if (st->kv_file < 0) return HEXREX_ERR_IO;
+    if (unlink(tmp) != 0) {
+        close(st->kv_file);
+        return HEXREX_ERR_IO;
+    }
+    for (uint32_t l = first; l < LFM3_NUM_LAYERS && st->cur_pos; ++l) {
+        if (!st->off_k_cache[l]) continue;
+        hexrex_gqa_desc_t *gd = lfm3_arena_ptr(st->acts_arena, st->off_gqa_desc[l]);
+        if (kv_io(st, l, gd->sliding_win != 0, 0, st->cur_pos, true) != HEXREX_OK) {
+            close(st->kv_file);
+            return HEXREX_ERR_IO;
+        }
+    }
+    kv_layout(st, limit, true);
+    return HEXREX_OK;
+}
+
 void lfm3_state_reset(lfm3_state_t *st) {
     if (!st) return;
+    if (st->paged) {
+        close(st->kv_file);
+        kv_layout(st, st->resident_seq, false);
+    }
     st->cur_pos = 0;
     st->needs_full_inval = true;
     for (uint32_t l = 0; l < LFM3_NUM_LAYERS; ++l) {
@@ -419,6 +517,7 @@ void lfm3_state_reset(lfm3_state_t *st) {
 
 void lfm3_state_free(lfm3_state_t *st) {
     if (!st) return;
+    if (st->paged) close(st->kv_file);
     if (st->dsp_ring_active && st->acts_sess) {
         hexrex_sess_unbind_arena(st->acts_sess, 0u);
     }
@@ -456,7 +555,7 @@ void lfm3_prefix_snap_free(lfm3_prefix_snap_t *snap) {
 
 int lfm3_state_save_snap(const lfm3_model_t *m, const lfm3_state_t *st, const int32_t *tokens, uint32_t n_tokens,
                          const float *last_logits, lfm3_prefix_snap_t *snap) {
-    if (!m || !st || !tokens || !snap || !snap->tokens || !snap->conv_snap) return HEXREX_ERR_INVALID;
+    if (!m || !st || st->paged || !tokens || !snap || !snap->tokens || !snap->conv_snap) return HEXREX_ERR_INVALID;
     if (n_tokens == 0u || n_tokens > snap->max_tokens || n_tokens != st->cur_pos) return HEXREX_ERR_INVALID;
     /* Ensure DSP conv_state is flushed to host DMA-BUF before copying if ring-active! */
     if (st->dsp_ring_active && m->dsp) {
@@ -488,7 +587,7 @@ int lfm3_state_save_snap(const lfm3_model_t *m, const lfm3_state_t *st, const in
 }
 
 int lfm3_state_restore_snap(const lfm3_model_t *m, lfm3_state_t *st, const lfm3_prefix_snap_t *snap) {
-    if (!m || !st || !snap || !snap->valid || snap->cur_pos > st->max_seq) return HEXREX_ERR_INVALID;
+    if (!m || !st || st->paged || !snap || !snap->valid || snap->cur_pos > st->max_seq) return HEXREX_ERR_INVALID;
     uint32_t c_idx = 0u;
     const size_t layer_elems = (size_t)LFM3_CONV_STATE * LFM3_HIDDEN;
     for (uint32_t l = 0u; l < LFM3_NUM_LAYERS && c_idx < LFM3_NUM_CONV_LAYERS; ++l) {
@@ -735,6 +834,20 @@ static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st,
             cmds[nc++] = make_linear_cmd(M, st->off_norm, &lw->gate_proj, st->off_gate, mid);
 
             memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            if (st->paged && st->cur_pos) {
+                const uint32_t pos = st->cur_pos;
+                uint32_t begin = lw->type == 2u && pos > LFM3_SLIDING_WIN ? pos - LFM3_SLIDING_WIN : 0u;
+                int rc = kv_io(st, l, lw->type == 2u, begin, pos, false);
+                if (rc != HEXREX_OK) return rc;
+                for (uint32_t side = 0; side < 2; ++side) {
+                    uint16_t *buf = side ? st->v_cache[l] : st->k_cache[l];
+                    cmds[nc++] = (hexrex_cmd_t){.opcode = HEXREX_OP_NOP,
+                                                .flags = HEXREX_FLAG_SKIP_CACHE_FLUSH,
+                                                .a_va = (uint8_t *)buf - st->acts_arena + begin * KV_ROW_BYTES,
+                                                .sync_in_bytes = (uint32_t)((pos - begin) * KV_ROW_BYTES)};
+                }
+                memset(&cmds[nc], 0, sizeof(cmds[nc]));
+            }
             cmds[nc].opcode = HEXREX_OP_GQA_ATTN_HVX;
             cmds[nc].flags = mid | HEXREX_FLAG_ATTN_HAS_GATE | (tree_mode ? HEXREX_FLAG_TREE_VERIFY : 0u);
             cmds[nc].m = M;
@@ -743,6 +856,20 @@ static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st,
             cmds[nc].a_va = st->off_gqa_desc[l];
             nc++;
 
+            if (st->paged) {
+                for (uint32_t side = 0; side < 2; ++side) {
+                    uint16_t *buf = side ? st->v_cache[l] : st->k_cache[l];
+                    cmds[nc++] = (hexrex_cmd_t){.opcode = HEXREX_OP_NOP,
+                                                .flags = HEXREX_FLAG_SKIP_CACHE_INVAL,
+                                                .c_va = (uint8_t *)buf - st->acts_arena + st->cur_pos * KV_ROW_BYTES,
+                                                .sync_out_bytes = (uint32_t)(M * KV_ROW_BYTES)};
+                }
+                int rc = hexrex_sess_ring_exec_batch(m->dsp, cmds, NULL, nc);
+                if (rc != HEXREX_OK) return rc;
+                nc = 0;
+                rc = kv_io(st, l, lw->type == 2u, st->cur_pos, st->cur_pos + M, true);
+                if (rc != HEXREX_OK) return rc;
+            }
             cmds[nc++] = make_linear_cmd(M, st->off_norm, &lw->o_proj, st->off_op, mid);
         }
 
@@ -897,6 +1024,7 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
                              uint32_t M, bool tree_mode, bool compute_all_logits, bool capture_taps, float *out_logits,
                              hexrex_topk_row_t *out_topk, hexrex_topk64_row_t *out_topk64, uint32_t k_top) {
     if (!m || !st || !tokens || M == 0 || M > st->max_batch) return HEXREX_ERR_INVALID;
+    if (tree_mode && st->paged) return HEXREX_ERR_INVALID;
     if (!tree_mode && st->cur_pos + M > st->max_seq) return HEXREX_ERR_INVALID;
 
     const float eps = m->hxr.hdr.norm_eps;
@@ -1033,6 +1161,7 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
 
             const float *inv_freq = (lw->type == 1u) ? m->inv_freq_full : m->inv_freq_sliding;
 
+            if (st->paged && kv_io(st, l, lw->type == 2u, 0, st->cur_pos, false) != HEXREX_OK) return HEXREX_ERR_IO;
             /* Per-head Q/K RMSNorm + Precomputed-trig FP32 RoPE + KV Cache/Tree Store */
             for (uint32_t r = 0; r < M; ++r) {
                 const uint32_t pos = pos_ids[r];
@@ -1068,6 +1197,8 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
                 }
             }
 
+            if (st->paged && kv_io(st, l, lw->type == 2u, st->cur_pos, st->cur_pos + M, true) != HEXREX_OK)
+                return HEXREX_ERR_IO;
             /* Parallel SIMD GQA Attention (4 query heads per KV head) + per-head sigmoid gate */
             lfm3_attn_job_t ajob = {st, lw, pos_ids, parent_idx, l, M, tree_mode, attn_scale};
             const uint32_t total_heads = M * LFM3_HEADS;
@@ -1215,7 +1346,7 @@ int lfm3_forward_tree_topk64(const lfm3_model_t *m, lfm3_state_t *st, const int3
 
 int lfm3_commit_tree_path(const lfm3_model_t *m, lfm3_state_t *st, const uint32_t *accepted_nodes,
                           uint32_t num_accept) {
-    if (!m || !st || !accepted_nodes || num_accept == 0 || num_accept > 64u) return HEXREX_ERR_INVALID;
+    if (!m || !st || st->paged || !accepted_nodes || num_accept == 0 || num_accept > 64u) return HEXREX_ERR_INVALID;
     if (st->cur_pos + num_accept > st->max_seq) return HEXREX_ERR_INVALID;
 
     if (st->dsp_ring_active && m->all_layers_ring_ready) {

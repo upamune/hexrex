@@ -38,6 +38,8 @@ extern "C" {
 #define LFM3_CONV_WIDTH  7u
 #define LFM3_CONV_STATE  6u
 #define LFM3_SLIDING_WIN 256u
+#define LFM3_CONTEXT     262144u
+#define LFM3_RESIDENT    24576u
 #define LFM3_VOCAB       128000u
 
 /* Exact DFlash2 tap layer indices */
@@ -92,6 +94,9 @@ typedef struct {
 
 typedef struct {
     uint32_t max_seq;
+    uint32_t resident_seq;
+    int kv_file; /* Unlinked, per-request FP16 backing store while paging. */
+    bool paged;
     uint32_t cur_pos; /* Number of committed tokens in cache */
 
     /* Contiguous 128B-aligned DMA-BUF / shared activation arena for zero-copy CDSP SPSC ring */
@@ -194,6 +199,9 @@ int lfm3_model_load(lfm3_model_t *m, const char *hxr_path, hexrex_dsp_session_t 
 void lfm3_model_free(lfm3_model_t *m);
 
 int lfm3_state_alloc(lfm3_state_t *st, const lfm3_model_t *m, uint32_t max_seq, uint32_t max_batch);
+/* Switch a resident state to sequential attention, preserving its committed prefix.
+ * Reset restores the resident layout and releases the temporary storage. */
+int lfm3_state_page_kv(lfm3_state_t *st, uint32_t limit);
 void lfm3_state_reset(lfm3_state_t *st);
 void lfm3_state_free(lfm3_state_t *st);
 

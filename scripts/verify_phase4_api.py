@@ -24,9 +24,10 @@ import urllib.request
 import numpy as np
 
 SRV_BIN   = os.path.abspath("build/host/hexrex-server")
-MODEL_HXR = "/home/antigravity/models/hxr/lfm3-1.7b-hx4.hxr"
-DRAFT_HXR = "/home/antigravity/models/hxr/lfm3-dflash2-hx4.hxr"
-TOK_PATH  = "/home/antigravity/models/LFM3-1.7B/tokenizer.json"
+MODEL_DIR = os.environ.get("HEXREX_MODEL_DIR", "/home/antigravity/models")
+MODEL_HXR = os.path.join(MODEL_DIR, "hxr", "lfm3-1.7b-hx4.hxr")
+DRAFT_HXR = os.path.join(MODEL_DIR, "hxr", "lfm3-dflash2-hx4.hxr")
+TOK_PATH  = os.path.join(MODEL_DIR, "LFM3-1.7B", "tokenizer.json")
 PORT      = 18080
 PORT_Q4   = 18081
 BASE      = f"http://127.0.0.1:{PORT}"
@@ -179,6 +180,7 @@ def main():
         st, body = wait_health(proc, BASE)
         hjson = json.loads(body)
         assert st == 200 and hjson["arch"] == "lfm3" and hjson["dflash2"] is True
+        assert hjson["max_seq"] == 262144 and hjson["resident_seq"] == 24576 and not hjson["cdsp"]
         print(f"[1/8] GET /health -> {st} {body}")
 
         st, ct, html = http_get(BASE, "/")
@@ -255,6 +257,17 @@ def main():
         s_content = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
         assert "<think>" not in s_content and "</think>" not in s_content
         assert len(chunks) >= 2 and (len(s_reason) > 0 or len(s_content) > 0)
+        assert all("hexrex_progress" not in c and "hexrex_metrics" not in c for c in chunks)
+        st, _, measured = http_post_json(BASE, "/v1/chat/completions?metrics=1", {
+            "messages": [{"role": "user", "content": "Say hello in C."}],
+            "max_tokens": 24, "stream": True,
+        })
+        frames = [json.loads(line[6:]) for line in measured.splitlines() if line.startswith("data: {")]
+        stats = frames[-1]["hexrex_metrics"]
+        assert st == 200 and stats["completion_tokens"] == 24 and stats["prompt_tokens"] > 0
+        assert stats["decode_tok_s"] > 0 and "data: [DONE]" in measured
+        assert "".join(c["choices"][0]["delta"].get("content", "") for c in frames if "choices" in c) == s_content
+        assert "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in frames if "choices" in c) == s_reason
         print(f"[6/8] SSE Structured Stream -> {len(chunks)} chunks | reasoning={s_reason[:50]!r} | content={s_content[:50]!r}")
 
         # 7. OpenAI system + tools + multi-turn tool_calls + role=tool + stop + chunked + concurrent /health
