@@ -238,6 +238,17 @@ int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const 
                                 dflash2_state_t *ds, int32_t anchor_tok, uint32_t tree_nodes, uint32_t remaining,
                                 int32_t *out_tokens, uint32_t *out_num_tokens);
 
+/* Borrow the complete current prefix including the anchor for this step only. */
+int dflash2_step_greedy_with_history(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm,
+                                     dflash2_state_t *ds, const int32_t *history, uint32_t hist_len,
+                                     uint32_t tree_nodes, uint32_t remaining, int32_t *out_tokens,
+                                     uint32_t *out_num_tokens);
+
+/* Extend a valid draft tree with matching history continuations in the draft top-16.
+ * history ends at the verified root. max_nodes excludes that root. */
+void dflash2_extend_history(dflash2_tree_t *tree, uint32_t max_nodes, const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                            const int32_t *history, uint32_t hist_len);
+
 /* Execute one full DFlash2 speculative cycle with temperature / top_k / top_p / min_p / repeat_penalty sampling:
  *   - Uses deterministic best-first tree + coupled exact target sampling at each tree node
  *   - Mathematically 100% unbiased (P(emit v) == p_target(v)) AND bit-for-bit identical to

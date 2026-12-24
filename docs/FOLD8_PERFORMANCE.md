@@ -103,7 +103,9 @@ The goal is at least **250 generated tokens per second** throughout everyday Jap
 
 With `--adaptive-tree`, the Japanese path evaluates the 16-way transition probabilities only for expanded parents. It reuses each row for other paths reaching the same predecessor token at the same depth. The draft head still returns the full log-sum-exp for the packed vocabulary.
 
-Use the same build, full HX4 weights and tokenizer for all runs. The first two dialogues helped choose the vocabulary. The script asks six pairs of questions and feeds the previous answer into each follow-up. It uses greedy decoding, allows the remaining context and rejects empty or truncated replies. Run the server commands separately, stopping each server with Ctrl+C before starting the next one. Run the corresponding Python command in another terminal. Use fresh output paths under `build/`.
+The CLI and server also check whether an expanded path repeats text from this request. For each of the first 16 tree rows, they look back up to 4,096 positions in the serialized prompt and verified output. The longest match of 2 to 16 tokens wins, with ties going to the most recent occurrence. The search follows existing children and proposes at most one missing child per match. The new token must be a non-special ID in DFlash2’s top 16 at that depth. This adds at most eight rows without exceeding the configured tree cap. LFM3 verifies these rows in the same pass as the original candidates. No history pointer survives the step.
+
+Use the same build, full HX4 weights and tokenizer for all runs. The first two dialogues helped choose the vocabulary. The first three helped choose the history search limits. The script asks six pairs of questions and feeds the previous answer into each follow-up. It uses greedy decoding, allows the remaining context and rejects empty or truncated replies. Run the server commands separately, stopping each server with Ctrl+C before starting the next one. Run the corresponding Python command in another terminal. Use fresh output paths under `build/`.
 
 ```sh
 root=/data/local/tmp/hexrex

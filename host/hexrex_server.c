@@ -487,9 +487,9 @@ static void *inference_worker_main(void *arg) {
                 uint32_t pos_before = ctx->state.cur_pos;
                 int32_t anchor = next_tok;
                 if (greedy) {
-                    rc = dflash2_step_greedy_bounded(&ctx->model, &ctx->state, &ctx->draft, &ctx->dstate, anchor,
-                                                     (uint32_t)job->tree_nodes, (uint32_t)(job->max_tokens - n_gen),
-                                                     chunk, &n_acc);
+                    rc = dflash2_step_greedy_with_history(&ctx->model, &ctx->state, &ctx->draft, &ctx->dstate, hist,
+                                                          hist_len, (uint32_t)job->tree_nodes,
+                                                          (uint32_t)(job->max_tokens - n_gen), chunk, &n_acc);
                 } else {
                     rc = dflash2_step_sampled(&ctx->model, &ctx->state, &ctx->draft, &ctx->dstate, anchor,
                                               (uint32_t)job->tree_nodes, &job->sampler, hist, hist_len, chunk, &n_acc);

@@ -1092,6 +1092,63 @@ static int32_t df2_try_child(dflash2_tree_t *tree, uint32_t parent, int32_t tok,
     return (int32_t)j;
 }
 
+/* Search backwards so equal-length matches favor recent text. At most
+ * one block of path tokens is needed, including the root and its prefix. */
+static uint32_t df2_match_suffix(const dflash2_tree_t *tree, uint32_t row, const int32_t *history, uint32_t n) {
+    int32_t key[DF2_BLOCK];
+    uint32_t len = 0;
+    while (row) {
+        if (row >= tree->num_rows || len >= DF2_BLOCK) return n;
+        key[len++] = tree->tokens[row];
+        row = (uint32_t)tree->parent_idx[row];
+    }
+    for (uint32_t i = n; i && len < DF2_BLOCK;) key[len++] = history[--i];
+    uint32_t best = 1u, next = n;
+    const uint32_t anchor = n - 1u;
+    const uint32_t floor = anchor > 4096u ? anchor - 4096u : 0u;
+    for (uint32_t end = anchor; end > best && end > floor; --end) {
+        if (history[end - 1u] != key[0] || history[end - 2u] != key[1]) continue;
+        uint32_t match = 2u;
+        while (match < len && match < end && history[end - 1u - match] == key[match]) ++match;
+        if (match > best) {
+            best = match;
+            next = end;
+            if (best == len) break;
+        }
+    }
+    return next;
+}
+
+/* A prompt or earlier answer may repeat inside a predicted branch.
+ * Follow shared edges, then add only the first missing child if the
+ * drafter also proposed it. Never displace an existing candidate. */
+void dflash2_extend_history(dflash2_tree_t *tree, uint32_t max_nodes, const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                            const int32_t *history, uint32_t hist_len) {
+    if (!history || hist_len < 3u || !tree || !cand || !tree->num_rows || tree->num_rows > DF2_FOLD8_MAX_NODES ||
+        tree->tokens[0] != history[hist_len - 1u])
+        return;
+    if (max_nodes > DF2_FOLD8_MAX_NODES) max_nodes = DF2_FOLD8_MAX_NODES;
+    const uint32_t seeds = tree->num_rows < 16u ? tree->num_rows : 16u;
+    uint32_t limit = max_nodes + 1u;
+    if (limit > tree->num_rows + 8u) limit = tree->num_rows + 8u;
+    for (uint32_t i = 0; i < seeds && tree->num_rows < limit; ++i) {
+        uint32_t parent = i;
+        uint32_t next = df2_match_suffix(tree, i, history, hist_len);
+        while (next < hist_len && tree->depth[parent] < DF2_BLOCK - 1u) {
+            int32_t tok = history[next++];
+            if ((uint32_t)tok >= DF2_MASK_TOKEN) break;
+            const int32_t *ids = cand[tree->depth[parent] + 1u];
+            uint32_t j = 0;
+            while (j < DF2_SEL_TOPK && ids[j] != tok) ++j;
+            if (j == DF2_SEL_TOPK) break;
+            uint32_t rows = tree->num_rows;
+            int32_t child = df2_try_child(tree, parent, tok, limit);
+            if (child < 0 || tree->num_rows != rows) break;
+            parent = (uint32_t)child;
+        }
+    }
+}
+
 /* Prioritize two majority continuations, then follow frequent phrases
  * for up to eight more nodes. Include children added during each pass.
  * The anchor counts as one extra row beyond the user-specified cap. */
@@ -1528,7 +1585,8 @@ static void df2_lattice_worker(uint32_t idx_start, uint32_t idx_end, void *arg) 
 
 /* Run 5-layer bidirectional block-16 drafter + rank-256 candidate selector -> draft tree */
 static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm, dflash2_state_t *ds,
-                              int32_t anchor_tok, uint32_t tree_nodes, bool greedy, dflash2_tree_t *out_tree) {
+                              int32_t anchor_tok, uint32_t tree_nodes, bool greedy, const int32_t *history,
+                              dflash2_tree_t *out_tree) {
     const uint32_t c = ds->ctx_len;
     const uint32_t pending = ds->pending_ctx;
     if (c > ds->max_seq || pending > DF2_BLOCK || pending > c) return HEXREX_ERR_INVALID;
@@ -1894,6 +1952,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
     if (ds->adaptive_tree && tree_nodes > DF2_FOLD8_MAX_NODES) tree_nodes = DF2_FOLD8_MAX_NODES;
     build_tree(anchor_tok, c, tree_nodes, cand, lpo, out_tree, ds->adaptive_tree,
                ds->adaptive_tree && greedy && ds->code_prior, NULL, lazy ? &ljob : NULL);
+    if (lazy && history) dflash2_extend_history(out_tree, tree_nodes, cand, history, c + 1u);
     ds->last_tree_nodes = out_tree->num_rows - 1u;
     return HEXREX_OK;
 }
@@ -1977,9 +2036,9 @@ int dflash2_step_greedy(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_
     return dflash2_step_greedy_bounded(tm, ts, dm, ds, anchor_tok, tree_nodes, DF2_BLOCK, out_tokens, out_num_tokens);
 }
 
-int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm,
-                                dflash2_state_t *ds, int32_t anchor_tok, uint32_t tree_nodes, uint32_t remaining,
-                                int32_t *out_tokens, uint32_t *out_num_tokens) {
+static int df2_step_greedy(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm, dflash2_state_t *ds,
+                           int32_t anchor_tok, const int32_t *history, uint32_t tree_nodes, uint32_t remaining,
+                           int32_t *out_tokens, uint32_t *out_num_tokens) {
     if (!tm || !ts || !dm || !ds || !out_tokens || !out_num_tokens) return HEXREX_ERR_INVALID;
     if (ts->cur_pos != ds->ctx_len) return HEXREX_ERR_INVALID;
     if (ts->cur_pos >= ts->max_seq) return HEXREX_ERR_INVALID;
@@ -2011,7 +2070,7 @@ int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const 
     }
 
     /* 1. The opening and the learned draft use the same verification and dual commit. */
-    int rc = opening ? HEXREX_OK : dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, true, &tree);
+    int rc = opening ? HEXREX_OK : dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, true, history, &tree);
     if (rc != HEXREX_OK) return rc;
 
     dflash2_limit_tree(&tree, remaining);
@@ -2065,6 +2124,21 @@ int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const 
     }
     *out_num_tokens = n_out;
     return HEXREX_OK;
+}
+
+int dflash2_step_greedy_bounded(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm,
+                                dflash2_state_t *ds, int32_t anchor_tok, uint32_t tree_nodes, uint32_t remaining,
+                                int32_t *out_tokens, uint32_t *out_num_tokens) {
+    return df2_step_greedy(tm, ts, dm, ds, anchor_tok, NULL, tree_nodes, remaining, out_tokens, out_num_tokens);
+}
+
+int dflash2_step_greedy_with_history(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2_model_t *dm,
+                                     dflash2_state_t *ds, const int32_t *history, uint32_t hist_len,
+                                     uint32_t tree_nodes, uint32_t remaining, int32_t *out_tokens,
+                                     uint32_t *out_num_tokens) {
+    if (!ds || !history || !hist_len || hist_len - 1u != ds->ctx_len) return HEXREX_ERR_INVALID;
+    return df2_step_greedy(tm, ts, dm, ds, history[hist_len - 1u], history, tree_nodes, remaining, out_tokens,
+                           out_num_tokens);
 }
 
 int32_t dflash2_specinfer_reject_step(const float *p_target, const float *q_draft, uint32_t vocab_size,
@@ -2136,7 +2210,7 @@ int dflash2_step_sampled(const lfm3_model_t *tm, lfm3_state_t *ts, const dflash2
 
     /* 1. Deterministic best-first draft tree (depends only on prefix -> zero coupling bias!) */
     dflash2_tree_t tree;
-    int rc = dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, false, &tree);
+    int rc = dflash2_draft_tree(tm, dm, ds, anchor_tok, tree_nodes, false, NULL, &tree);
     if (rc != HEXREX_OK) return rc;
 
     /* 2. Single-pass target tree verification:

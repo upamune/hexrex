@@ -281,9 +281,9 @@ int main(int argc, char **argv) {
                     rc = dflash2_step_sampled(&model, &state, &draft, &dstate, next_tok, (uint32_t)tree_nodes, &sampler,
                                               hist_ids, hist_len, out_chunk, &n_acc);
                 } else {
-                    rc = dflash2_step_greedy_bounded(&model, &state, &draft, &dstate, next_tok, (uint32_t)tree_nodes,
-                                                     adaptive_tree ? (uint32_t)(max_tokens - n_gen) : DF2_BLOCK,
-                                                     out_chunk, &n_acc);
+                    rc = dflash2_step_greedy_with_history(
+                        &model, &state, &draft, &dstate, hist_ids, hist_len, (uint32_t)tree_nodes,
+                        adaptive_tree ? (uint32_t)(max_tokens - n_gen) : DF2_BLOCK, out_chunk, &n_acc);
                 }
                 if (rc != HEXREX_OK || n_acc == 0) {
                     fprintf(stderr, "[ERROR] DFlash2 decode failed at %d tokens (rc=%d)\n", n_gen, rc);

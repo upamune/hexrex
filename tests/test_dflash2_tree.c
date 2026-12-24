@@ -424,6 +424,72 @@ static int test_pending_context(void) {
     return failed;
 }
 
+static int test_history_tree(void) {
+    int32_t cand[DF2_BLOCK][DF2_SEL_TOPK] = {0};
+    dflash2_tree_t root = {.num_rows = 1, .tokens = {3}, .pos_ids = {10}, .parent_idx = {-1}};
+    /* The longer suffix 1,2,3 wins over the more recent 2,3. */
+    const int32_t hist[] = {1, 2, 3, 4, 5, 2, 3, 6, 1, 2, 3};
+    cand[1][15] = 4;
+    cand[1][0] = 6;
+    cand[2][0] = 5;
+    dflash2_tree_t tree = root;
+    dflash2_extend_history(&tree, 31, cand, hist, 11);
+    if (tree.num_rows != 2 || tree.tokens[1] != 4 || tree.depth[1] != 1 || tree.pos_ids[1] != 11 ||
+        tree.parent_idx[1] != 0)
+        return 1;
+    dflash2_extend_history(&tree, 1, cand, hist, 11);
+    if (tree.num_rows != 2) return 1;
+    dflash2_extend_history(&tree, 31, cand, hist, 11);
+    if (tree.num_rows != 3 || tree.tokens[2] != 5 || tree.depth[2] != 2 || tree.pos_ids[2] != 12 ||
+        tree.parent_idx[2] != 1)
+        return 1;
+    dflash2_limit_tree(&tree, 2);
+    if (tree.num_rows != 2) return 1;
+
+    tree = root;
+    /* Ties prefer the latest occurrence. A single token, a special
+     * continuation or a token missing from the shortlist never qualifies. */
+    const int32_t equal[] = {2, 3, 4, 2, 3, 6, 2, 3};
+    dflash2_extend_history(&tree, 31, cand, equal, 8);
+    if (tree.num_rows != 2 || tree.tokens[1] != 6) return 1;
+    tree = root;
+    cand[1][0] = DF2_MASK_TOKEN;
+    dflash2_extend_history(&tree, 31, cand, equal, 8);
+    const int32_t control[] = {2, 3, DF2_MASK_TOKEN, 2, 3};
+    dflash2_extend_history(&tree, 31, cand, control, 5);
+    const int32_t single[] = {3, 4, 3};
+    dflash2_extend_history(&tree, 31, cand, single, 3);
+    dflash2_extend_history(&tree, 31, cand, hist, 10);
+    if (tree.num_rows != 1) return 1;
+
+    /* The anchor alone suggests 7, outside the shortlist. An existing
+     * branch matches a longer phrase spanning the anchor. */
+    const int32_t phrase[] = {2, 3, 4, 5, 3, 4, 6, 2, 3, 7, 2, 3};
+    tree.num_rows = 2;
+    tree.tokens[1] = 4;
+    tree.depth[1] = 1;
+    tree.pos_ids[1] = 11;
+    tree.parent_idx[1] = 0;
+    cand[2][1] = 6;
+    dflash2_extend_history(&tree, 2, cand, phrase, 12);
+    if (tree.num_rows != 3 || tree.parent_idx[2] != 1 || tree.tokens[2] != 5) return 1;
+
+    /* Look back at most 4096 predecessor positions. */
+    int32_t long_hist[4100] = {2, 3, 4};
+    long_hist[4098] = 2;
+    long_hist[4099] = 3;
+    tree = root;
+    dflash2_extend_history(&tree, 31, cand, long_hist, 4100);
+    if (tree.num_rows != 1) return 1;
+    long_hist[2] = 2;
+    long_hist[3] = 3;
+    long_hist[4] = 4;
+    dflash2_extend_history(&tree, 31, cand, long_hist, 4100);
+    if (tree.num_rows != 2 || tree.tokens[1] != 4) return 1;
+    printf("[TEST_DFLASH2] Verified-history extensions and shortlist limits: PASS\n");
+    return 0;
+}
+
 static int test_answer_clock(void) {
     hexrex_answer_clock_t clock = {.thinking = true};
     const int32_t ids[] = {1, 2, 3, 4, 5};
@@ -448,6 +514,10 @@ static int test_answer_clock(void) {
 }
 
 int main(int argc, char **argv) {
+    if (test_history_tree() != 0) {
+        fprintf(stderr, "[FAIL] history tree extension\n");
+        return 1;
+    }
     if (test_answer_clock() != 0) {
         fprintf(stderr, "[FAIL] answer timing windows\n");
         return 1;
