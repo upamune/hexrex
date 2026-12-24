@@ -17,6 +17,7 @@ DIALOGUES = [
     ("東京から日帰りで行ける海の近くの散歩コースを教えて。", "鎌倉なら、午前中はどう回るといい？"),
 ]
 RATES = ("decode_tok_s", "answer_tok_s", "answer_tail32_tok_s", "answer_min32_tok_s")
+TARGET_TOK_S = 300
 
 
 def request(port, path, data=None):
@@ -104,8 +105,8 @@ def main():
                     messages.append({"role": "assistant", "content": result["choices"][0]["message"]["content"]})
     if args.reference:
         print("All generated IDs matched sequential LFM3 through EOS.")
-        if not args.cpu and slowest < 250.0:
-            print(f"Below 250 tok/s. Lowest measured rate {slowest:.4f} tok/s.")
+        if not args.cpu and slowest < TARGET_TOK_S:
+            print(f"Below {TARGET_TOK_S} tok/s. Lowest measured rate {slowest:.4f} tok/s.")
             return 2
     return 0
 

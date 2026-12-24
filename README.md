@@ -1,6 +1,6 @@
 # <img src="docs/brand/hexrex-readme.png" width="320" alt="HEXREX">
 
-Hexrex runs **LFM3-1.7B on the Hexagon v81 NPU** of a Galaxy Z Fold8 Ultra. Connect the phone over USB, start the server and chat in a browser on your computer. The model, tokenizer and HTTP server run on the phone.
+Hexrex runs **LFM3-1.7B on the Hexagon v81 NPU** of a Galaxy Z Fold8 Ultra. Chat offline in the [native Android app](android/README.md) or connect over USB and open the chat page in a browser on your computer. The model and tokenizer run on the phone.
 
 The engine is written in C11. Android talks directly to the compute DSP through FastRPC. The DSP runs HMX matrix kernels and HVX vector kernels under QuRT. The device path uses an unsigned protection domain on an unrooted phone. It requires neither QNN nor llama.cpp.
 
@@ -21,7 +21,11 @@ adb devices -l
 
 Look for `DSP Arch: 0x81`, `HMX Active: YES`, 8 MiB VTCM, unsigned PD and a successful turbo vote. Check the FP16 and HX4 cosine results. If the probe fails, inspect [the troubleshooting steps](#troubleshooting) before continuing.
 
-### First chat
+### Chat on the phone
+
+The [Android app](android/README.md) includes the inference engine and works without a computer after installation. Open **Hexrex**, wait for the green NPU indicator and send a message. Tap the speed below a reply for the answer body, final 32 tokens and slowest 32 tokens. The app saves conversations and drafts on the device. Building the APK requires the Android and Hexagon development tools.
+
+### First browser chat
 
 ```sh
 export HEXREX_MODEL_DIR="$PWD/build/fold8_models"
@@ -45,7 +49,7 @@ root=/data/local/tmp/hexrex
   --adaptive-tree --tree-nodes 31
 ```
 
-For the experimental Japanese greedy path, add `--ja-draft` after the other server arguments. See [measuring complete Japanese replies](docs/FOLD8_PERFORMANCE.md#measuring-complete-japanese-replies) for the sequential comparison and the 250 tok/s goal.
+For the experimental Japanese greedy path, add `--ja-draft` after the other server arguments. See [measuring complete Japanese replies](docs/FOLD8_PERFORMANCE.md#measuring-complete-japanese-replies) for the sequential comparison and the 300 tok/s goal.
 
 Use Ctrl+C to stop the foreground runner. The server listens on device loopback and has no authentication. Keep the ADB connection active while using it from the computer.
 

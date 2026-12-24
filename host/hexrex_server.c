@@ -39,6 +39,9 @@ typedef struct AThermalHeadroomThreshold AThermalHeadroomThreshold;
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#ifdef HEXREX_APP
+#include <sys/un.h>
+#endif
 #include <sys/select.h>
 
 #include "../include/hexrex_types.h"
@@ -2541,6 +2544,16 @@ int main(int argc, char **argv) {
         nanosleep(&ts, NULL);
     }
 
+#ifdef HEXREX_APP
+    /* The Android client speaks the same streaming protocol over an
+     * app-private socket. No TCP listener or network permission. */
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (strlen(bind_host) >= sizeof(addr.sun_path) || bind_host[0] != '/') return 1;
+    strcpy(addr.sun_path, bind_host);
+    unlink(addr.sun_path);
+    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sfd < 0) return 1;
+#else
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
         perror("socket");
@@ -2557,6 +2570,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[ERROR] Invalid bind host: %s\n", bind_host);
         return 1;
     }
+#endif
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind");
         return 1;
@@ -2566,11 +2580,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+#ifdef HEXREX_APP
+    fprintf(stderr, "[HEXREX SERVER] App socket ready. SPSC-ring=READY\n");
+    (void)port;
+#else
     fprintf(stderr,
             "[HEXREX SERVER] Listening on http://%s:%d | arch=%s | model=%s | dflash2=%s(tree=%d) | "
             "SPSC-ring=READY | PeakRSS=%.2f MiB\n",
             bind_host, port, ctx.is_qwen4 ? "qwen4" : "lfm3", ctx.model_id, ctx.use_draft ? "ON" : "OFF",
             ctx.tree_nodes, hexrex_get_peak_rss_bytes() / 1048576.0);
+#endif
     fflush(stderr);
 
     while (!g_stop) {
@@ -2583,7 +2602,9 @@ int main(int argc, char **argv) {
 
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) continue;
+#ifndef HEXREX_APP
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#endif
 
         pthread_mutex_lock(&ctx.cli_mu);
         bool can_spawn = (ctx.active_clients < SRV_MAX_CLIENTS);

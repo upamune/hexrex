@@ -1,0 +1,49 @@
+# Hexrex for Fold8
+
+Open **Hexrex** and wait for the green dot beside **LFM3 1.7B · NPU**. Tap an example to edit it or write a message. Send with the arrow or Ctrl + Enter. The square stops generation. Tap the number below an answer to inspect decode speed including reasoning, visible answer speed, the last 32 answer tokens and the slowest 32-token window. Input processing is timed separately.
+
+The top left button opens local conversations and drafts. The top right button creates a new conversation. Interrupted replies stay visible and are excluded from the next model input. The model has a combined 262,144-token context for formatted history, input, reasoning and answer.
+
+The Android client binds a separate engine process. It streams responses over a Unix socket in the app's private directory. The app has no Internet permission and needs no ADB connection after provisioning. It uses full HX4 LFM3-1.7B with greedy DFlash2, adaptive trees up to 31 nodes and the Japanese draft vocabulary. The NPU indicator requires both target and draft CDSP sessions. Do not run a separate Hexrex server or benchmark concurrently.
+
+## Build and install
+
+This is a local development build for Android user 0 on the Fold8. It uses a debug signing key in `~/.android/hexrex-local.jks` and enables `run-as` to provision the model. Keep the key for upgrades. Uninstalling deletes the models and local conversations. The APK alone does not contain the models.
+
+From the repository root, check the connected device and hardware as described in the [Fold8 instructions](../README.md#run-on-a-fold8). If the models are missing, use the fast variant to prepare them.
+
+```sh
+export HEXREX_MODEL_DIR="$PWD/build/fold8_models"
+adb devices -l
+./fold8.sh probe
+uv run --with huggingface_hub ./fold8.sh --fast --adaptive-tree --download --bench-only
+```
+
+The installer checks the SHA-256 of each file and reuses matching copies from the existing Fold8 deployment. It needs these paths under `HEXREX_MODEL_DIR`.
+
+- `hxr/lfm3-1.7b-hx4-full.hxr`
+- `hxr/lfm3-dflash2-hx4.hxr`
+- `LFM3-1.7B/tokenizer.json`
+
+To compile the APK, use JDK 21, Android platform 36, SDK build tools 36.0.0, NDK 27.1.12297006 and Hexagon SDK 6.7.0.0. Set `ANDROID_HOME`, `ANDROID_NDK_HOME` and `HEXAGON_SDK_ROOT` if the defaults in `build.sh` differ. Generate the FastRPC bindings with the SDK's qaic on a supported host. If building on a different machine, copy the generated directory and point `HEXREX_GEN` to it.
+
+```sh
+make BUILD=build/opt build/opt/gen/hexrex_dsp.h
+android/build.sh
+android/install.sh
+```
+
+The build embeds the DSP from the Fold8 prebuilt archive. For a separate v81 build, set `HEXREX_SKEL` to its shared library. The output is `build/chat/Hexrex.apk`. Use `SKIP_NATIVE=1` only when the host native sources, generated bindings and NDK flags have not changed.
+
+## Device checks
+
+The test APK uses separate chat preferences. The first check binds the engine and exercises a two-turn Japanese conversation through EOS. The second tests the UI, generation meter, cancellation, history and draft restoration. Each successful check ends with `INSTRUMENTATION_CODE: -1`. Reinstall the normal build after testing.
+
+```sh
+TEST_APP=1 android/build.sh
+android/install.sh
+adb shell am instrument --user 0 -w com.upamune.hexrex/.Smoke
+adb shell am instrument --user 0 -e ui true -w com.upamune.hexrex/.Smoke
+android/build.sh
+android/install.sh
+```

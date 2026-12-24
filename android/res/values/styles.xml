@@ -1,0 +1,11 @@
+<resources>
+    <color name="ink">#123D34</color>
+    <style name="Theme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F8F9F6</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">#13745A</item>
+        <item name="android:windowSplashScreenBackground">#F8F9F6</item>
+    </style>
+</resources>

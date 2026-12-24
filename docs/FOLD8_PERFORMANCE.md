@@ -97,7 +97,7 @@ prompt='Write a fast C dot product function.'
 
 ## Measuring complete Japanese replies
 
-The goal is at least **250 generated tokens per second** throughout everyday Japanese conversations, including the end of the answer. This is an open target. Short code benchmarks and prefill results do not establish chat speed.
+The goal is at least **300 generated tokens per second** throughout everyday Japanese conversations, including the end of the answer. This is an open target. Short code benchmarks and prefill results do not establish chat speed.
 
 `--ja-draft` enables an experimental vocabulary for greedy requests with a kana token in the serialized conversation. DFlash2 has room for 32,768 fixed rows and up to 512 additional prompt rows. The Japanese selection reserves the first 16,384 IDs, special tokens, CJK, kana, punctuation and byte fragments. The remaining rows follow the original codebook norm ranking. The target always scores the full 128,000-token vocabulary. Sampling and the specialized C prior retain their previous selection. The server repacks the same memory when switching selections. It invalidates the changed rows on CDSP before reusing a cached prefix.
 
@@ -123,7 +123,7 @@ python3 scripts/bench_japanese.py --reference build/ja-reference.jsonl --require
   --runs 3 --output build/ja-candidate.jsonl
 ```
 
-For the original shortlist, omit `--ja-draft` and `--require-ja`. Compare these builds in alternating order at comparable temperatures. Check the probe first, record the commit and verify that both `cdsp` and `draft_cdsp` are true on the draft server. The script checks all completion IDs against the reference and requires a natural stop. It exits with status 2 after a correct device comparison if any rate below misses 250 tok/s. Use `--cpu` only for a host functional check.
+For the original shortlist, omit `--ja-draft` and `--require-ja`. Compare these builds in alternating order at comparable temperatures. Check the probe first, record the commit and verify that both `cdsp` and `draft_cdsp` are true on the draft server. The script checks all completion IDs against the reference and requires a natural stop. It exits with status 2 after a correct device comparison if any of the following rates falls below 300 tok/s. Use `--cpu` only for a host functional check.
 
 | Worker metric | Timed work |
 | --- | --- |
