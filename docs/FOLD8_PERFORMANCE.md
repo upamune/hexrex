@@ -133,3 +133,20 @@ For the original shortlist, omit `--ja-draft` and `--require-ja`. Compare these 
 | `answer_min32_tok_s` | The slowest sliding window of 32 timed answer tokens, including the tail. |
 
 The clock counts generated IDs before HTTP buffering. It includes the time to detect EOS and flush pending state. EOS contributes no token. At a boundary inside a speculative step the whole step is charged to the window, giving a conservative rate. For shorter answers both window fields use the entire answer. The benchmark uses plain chat without tools or custom stop strings. Client delivery delays are outside these rates.
+
+### Fold8 measurements with blocked attention
+
+The previous v81 kernel converted up to 512 cached positions to FP32 in VTCM once for all queries. Longer prefixes fell back to per-query conversion. The updated kernel stages up to 416 positions at a time and carries the online maximum, denominator and unnormalized output across blocks. Sliding-window verification expands just the needed suffix. The scratch space fits the same 2 MiB. Tree ancestors and normalization are processed once at the end.
+
+The SM-F976Q ran the same ARM64 server from `1c7b472`, full HX4 weights, tokenizer, adaptive tree capped at 31 and `--ja-draft` with two DSP libraries. The first question was `週末に家でできる気分転換を、3つ教えて。` from the development set. Each row is a fresh process starting at Android thermal status 0. Reproduce the subset with `--dialogues 1 --first-turn-only` on both sides of the comparison above. Every run matched all 705 sequential greedy IDs through natural stop, including 295 answer tokens. Acceptance stayed at 2.66 tokens per cycle.
+
+| DSP in run order | Decode tok/s | Answer tok/s | Last 32 tok/s | Slowest 32 tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Blocked | 88.94 | 69.55 | 61.60 | 49.35 |
+| Original | 62.94 | 39.28 | 30.00 | 24.37 |
+| Original | 62.09 | 38.49 | 29.97 | 24.37 |
+| Blocked | 88.85 | 69.35 | 61.56 | 49.38 |
+
+A separate back-to-back test included the follow-up `そのうちお金がかからないものを一つ選んで、やり方を教えて。`. Both libraries reproduced all 1,188 IDs and both follow-ups began at thermal status 2. Original and blocked decode rates were 10.99 and 23.64 tok/s. Their slowest windows were 0.56 and 1.48 tok/s. Cooling time is included and varies between runs. This single exchange is insufficient to estimate steady-state speed across conversations.
+
+The device probe checks tree and bidirectional attention through 4,097 cached positions. Above 512 it requires bitwise agreement with the direct HVX path. At or below that boundary the bidirectional HMX path uses FP16 and is checked with cosine and maximum absolute error.

@@ -1436,6 +1436,14 @@ static inline void dsp_apply_rope_precomp(float *restrict v, const float *restri
     }
 }
 
+/* A complete block of keys visits every query before the next block.
+ * Keep the unnormalized output, running max and denominator in VTCM. */
+enum { FOLD8_GQA_BLOCK = 416, FOLD8_GQA_QUERIES = 32 * 16 };
+typedef struct {
+    float acc[FOLD8_GQA_QUERIES][128];
+    float peak[FOLD8_GQA_QUERIES], sum[FOLD8_GQA_QUERIES];
+} fold8_carry_t;
+_Static_assert(sizeof(fold8_carry_t) + FOLD8_GQA_BLOCK * 4096u <= VTCM_SIZE_MOE, "online attention scratch");
 typedef struct {
     const hexrex_gqa_desc_t *desc;
     const uint8_t *a_base;
@@ -1448,7 +1456,8 @@ typedef struct {
     uint32_t pos0;
     uint32_t flags;
     float *expanded; /* [K/V][4 heads][expanded_len][128] in VTCM */
-    uint32_t expanded_len;
+    uint32_t expanded_len, expanded_base;
+    fold8_carry_t *carry;
 } dsp_gqa_job_t;
 
 /* Expand committed KV once, retaining the conversion used for each dot
@@ -1461,7 +1470,7 @@ static void fold8_unpack_kv(uint32_t begin, uint32_t end, void *arg) {
     uint32_t len = j->expanded_len;
     for (uint32_t p = begin; p < end; ++p) {
         for (uint32_t h = 0; h < 4u; ++h) {
-            const uint32_t from = (p * 4u + h) * 128u;
+            const uint32_t from = ((j->expanded_base + p) * 4u + h) * 128u;
             const uint32_t to = (h * len + p) * 128u;
 #pragma unroll
             for (uint32_t which = 0; which < 2u; ++which) {
@@ -1694,7 +1703,23 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
          * independent dot products from the serial online softmax. */
         if (fold8) {
             uint32_t stop = tree_mode ? j->cur_pos : (bidir ? j->pos0 + j->M : pos_r + 1u);
-            for (uint32_t p = min_pos; p < stop; p += 32u) {
+            uint32_t from = min_pos;
+            int partial = 0;
+            if (expanded && j->carry) {
+                if (j->expanded_base) {
+                    from = j->expanded_base;
+                    n_seen = from;
+                    max_s = j->carry->peak[idx];
+                    sum_e = j->carry->sum[idx];
+                    memcpy(oh, j->carry->acc[idx], sizeof(local));
+                }
+                const uint32_t end = j->expanded_base + j->expanded_len;
+                if (end < stop) {
+                    stop = end;
+                    partial = 1;
+                }
+            }
+            for (uint32_t p = from; p < stop; p += 32u) {
                 uint32_t n = stop - p < 32u ? stop - p : 32u;
                 const uint16_t *key = kc16 + (size_t)p * kv_dim + kvh * 128u;
                 const uint16_t *val = vc16 + (size_t)p * kv_dim + kvh * 128u;
@@ -1702,9 +1727,9 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                 uint32_t h0 = 0u;
                 const float *ek = NULL;
                 if (expanded) {
-                    ek = j->expanded + 128u * (kvh * j->expanded_len + p);
+                    ek = j->expanded + 128u * (kvh * j->expanded_len + (p - j->expanded_base));
                     *(HVX_Vector *)scores = fold8_prefix_dots(qh, j->expanded + 128u * kvh * j->expanded_len,
-                                                              j->expanded_len, p, n, attn_scale);
+                                                              j->expanded_len, p - j->expanded_base, n, attn_scale);
                 } else {
                     for (; h0 + 8u <= n; h0 += 8u)
                         fold8_dots_f16(scores + h0, qh, key + h0 * kv_dim, kv_dim, attn_scale);
@@ -1782,6 +1807,12 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                     }
                 }
                 n_seen += n;
+            }
+            if (expanded && partial) {
+                j->carry->peak[idx] = max_s;
+                j->carry->sum[idx] = sum_e;
+                memcpy(j->carry->acc[idx], oh, sizeof(local));
+                continue;
             }
         }
         if (!tree_mode && !fold8) {
@@ -2202,7 +2233,7 @@ int hexrex_v81_gqa_attn_hvx(const hexrex_vtcm_t *vtcm, const hexrex_gqa_desc_t *
     if (kv_only) return HEXREX_OK;
 
     /* Stage 2: dense bidirectional draft attention or online HVX attention. */
-    dsp_gqa_job_t job = {desc, a_base, q_all, out_all, gate_all, tmeta, M, cur_pos, pos0, flags, NULL, 0};
+    dsp_gqa_job_t job = {desc, a_base, q_all, out_all, gate_all, tmeta, M, cur_pos, pos0, flags, NULL, 0, 0, NULL};
     if (vtcm && vtcm->base && vtcm->size >= VTCM_OFF_STATE && M >= 5u && KVH == 4u && H == 16u && D == 128u &&
         !(flags & HEXREX_FLAG_KV_F32)) {
         /* Stage 1 has published new KV entries. Tree rows live in
@@ -2213,9 +2244,35 @@ int hexrex_v81_gqa_attn_hvx(const hexrex_vtcm_t *vtcm, const hexrex_gqa_desc_t *
             draft_gqa_hmx(vtcm, &job, (uint32_t)len);
             return HEXREX_OK;
         }
-        if (len >= 16u && len <= VTCM_SIZE_MOE / (2u * 4u * 128u * sizeof(float))) {
+        /* Sliding tree verification never needs positions older than
+         * the earliest window. Use window-relative coordinates in VTCM. */
+        if (tree_mode && desc->sliding_win && len >= desc->sliding_win) {
+            uint32_t first = cur_pos;
+            for (uint32_t r = 0; r < M; r++)
+                if (tmeta->pos_ids[r] < first) first = tmeta->pos_ids[r];
+            if (first >= desc->sliding_win) job.expanded_base = first - (desc->sliding_win - 1u);
+        }
+        const uint64_t span = len - job.expanded_base;
+        if (span > 512u && len <= UINT32_MAX && M <= 32u && !desc->sliding_win &&
+            (tree_mode || (flags & HEXREX_FLAG_ATTN_BIDIR))) {
             job.expanded = (float *)hexrex_vtcm_moe_ptr(vtcm);
-            job.expanded_len = (uint32_t)len;
+            job.carry = (fold8_carry_t *)(job.expanded + FOLD8_GQA_BLOCK * 1024u);
+            for (uint32_t base = 0; base < len; base += job.expanded_len) {
+                const uint32_t left = (uint32_t)len - base;
+                job.expanded_base = base;
+                /* Preserve 32-position reduction boundaries. Keep enough valid
+                 * keys in the last block to allow an 8-position dot group. */
+                job.expanded_len = left <= FOLD8_GQA_BLOCK        ? left
+                                   : left < FOLD8_GQA_BLOCK + 16u ? FOLD8_GQA_BLOCK - 32u
+                                                                  : FOLD8_GQA_BLOCK;
+                hexrex_dsp_pool_parallel_for(g_active_hvx_pool, job.expanded_len, 4u, fold8_unpack_kv, &job);
+                hexrex_dsp_pool_parallel_for(g_active_hvx_pool, M * H, 2u, dsp_gqa_head_worker, &job);
+            }
+            return HEXREX_OK;
+        }
+        if (span >= 16u && span <= VTCM_SIZE_MOE / (2u * 4u * 128u * sizeof(float))) {
+            job.expanded = (float *)hexrex_vtcm_moe_ptr(vtcm);
+            job.expanded_len = (uint32_t)span;
             hexrex_dsp_pool_parallel_for(g_active_hvx_pool, job.expanded_len, 4u, fold8_unpack_kv, &job);
         }
     }

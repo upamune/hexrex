@@ -388,15 +388,17 @@ typedef struct __attribute__((aligned(128))) {
     hexrex_gqa_desc_t desc;
     hexrex_tree_meta_t meta;
     _Alignas(128) float q[16][2048], k[16][512], v[16][512], gates[16][16], out[16][2048];
-    uint16_t tk[8][512], tv[8][512], kc[513][512], vc[513][512];
+    uint16_t tk[8][512], tv[8][512], kc[4097][512], vc[4097][512];
 } gqa_test_t;
 
 static int check_gqa(hexrex_dsp_session_t *sess, bool bidir) {
     /* Cover every possible tail of the 32-key HVX block, then exercise
      * sliding windows, the VTCM boundary, and the direct fallback. */
-    static const uint32_t lengths[] = {16u, 31u, 145u, 257u, 511u, 512u, 513u};
+    static const uint32_t lengths[] = {16u,  31u,  145u, 257u, 511u,  512u,  513u,  513u,  832u,  832u,  833u,  833u,
+                                       847u, 847u, 848u, 848u, 1024u, 1024u, 1248u, 1248u, 2048u, 2048u, 4097u, 4097u};
     /* For DFlash2 the cache also contains the 16 draft rows. */
-    static const uint32_t prefixes[] = {0u, 1u, 15u, 16u, 17u, 63u, 95u, 128u, 145u, 192u, 223u, 239u, 240u, 241u};
+    static const uint32_t prefixes[] = {0u,   1u,   15u,  16u,  17u,  63u,  95u,  128u, 145u,  192u,  223u,  239u,
+                                        240u, 241u, 496u, 497u, 816u, 817u, 831u, 832u, 1008u, 1232u, 2032u, 4081u};
     const uint32_t count =
         32u + (bidir ? sizeof(prefixes) / sizeof(prefixes[0]) : sizeof(lengths) / sizeof(lengths[0]));
     double min_cos = 1, max_err = 0;
@@ -429,7 +431,7 @@ static int check_gqa(hexrex_dsp_session_t *sess, bool bidir) {
                                   .head_dim = 128u,
                                   .norm_eps = 1e-5f,
                                   .attn_scale = 1.f / sqrtf(128.f)};
-    for (uint32_t p = 0; p < 513u; ++p)
+    for (uint32_t p = 0; p < 4097u; ++p)
         for (uint32_t i = 0; i < 512u; ++i) {
             a->kc[p][i] = hexrex_f32_to_fp16(frand(1.f));
             a->vc[p][i] = hexrex_f32_to_fp16(frand(1.f));
@@ -441,7 +443,7 @@ static int check_gqa(hexrex_dsp_session_t *sess, bool bidir) {
             const uint32_t m = bidir ? 16u : (pass ? 8u : 4u);
             /* A nonzero window larger than the entire prefix selects the
              * original HVX path without masking any bidirectional keys. */
-            a->desc.sliding_win = bidir ? (pass ? 0u : 1024u) : ((l & 1u) ? 256u : 0u);
+            a->desc.sliding_win = bidir ? (pass ? 0u : 8192u) : ((l & 1u) ? 256u : 0u);
             g_rng = seed;
             for (uint32_t r = 0; r < (bidir ? 16u : 8u); ++r) {
                 a->meta.parent_idx[r] = r ? (int32_t)((r - 1u) / 2u) : -1;
@@ -467,8 +469,11 @@ static int check_gqa(hexrex_dsp_session_t *sess, bool bidir) {
             if (!pass) memcpy(reference, a->out, reference_bytes);
         }
         if (rc != HEXREX_OK || !isfinite(a->out[0][0])) break;
-        if (!bidir) {
-            if (memcmp(reference, a->out, reference_bytes) != 0) break;
+        if (!bidir || pos + 16u > 512u) {
+            if (memcmp(reference, a->out, reference_bytes) != 0) {
+                fprintf(stderr, "GQA mismatch bidir=%u pos=%u window=%u\n", bidir, pos, a->desc.sliding_win);
+                break;
+            }
         } else {
             /* HMX rounds queries, logits and probabilities to FP16. */
             double dot = 0, xx = 0, yy = 0;
@@ -494,10 +499,11 @@ done:
     if (a) hexrex_sess_free_shared(sess, a, sizeof(*a));
     if (w) hexrex_sess_free_shared(sess, w, 4096u);
     if (bidir)
-        printf("[PROBE BIDIR] M=16 KV=16..257 cos_min=%.9f max_err=%.7f matched=%u/%u rc=%d %s\n", min_cos, max_err,
-               passed, count, rc, passed == count ? "PASS" : "FAIL");
+        printf(
+            "[PROBE BIDIR] M=16 KV=16..4097 (bit exact above 512) cos_min=%.9f max_err=%.7f matched=%u/%u rc=%d %s\n",
+            min_cos, max_err, passed, count, rc, passed == count ? "PASS" : "FAIL");
     else
-        printf("[PROBE GQA] tree prefix 4 vs 8 rows, KV=16..513 exact=%u/%u rc=%d %s\n", passed, count, rc,
+        printf("[PROBE GQA] tree prefix 4 vs 8 rows, KV=16..4097 exact=%u/%u rc=%d %s\n", passed, count, rc,
                passed == count ? "PASS" : "FAIL");
     return passed == count;
 }

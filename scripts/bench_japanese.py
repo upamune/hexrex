@@ -56,6 +56,8 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="New JSONL file under build/")
     parser.add_argument("--reference", type=Path, help="Sequential output. Omit to record a sequential run.")
     parser.add_argument("--dialogues", type=int, choices=range(1, len(DIALOGUES)+1), default=len(DIALOGUES))
+    parser.add_argument("--first-turn-only", action="store_true",
+                        help="Measure only opening replies through EOS for matched-temperature comparisons")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--cpu", action="store_true", help="Host functional check only")
     parser.add_argument("--require-ja", action="store_true", help="Check the Japanese draft was selected")
@@ -79,11 +81,15 @@ def main():
             validate(row["result"])
             refs[row["dialogue"], row["turn"]] = row
     slowest = math.inf
+    if args.first_turn_only or args.dialogues < len(DIALOGUES):
+        print("Subset measurement. Run all dialogues and follow-ups to evaluate sustained chat speed.")
     print("run case.turn   generated  body    full    body  last32   min32   accept  °C")
     with args.output.open("x") as out:
         for run in range(1, args.runs + 1):
             for case, questions in enumerate(DIALOGUES[:args.dialogues], 1):
                 messages = []
+                if args.first_turn_only:
+                    questions = questions[:1]
                 for turn, q in enumerate(questions, 1):
                     messages.append({"role": "user", "content": q})
                     ref = refs.get((case, turn))
