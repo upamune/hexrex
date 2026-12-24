@@ -17,6 +17,7 @@ REMOTE_DIR="/data/local/tmp/hexrex"
 PORT="${HEXREX_PORT:-8080}"
 TREE_NODES="${HEXREX_TREE_NODES:-}"
 ADAPTIVE=""
+JA_DRAFT=""
 LFM3_NAME=lfm3-1.7b-hx4.hxr
 QUANT_EMBED=""
 SOAK_RUNS="${HEXREX_SOAK:-3}"
@@ -40,6 +41,7 @@ Usage:
   ./fold8.sh --no-build                Reuse existing build/hexagon + build/android binaries
   ./fold8.sh --port <PORT>             Local/device HTTP server port (default: 8080)
   ./fold8.sh --tree-nodes <N>          DFlash2 speculative tree size (default: 33)
+  ./fold8.sh --fast --adaptive-tree --ja-draft  Try Japanese greedy draft selection
   ./fold8.sh --fast --adaptive-tree    Choose the node count each cycle (cap: 31)
   ./fold8.sh --soak <N>                Thermal soak iterations for benchmark (default: 3)
 
@@ -90,6 +92,10 @@ while [[ $# -gt 0 ]]; do
         --tree-nodes)
             TREE_NODES="${2:-33}"
             shift 2
+            ;;
+        --ja-draft)
+            JA_DRAFT=--ja-draft
+            shift
             ;;
         --adaptive-tree)
             ADAPTIVE=--adaptive-tree
@@ -523,7 +529,7 @@ if [[ "$HAS_REMOTE_LFM3" != "0" && "$HAS_REMOTE_TOK" != "0" ]]; then
         echo ""
         before_benchmark
         echo "--- [Phase 2] LFM3-1.7B + DFlash2 (${ADAPTIVE:+adaptive max }tree=$TREE_NODES, greedy, 128 tok x $SOAK_RUNS soak runs) ---"
-        run_greedy "--draft $REMOTE_DIR/lfm3-dflash2-hx4.hxr $ADAPTIVE --tree-nodes $TREE_NODES --max-tokens 128 --soak $SOAK_RUNS"
+        run_greedy "--draft $REMOTE_DIR/lfm3-dflash2-hx4.hxr $ADAPTIVE $JA_DRAFT --tree-nodes $TREE_NODES --max-tokens 128 --soak $SOAK_RUNS"
         if [[ "$GREEDY_IDS," != "$BASELINE_IDS,"* ]]; then
             echo "[ERROR] DFlash2 greedy run 0 diverged from standalone token IDs"
             exit 1
@@ -571,7 +577,7 @@ if [[ "$BENCH_ONLY" -eq 0 && "$HAS_REMOTE_LFM3" != "0" && "$HAS_REMOTE_TOK" != "
     before_benchmark
     DRAFT_ARG=""
     if [[ "$HAS_REMOTE_DRAFT" != "0" ]]; then
-        DRAFT_ARG="--draft $REMOTE_DIR/lfm3-dflash2-hx4.hxr $ADAPTIVE --tree-nodes $TREE_NODES"
+        DRAFT_ARG="--draft $REMOTE_DIR/lfm3-dflash2-hx4.hxr $ADAPTIVE $JA_DRAFT --tree-nodes $TREE_NODES"
     fi
     adb -s "$DEV" forward "tcp:$PORT" "tcp:$PORT"
     echo ""

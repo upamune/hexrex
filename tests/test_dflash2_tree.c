@@ -15,6 +15,7 @@
 #include <string.h>
 #include <math.h>
 
+#include "../include/hexrex_decode_stats.h"
 #include "../include/hexrex_lfm3.h"
 #include "../include/hexrex_dflash2.h"
 
@@ -423,7 +424,34 @@ static int test_pending_context(void) {
     return failed;
 }
 
+static int test_answer_clock(void) {
+    hexrex_answer_clock_t clock = {.thinking = true};
+    const int32_t ids[] = {1, 2, 3, 4, 5};
+    hexrex_answer_step(&clock, ids, 2, 0, 3, 0.0, 2.0);
+    hexrex_answer_stats_t empty = hexrex_answer_finish(&clock, 2.0);
+    if (empty.tokens || empty.rate != 0.0) return 1;
+    /* Closing tag and two body tokens share a single slow block. */
+    hexrex_answer_step(&clock, ids, 5, 0, 3, 2.0, 5.0);
+    hexrex_answer_stats_t short_reply = hexrex_answer_finish(&clock, 6.0);
+    if (short_reply.tokens != 2u || short_reply.rate != 0.5 || short_reply.min_rate != 0.5) return 1;
+    for (unsigned i = 0; i < 32; ++i) {
+        hexrex_answer_step(&clock, ids, 1, 0, 3, 5.0 + i, 6.0 + i);
+    }
+    /* 32-token windows span [2,35], [2,36] and [5,37]. The last
+     * window also pays for EOS and the final cache flush. */
+    hexrex_answer_stats_t done = hexrex_answer_finish(&clock, 38.0);
+    if (done.tokens != 34u || done.rate != 34.0 / 36.0 || done.min_rate != 32.0 / 34.0 || done.tail_rate != 32.0 / 33.0)
+        return 1;
+    done = hexrex_answer_finish(&clock, 40.0);
+    if (done.min_rate != 32.0 / 35.0 || done.min_rate != done.tail_rate) return 1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (test_answer_clock() != 0) {
+        fprintf(stderr, "[FAIL] answer timing windows\n");
+        return 1;
+    }
     if (test_opening_tree() != 0) return 1;
     if (test_pending_context() != 0) return 1;
     if (test_best_first_tree() != 0) return 1;

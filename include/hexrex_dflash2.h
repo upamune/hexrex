@@ -22,6 +22,7 @@
 #include "hexrex_types.h"
 #include "hexrex_hxr.h"
 #include "hexrex_lfm3.h"
+#include "hexrex_tokenizer.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -184,6 +185,10 @@ int dflash2_state_alloc_for_model(dflash2_state_t *ds, const dflash2_model_t *dm
 /* Keep both models alive for the lifetime of the paired state. */
 int dflash2_state_alloc_for_pair(dflash2_state_t *ds, const dflash2_model_t *dm, const lfm3_model_t *tm,
                                  uint32_t max_seq);
+/* Optional tokenizer for Japanese greedy draft selection. Only used during allocation. */
+int dflash2_state_alloc_for_chat(dflash2_state_t *ds, const dflash2_model_t *dm, const lfm3_model_t *tm,
+                                 uint32_t max_seq, const hexrex_tokenizer_t *ja_tok);
+bool dflash2_prepare_request(dflash2_state_t *ds, const int32_t *prompt, uint32_t n, bool greedy);
 void dflash2_prepare_vocab(dflash2_state_t *ds, const int32_t *prompt, uint32_t n);
 void dflash2_state_reset(dflash2_state_t *ds);
 void dflash2_state_truncate(dflash2_state_t *ds, uint32_t new_ctx_len);

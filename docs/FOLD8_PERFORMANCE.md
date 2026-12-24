@@ -94,3 +94,40 @@ prompt='Write a fast C dot product function.'
     --chat --prompt "$prompt" --print-ids --max-tokens 128 --soak 3 \
     --draft lfm3-dflash2-hx4.hxr --tree-nodes 31 --adaptive-tree
 ```
+
+## Measuring complete Japanese replies
+
+The goal is at least **250 generated tokens per second** throughout everyday Japanese conversations, including the end of the answer. This is an open target. Short code benchmarks and prefill results do not establish chat speed.
+
+`--ja-draft` enables an experimental vocabulary for greedy requests with a kana token in the serialized conversation. DFlash2 has room for 32,768 fixed rows and up to 512 additional prompt rows. The Japanese selection reserves the first 16,384 IDs, special tokens, CJK, kana, punctuation and byte fragments. The remaining rows follow the original codebook norm ranking. The target always scores the full 128,000-token vocabulary. Sampling and the specialized C prior retain their previous selection. The server repacks the same memory when switching selections. It invalidates the changed rows on CDSP before reusing a cached prefix.
+
+With `--adaptive-tree`, the Japanese path evaluates the 16-way transition probabilities only for expanded parents. It reuses each row for other paths reaching the same predecessor token at the same depth. The draft head still returns the full log-sum-exp for the packed vocabulary.
+
+Use the same build, full HX4 weights and tokenizer for all runs. The first two dialogues helped choose the vocabulary. The script asks six pairs of questions and feeds the previous answer into each follow-up. It uses greedy decoding, allows the remaining context and rejects empty or truncated replies. Run the server commands separately, stopping each server with Ctrl+C before starting the next one. Run the corresponding Python command in another terminal. Use fresh output paths under `build/`.
+
+```sh
+root=/data/local/tmp/hexrex
+./fold8.sh server --model "$root/lfm3-1.7b-hx4-full.hxr" --tokenizer "$root/tokenizer.json"
+# In another terminal
+python3 scripts/bench_japanese.py --output build/ja-reference.jsonl
+```
+
+```sh
+root=/data/local/tmp/hexrex
+./fold8.sh server --model "$root/lfm3-1.7b-hx4-full.hxr" --tokenizer "$root/tokenizer.json" \
+  --draft "$root/lfm3-dflash2-hx4.hxr" --adaptive-tree --tree-nodes 31 --ja-draft
+# In another terminal
+python3 scripts/bench_japanese.py --reference build/ja-reference.jsonl --require-ja \
+  --runs 3 --output build/ja-candidate.jsonl
+```
+
+For the original shortlist, omit `--ja-draft` and `--require-ja`. Compare these builds in alternating order at comparable temperatures. Check the probe first, record the commit and verify that both `cdsp` and `draft_cdsp` are true on the draft server. The script checks all completion IDs against the reference and requires a natural stop. It exits with status 2 after a correct device comparison if any rate below misses 250 tok/s. Use `--cpu` only for a host functional check.
+
+| Worker metric | Timed work |
+| --- | --- |
+| `decode_tok_s` | All completion tokens after the first one, including reasoning. The first token comes from prefill. |
+| `answer_tok_s` | Timed tokens outside the thinking section, excluding the delimiters, from the first answer step through finalization. |
+| `answer_tail32_tok_s` | The last 32 timed answer tokens through finalization. |
+| `answer_min32_tok_s` | The slowest sliding window of 32 timed answer tokens, including the tail. |
+
+The clock counts generated IDs before HTTP buffering. It includes the time to detect EOS and flush pending state. EOS contributes no token. At a boundary inside a speculative step the whole step is charged to the window, giving a conservative rate. For shorter answers both window fields use the entire answer. The benchmark uses plain chat without tools or custom stop strings. Client delivery delays are outside these rates.

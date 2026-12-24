@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
     const char *dump_logits_path = NULL;
     int max_tokens = 32;
     int max_seq = 2048;
-    bool adaptive_tree = false;
+    bool adaptive_tree = false, ja_draft = false;
     int tree_nodes = 33; /* 33 draft nodes + 1 anchor = 34 rows (Fold8 Ultra Hexagon v81 default) */
     int nthreads = 4;
     int soak_runs = 1;
@@ -83,6 +83,8 @@ int main(int argc, char **argv) {
             max_seq = atoi(argv[++i]);
         else if (strcmp(argv[i], "--adaptive-tree") == 0)
             adaptive_tree = true;
+        else if (strcmp(argv[i], "--ja-draft") == 0)
+            ja_draft = true;
         else if (strcmp(argv[i], "--tree-nodes") == 0 && i + 1 < argc)
             tree_nodes = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc)
@@ -114,7 +116,7 @@ int main(int argc, char **argv) {
     if (!model_path) {
         fprintf(stderr,
                 "Usage: %s --model <lfm3.hxr> [--tokenizer <tokenizer.json>] "
-                "[--draft <dflash2.hxr>] [--tree-nodes 33] [--adaptive-tree] [--prompt \"...\"] "
+                "[--draft <dflash2.hxr>] [--tree-nodes 33] [--adaptive-tree] [--ja-draft] [--prompt \"...\"] "
                 "[--tokens 124894,...] [--max-tokens 32] [--dump-logits out.bin] "
                 "[--temperature 0.0] [--top-k 0] [--top-p 1.0] [--min-p 0.0] "
                 "[--repeat-penalty 1.0] [--seed 42] [--chat] [--threads 4] "
@@ -167,7 +169,8 @@ int main(int argc, char **argv) {
     bool use_draft = false;
     if (draft_path) {
         if (dflash2_model_load(&draft, draft_path, dsp) != HEXREX_OK ||
-            dflash2_state_alloc_for_pair(&dstate, &draft, &model, (uint32_t)max_seq) != HEXREX_OK) {
+            dflash2_state_alloc_for_chat(&dstate, &draft, &model, (uint32_t)max_seq, ja_draft ? tok : NULL) !=
+                HEXREX_OK) {
             fprintf(stderr, "[ERROR] Failed to load DFlash2 drafter: %s\n", draft_path);
             return 1;
         }
@@ -180,6 +183,7 @@ int main(int argc, char **argv) {
     (void)draft_path;
     (void)tree_nodes;
     (void)adaptive_tree;
+    (void)ja_draft;
 #endif
 
     int32_t prompt_ids[2048];
@@ -246,7 +250,8 @@ int main(int argc, char **argv) {
 #ifdef HEXREX_WITH_DFLASH2
         if (use_draft) {
             /* Prefill prompt while capturing taps for DFlash2 drafter KV cache! */
-            dflash2_prepare_vocab(&dstate, prompt_ids, (uint32_t)n_prompt);
+            if (dflash2_prepare_request(&dstate, prompt_ids, (uint32_t)n_prompt, !sampled_mode))
+                fprintf(stderr, "[DFlash2] Japanese draft active\n");
             int rc = dflash2_prefill_and_prime(&model, &state, &draft, &dstate, prompt_ids, (uint32_t)n_prompt, logits);
             if (rc != HEXREX_OK) {
                 fprintf(stderr, "[ERROR] DFlash2 prefill failed: %d\n", rc);

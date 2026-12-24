@@ -30,7 +30,7 @@ uv run --with huggingface_hub ./fold8.sh --fast --adaptive-tree --download
 
 If your Python environment already has `huggingface_hub`, run the command starting at `./fold8.sh`. The runner fetches [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) and [DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2), quantizes the weights, deploys them to `/data/local/tmp/hexrex`, runs the benchmarks and forwards the server port.
 
-Open **[127.0.0.1:8080](http://127.0.0.1:8080/)** when the server is listening. Enter inserts a newline. Use **⌘ Enter** or **Ctrl Enter** to send. The square button stops generation. The page shows a live decode estimate, then records measured prefill and decode rates for each answer. The count includes reasoning tokens. The browser holds the conversation until you start a new one or reload.
+Open **[127.0.0.1:8080](http://127.0.0.1:8080/)** when the server is listening. Enter inserts a newline. Use **⌘ Enter** or **Ctrl Enter** to send. The square button stops generation. The page shows a live decode estimate, then records measured prefill and decode rates for each answer. The generation total includes reasoning tokens. The answer line also shows the body rate, the last 32 tokens and the slowest 32-token window when available. The browser holds the conversation until you start a new one or reload.
 
 ### Start again with weights already on the phone
 
@@ -44,6 +44,8 @@ root=/data/local/tmp/hexrex
   --tokenizer "$root/tokenizer.json" \
   --adaptive-tree --tree-nodes 31
 ```
+
+For the experimental Japanese greedy path, add `--ja-draft` after the other server arguments. See [measuring complete Japanese replies](docs/FOLD8_PERFORMANCE.md#measuring-complete-japanese-replies) for the sequential comparison and the 250 tok/s goal.
 
 Use Ctrl+C to stop the foreground runner. The server listens on device loopback and has no authentication. Keep the ADB connection active while using it from the computer.
 
@@ -68,10 +70,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 | Route | What to inspect |
 | --- | --- |
-| `GET /health` | Check `cdsp`, `arch`, `dflash2`, `tree_nodes`, `adaptive_tree`, `max_seq` and `resident_seq`. |
+| `GET /health` | Check `cdsp`, `draft_cdsp`, `arch`, `dflash2`, `tree_nodes`, `adaptive_tree`, `max_seq` and `resident_seq`. |
 | `GET /v1/models` | The model ID accepted by local clients. |
 | `POST /v1/chat/completions` | JSON with usage and `hexrex_metrics`. Set `stream: true` for server-sent events with separate reasoning and answer deltas. |
-| `POST /v1/chat/completions?metrics=1` | Streaming extension used by the UI. Read `hexrex_prefill`, `hexrex_progress` and the finishing event's `hexrex_metrics`. |
+| `POST /v1/chat/completions?metrics=1` | Streaming clients receive `hexrex_prefill`, `hexrex_progress` and final `hexrex_metrics`. JSON clients also receive `hexrex_token_ids` for verification (excluding EOS). |
 | `GET /metrics` | Last completed request rates, cumulative counts, prefix reuse, RSS and temperature. |
 
 Clients send the conversation in `messages` each turn. The worker serializes inference and can reuse exact prefixes. Prefill throughput counts freshly processed tokens. Decode timing starts after the first token, so a one-token answer has no measured decode rate.

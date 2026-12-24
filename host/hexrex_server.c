@@ -56,6 +56,7 @@ typedef struct AThermalHeadroomThreshold AThermalHeadroomThreshold;
 #define SRV_MAX_CLIENTS   32
 
 #include "../include/hexrex_chat_ui.h"
+#include "../include/hexrex_decode_stats.h"
 
 /* ============================================================================
  * Server State + Lock-Free C11 SPSC Ring Worker + Multi-Turn Prefix Cache
@@ -77,6 +78,8 @@ typedef struct {
     double prefill_tok_s;
     double decode_tok_s;
     double dflash2_accept;
+    bool ja_draft;
+    hexrex_answer_stats_t answer;
     int gen_count;
     int prefix_reused;
 } srv_job_t;
@@ -248,6 +251,8 @@ static void *inference_worker_main(void *arg) {
     float *logits = (float *)malloc((size_t)vocab_sz * sizeof(float));
     int32_t *hist = (int32_t *)malloc(hist_cap * sizeof(int32_t));
     int32_t eos_id = hexrex_tok_eos_id(ctx->tok);
+    const int32_t think_open = hexrex_tok_find_id(ctx->tok, "<think>");
+    const int32_t think_close = hexrex_tok_find_id(ctx->tok, "</think>");
     atomic_store_explicit(&ctx->ring->dsp_ready, 1u, memory_order_release);
 
     while (!atomic_load_explicit(&ctx->ring->shutdown, memory_order_acquire)) {
@@ -266,6 +271,7 @@ static void *inference_worker_main(void *arg) {
 
         const bool has_penalty = (job->sampler.repeat_penalty > 1.0f || job->sampler.presence_penalty != 0.0f ||
                                   job->sampler.frequency_penalty != 0.0f);
+        job->ja_draft = false;
         const bool greedy = (job->sampler.temperature <= 0.0f && !has_penalty);
         uint32_t hist_len = (uint32_t)job->n_prompt;
         if (hist_len > hist_cap) hist_len = (uint32_t)hist_cap;
@@ -391,7 +397,8 @@ static void *inference_worker_main(void *arg) {
 
             uint32_t cur = matched;
             const uint32_t n_prompt = (uint32_t)job->n_prompt;
-            if (ctx->use_draft) dflash2_prepare_vocab(&ctx->dstate, job->prompt_ids, n_prompt);
+            if (ctx->use_draft)
+                job->ja_draft = dflash2_prepare_request(&ctx->dstate, job->prompt_ids, n_prompt, greedy);
             if (job->cache_prompt && job->sys_prefix_toks > 0 && (uint32_t)job->sys_prefix_toks > cur &&
                 (uint32_t)job->sys_prefix_toks < n_prompt) {
                 uint32_t sys_len = (uint32_t)job->sys_prefix_toks;
@@ -436,9 +443,11 @@ static void *inference_worker_main(void *arg) {
             }
         }
 
-        double t_dec0 = hexrex_now_sec();
+        hexrex_answer_clock_t answer = {.thinking = next_tok == think_open};
+        double t_dec0 = hexrex_now_sec(), step_begin = t_dec0;
         uint32_t cycles = 0u, accepted = 0u;
         while (!cancelled && n_gen < job->max_tokens && next_tok != eos_id) {
+            uint32_t before = hist_len;
             if (!srv_can_run(ctx)) {
                 cancelled = true;
                 break;
@@ -496,7 +505,6 @@ static void *inference_worker_main(void *arg) {
                     ctx->kv_len = ctx->state.cur_pos;
                 }
                 cycles++;
-                accepted += n_acc;
                 for (uint32_t a = 0u; a < n_acc && n_gen < job->max_tokens; ++a) {
                     next_tok = chunk[a];
                     if (next_tok == eos_id) break;
@@ -506,6 +514,7 @@ static void *inference_worker_main(void *arg) {
                     }
                     if (hist_len < hist_cap) hist[hist_len++] = next_tok;
                     n_gen++;
+                    accepted++;
                 }
             } else {
                 uint32_t pos_before = ctx->state.cur_pos;
@@ -533,6 +542,10 @@ static void *inference_worker_main(void *arg) {
                 if (hist_len < hist_cap) hist[hist_len++] = next_tok;
                 n_gen++;
             }
+            double step_end = hexrex_now_sec();
+            hexrex_answer_step(&answer, hist + before, hist_len - before, think_open, think_close, step_begin,
+                               step_end);
+            step_begin = step_end;
         }
 
         /* Keep the drafter's physical KV up to date even if generation was cancelled. */
@@ -562,7 +575,9 @@ static void *inference_worker_main(void *arg) {
             }
         }
 
-        double dec_sec = hexrex_now_sec() - t_dec0;
+        double end = hexrex_now_sec();
+        double dec_sec = end - t_dec0;
+        job->answer = hexrex_answer_finish(&answer, end);
         job->gen_count = n_gen;
         job->decode_tok_s = (n_gen > 1 ? (n_gen - 1) : 0) / (dec_sec > 1e-9 ? dec_sec : 1e-9);
         job->dflash2_accept = cycles ? ((double)accepted / (double)cycles) : 1.0;
@@ -1789,6 +1804,19 @@ static void stop_filter_free(stop_filter_t *sf) {
     sb_free(&sf->buf);
 }
 
+static void append_generation_metrics(sbuf_t *out, const srv_job_t *job) {
+    char stats[512];
+    snprintf(stats, sizeof(stats),
+             ",\"hexrex_metrics\":{\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,"
+             "\"completion_tokens\":%d,\"prompt_tokens\":%d,\"prefix_reused\":%d,\"dflash2_accept\":%.2f,"
+             "\"ja_draft\":%s,\"answer_tokens\":%u,\"answer_tok_s\":%.4f,\"answer_tail32_tok_s\":%.4f,"
+             "\"answer_min32_tok_s\":%.4f,\"peak_rss_mib\":%.2f}",
+             job->prefill_tok_s, job->decode_tok_s, job->gen_count, job->n_prompt, job->prefix_reused,
+             job->dflash2_accept, job->ja_draft ? "true" : "false", job->answer.tokens, job->answer.rate,
+             job->answer.tail_rate, job->answer.min_rate, hexrex_get_peak_rss_bytes() / 1048576.0);
+    sb_append(out, stats);
+}
+
 static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body, bool metrics) {
     sbuf_t prompt_str;
     sb_init(&prompt_str, 4096);
@@ -1947,15 +1975,7 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body, b
             /* Snapshot the worker's final rates while this request still owns
              * the job. The global /metrics may already refer to another client
              * by the time the browser has processed the final event. */
-            if (metrics) {
-                char stats[256];
-                snprintf(stats, sizeof(stats),
-                         ",\"hexrex_metrics\":{\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,"
-                         "\"completion_tokens\":%d,\"prompt_tokens\":%d,\"prefix_reused\":%d,\"dflash2_accept\":%.2f}",
-                         job->prefill_tok_s, job->gen_count > 1 ? job->decode_tok_s : 0.0, job->gen_count,
-                         job->n_prompt, job->prefix_reused, job->dflash2_accept);
-                sb_append(&fin, stats);
-            }
+            if (metrics) append_generation_metrics(&fin, job);
             sb_append(&fin, "}\n\ndata: [DONE]\n\n");
             (void)send_all(cfd, fin.data, fin.len);
             sb_free(&fin);
@@ -1963,8 +1983,9 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body, b
         stop_filter_free(&sf);
         sb_free(&sst.pend);
     } else {
-        sbuf_t raw_buf;
+        sbuf_t raw_buf, ids = {0};
         sb_init(&raw_buf, 1024);
+        if (metrics) sb_init(&ids, 1024);
         stop_filter_t sf;
         stop_filter_init(&sf, &stops, NULL, &raw_buf);
         bool failed = false;
@@ -1985,6 +2006,11 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body, b
             }
             if (sf.triggered) continue;
             int32_t tid = (int32_t)cpl.checksum;
+            if (metrics) {
+                char token[24];
+                snprintf(token, sizeof(token), "%s%d", n_gen ? "," : "", tid);
+                sb_append(&ids, token);
+            }
             n_gen++;
             char *piece = hexrex_tok_decode(ctx->tok, &tid, 1);
             if (piece) {
@@ -1999,6 +2025,7 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body, b
         stop_filter_free(&sf);
 
         if (failed) {
+            sb_free(&ids);
             sb_free(&raw_buf);
             pthread_mutex_unlock(&ctx->req_mu);
             const char *err = "{\"error\":{\"message\":\"Inference failed. Check device memory and KV storage.\"}}";
@@ -2035,12 +2062,18 @@ static void handle_chat_completions(srv_ctx_t *ctx, int cfd, const char *body, b
         char tail[512];
         snprintf(tail, sizeof(tail),
                  "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,"
-                 "\"total_tokens\":%d},\"hexrex_metrics\":{\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,"
-                 "\"dflash2_accept\":%.2f,\"prefix_reused\":%d,\"peak_rss_mib\":%.2f}}",
-                 num_tc > 0 ? "tool_calls" : (stopped ? "stop" : "length"), job->n_prompt, n_gen, job->n_prompt + n_gen,
-                 job->prefill_tok_s, job->decode_tok_s, job->dflash2_accept, job->prefix_reused,
-                 hexrex_get_peak_rss_bytes() / 1048576.0);
+                 "\"total_tokens\":%d}",
+                 num_tc > 0 ? "tool_calls" : (stopped ? "stop" : "length"), job->n_prompt, n_gen,
+                 job->n_prompt + n_gen);
         sb_append(&resp, tail);
+        append_generation_metrics(&resp, job);
+        if (metrics) {
+            sb_append(&resp, ",\"hexrex_token_ids\":[");
+            if (ids.len) sb_append_n(&resp, ids.data, ids.len);
+            sb_append(&resp, "]");
+        }
+        sb_free(&ids);
+        sb_append(&resp, "}");
 
         send_http_response(cfd, "200 OK", "application/json", resp.data, resp.len);
         sb_free(&resp);
@@ -2258,10 +2291,14 @@ static void handle_client(srv_ctx_t *ctx, int cfd) {
                          "{\"status\":\"ok\",\"engine\":\"hexrex\",\"arch\":\"%s\","
                          "\"target\":\"Hexagon v81 / Fold8 Ultra\",\"model\":\"%s\","
                          "\"dflash2\":%s,\"tree_nodes\":%d,\"adaptive_tree\":%s,"
-                         "\"max_seq\":%d,\"resident_seq\":%u,\"cdsp\":%s}",
+                         "\"max_seq\":%d,\"resident_seq\":%u,\"draft_cdsp\":%s,\"cdsp\":%s}",
                          ctx->is_qwen4 ? "qwen4" : "lfm3", ctx->model_id, ctx->use_draft ? "true" : "false",
                          ctx->tree_nodes, ctx->use_draft && ctx->dstate.adaptive_tree ? "true" : "false", ctx->max_seq,
                          ctx->is_qwen4 ? (uint32_t)ctx->max_seq : ctx->state.resident_seq,
+                         ctx->use_draft && ctx->dsp && hexrex_sess_is_cdsp(ctx->dsp) && ctx->dstate.dsp_ring_active &&
+                                 ctx->draft.all_layers_ring_ready
+                             ? "true"
+                             : "false",
                          ctx->dsp && hexrex_sess_is_cdsp(ctx->dsp) &&
                                  (ctx->is_qwen4 ? ctx->qstate.dsp_ring_active
                                                 : (ctx->state.dsp_ring_active && ctx->model.all_layers_ring_ready))
@@ -2340,7 +2377,7 @@ int main(int argc, char **argv) {
     const char *bind_host = "127.0.0.1";
     const char *custom_model_id = NULL;
     int port = 8080;
-    bool adaptive_tree = false;
+    bool adaptive_tree = false, ja_draft = false;
     int tree_nodes = 33;
     int max_seq = 0;
     int resident_seq = LFM3_RESIDENT;
@@ -2366,6 +2403,8 @@ int main(int argc, char **argv) {
             port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--adaptive-tree") == 0)
             adaptive_tree = true;
+        else if (strcmp(argv[i], "--ja-draft") == 0)
+            ja_draft = true;
         else if (strcmp(argv[i], "--tree-nodes") == 0 && i + 1 < argc)
             tree_nodes = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc)
@@ -2386,7 +2425,8 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "Usage: %s --model <lfm3_or_qwen4.hxr> --tokenizer <tokenizer.json> "
                 "[--draft <dflash2.hxr>] [--engram <table.hxen>] [--ram-budget-mb 2048] "
-                "[--max-seq N] [--resident-seq N] [--tree-nodes 33] [--adaptive-tree] [--host 127.0.0.1] [--port 8080] "
+                "[--max-seq N] [--resident-seq N] [--tree-nodes 33] [--adaptive-tree] [--ja-draft] [--host 127.0.0.1] "
+                "[--port 8080] "
                 "[--threads 4] [--cpu]\n",
                 argv[0]);
         return 1;
@@ -2475,8 +2515,8 @@ int main(int argc, char **argv) {
 
         if (draft_path) {
             if (dflash2_model_load(&ctx.draft, draft_path, ctx.dsp) != HEXREX_OK ||
-                dflash2_state_alloc_for_pair(&ctx.dstate, &ctx.draft, &ctx.model, (uint32_t)resident_seq) !=
-                    HEXREX_OK) {
+                dflash2_state_alloc_for_chat(&ctx.dstate, &ctx.draft, &ctx.model, (uint32_t)resident_seq,
+                                             ja_draft ? ctx.tok : NULL) != HEXREX_OK) {
                 fprintf(stderr, "[ERROR] Failed to load DFlash2 drafter: %s\n", draft_path);
                 return 1;
             }

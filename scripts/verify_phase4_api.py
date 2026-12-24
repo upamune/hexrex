@@ -172,7 +172,7 @@ def main():
         [
             SRV_BIN, "--model", MODEL_HXR, "--draft", DRAFT_HXR,
             "--tokenizer", TOK_PATH, "--host", "127.0.0.1", "--port", str(PORT),
-            "--tree-nodes", "33", "--threads", "4", "--cpu",
+            "--tree-nodes", "33", "--threads", "4", "--cpu", "--ja-draft",
         ],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
@@ -200,7 +200,7 @@ def main():
         })
         r1 = json.loads(b1)
         m1 = r1["choices"][0]["message"]
-        assert st == 200 and r1["usage"]["completion_tokens"] > 0
+        assert st == 200 and r1["usage"]["completion_tokens"] > 0 and "hexrex_token_ids" not in r1
 
         # Turn 2: same prompt repeated (exact Turn-1 prefix hit) + follow-up user turn -> prefix_reused > 0
         u2_msgs = [sys_msg, u1, {"role": "assistant", "content": m1.get("content", "") or "Tokyo."},
@@ -266,9 +266,28 @@ def main():
         stats = frames[-1]["hexrex_metrics"]
         assert st == 200 and stats["completion_tokens"] == 24 and stats["prompt_tokens"] > 0
         assert stats["decode_tok_s"] > 0 and "data: [DONE]" in measured
+        assert not stats["ja_draft"]
+        assert stats["answer_tokens"] <= stats["completion_tokens"] - 1
+        assert stats["answer_min32_tok_s"] == stats["answer_tail32_tok_s"] == stats["answer_tok_s"]
         assert "".join(c["choices"][0]["delta"].get("content", "") for c in frames if "choices" in c) == s_content
         assert "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in frames if "choices" in c) == s_reason
         print(f"[6/8] SSE Structured Stream -> {len(chunks)} chunks | reasoning={s_reason[:50]!r} | content={s_content[:50]!r}")
+
+        # Switch the packed draft head on exact prefix hits. Sampling keeps the general vocabulary.
+        ja = {"messages": [{"role": "user", "content": "休日の過ごし方を教えて。"}], "max_tokens": 12}
+        first = None
+        for temperature in (0.0, 0.7, 0.0):
+            st, _, response = http_post_json(BASE, "/v1/chat/completions?metrics=1", dict(ja, temperature=temperature, seed=42))
+            result = json.loads(response)
+            stats = result["hexrex_metrics"]
+            assert st == 200 and stats["ja_draft"] == (temperature == 0.0)
+            ids = result["hexrex_token_ids"]
+            assert len(ids) == stats["completion_tokens"] == result["usage"]["completion_tokens"]
+            if first is not None:
+                assert stats["prefix_reused"] > 0
+            if temperature == 0.0:
+                assert first is None or (ids, result["choices"]) == first
+                first = (ids, result["choices"])
 
         # 7. OpenAI system + tools + multi-turn tool_calls + role=tool + stop + chunked + concurrent /health
         tools_spec = [{

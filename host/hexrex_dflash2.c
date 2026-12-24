@@ -215,6 +215,8 @@ typedef struct df2_vocab {
     uint32_t stride, rows, dirty_bytes;
     uint32_t ids[DF2_VOCAB_ROWS];
     uint8_t selected[LFM3_VOCAB / 8u];
+    uint8_t japanese[LFM3_VOCAB / 8u], kana[LFM3_VOCAB / 8u];
+    bool ja_enabled, ja_active, base_dirty;
 } df2_vocab_t;
 
 static float df2_norm(const uint16_t *p) {
@@ -289,9 +291,70 @@ static bool df2_matrix_ok(const hxr_tensor_t *t, uint32_t dtype, uint32_t width,
            t->desc->shape[1] == width && t->desc->nbytes == (uint64_t)LFM3_VOCAB * stride;
 }
 
-static void df2_try_vocab(dflash2_state_t *ds, const dflash2_model_t *dm, const lfm3_model_t *tm) {
-    if (!tm || tm->dsp != dm->dsp || !tm->weights_ring_ready || !dm->all_layers_ring_ready ||
-        !hexrex_sess_is_cdsp(dm->dsp) || getenv("HEXREX_FULL_DRAFT") ||
+static bool df2_has_id(const uint8_t *bits, uint32_t id) {
+    return id < LFM3_VOCAB && (bits[id / 8u] & (1u << (id % 8u)));
+}
+
+/* Byte BPE may split a character at either edge of a token. Keep these
+ * fragments, CJK, kana and punctuation, plus common low-ID pieces for
+ * English reasoning. Fill the remaining rows in the original norm order. */
+static bool df2_ja_vocab(df2_vocab_t *v, const df2_rank_t *rank, const hexrex_tokenizer_t *tok) {
+    uint32_t count = 0;
+    for (uint32_t id = 0; id < LFM3_VOCAB; ++id) {
+        char bytes[256];
+        int len = hexrex_tok_decode_id(tok, (int32_t)id, bytes, sizeof(bytes));
+        const unsigned char *s = (const unsigned char *)bytes;
+        bool keep = id < 16384u || (id >= DF2_MASK_TOKEN && id <= 125032u);
+        for (int i = 0; i < len;) {
+            unsigned b = s[i++];
+            if (b < 0x80) continue;
+            if (b < 0xc0) {
+                keep = true;
+                continue;
+            }
+            int tail = b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
+            if (len - i < tail) {
+                keep = true;
+                break;
+            }
+            if (tail == 2) {
+                unsigned cp = ((b & 15u) << 12) | ((s[i] & 63u) << 6) | (s[i + 1] & 63u);
+                if (cp >= 0x3041 && cp <= 0x30ff) v->kana[id / 8u] |= 1u << (id % 8u);
+                if ((cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff01 && cp <= 0xffee))
+                    keep = true;
+            }
+            i += tail;
+        }
+        if (keep) {
+            v->japanese[id / 8u] |= 1u << (id % 8u);
+            count++;
+        }
+    }
+    if (count > DF2_BASE_ROWS) return false;
+    for (uint32_t i = 0; i < LFM3_VOCAB && count < DF2_BASE_ROWS; ++i) {
+        uint32_t id = rank[i].id;
+        if (df2_has_id(v->japanese, id)) continue;
+        v->japanese[id / 8u] |= 1u << (id % 8u);
+        count++;
+    }
+    return count == DF2_BASE_ROWS;
+}
+
+static void df2_pack_base(df2_vocab_t *v, bool japanese) {
+    const uint8_t *bits = japanese ? v->japanese : v->selected;
+    v->rows = 0;
+    for (uint32_t id = 0; id < LFM3_VOCAB; ++id)
+        if (df2_has_id(bits, id)) v->ids[v->rows++] = id;
+    hexrex_parallel_for(DF2_BASE_ROWS / HX4_TILE_N, df2_pack_rows, v);
+    v->ja_active = japanese;
+}
+
+static void df2_try_vocab(dflash2_state_t *ds, const dflash2_model_t *dm, const lfm3_model_t *tm,
+                          const hexrex_tokenizer_t *ja_tok) {
+    const bool cpu = ja_tok && !dm->dsp;
+    if (!tm || tm->dsp != dm->dsp ||
+        (!cpu && (!tm->weights_ring_ready || !dm->all_layers_ring_ready || !hexrex_sess_is_cdsp(dm->dsp))) ||
+        getenv("HEXREX_FULL_DRAFT") ||
         !df2_matrix_ok(&dm->sel_pred_cb, HXR_DTYPE_F16, DF2_SEL_RANK, 2u * DF2_SEL_RANK) ||
         !df2_matrix_ok(&dm->sel_succ_cb, HXR_DTYPE_F16, DF2_SEL_RANK, 2u * DF2_SEL_RANK))
         return;
@@ -309,7 +372,11 @@ static void df2_try_vocab(dflash2_state_t *ds, const dflash2_model_t *dm, const 
         return;
     }
     size_t total = ds->acts_bytes + (size_t)DF2_VOCAB_ROWS * stride;
-    ds->acts_arena = hexrex_sess_alloc_shared(dm->dsp, total, &ds->acts_fd);
+    if (cpu) {
+        if (posix_memalign((void **)&ds->acts_arena, 256u, total) != 0) ds->acts_arena = NULL;
+    } else {
+        ds->acts_arena = hexrex_sess_alloc_shared(dm->dsp, total, &ds->acts_fd);
+    }
     if (!ds->acts_arena) {
         free(v);
         free(rank);
@@ -322,17 +389,17 @@ static void df2_try_vocab(dflash2_state_t *ds, const dflash2_model_t *dm, const 
         uint32_t id = rank[i].id;
         v->selected[id / 8u] |= 1u << (id % 8u);
     }
+    v->ja_enabled = ja_tok && df2_ja_vocab(v, rank, ja_tok);
     free(rank);
-    for (uint32_t id = 0; id < LFM3_VOCAB; ++id)
-        if (v->selected[id / 8u] & (1u << (id % 8u))) v->ids[v->rows++] = id;
     v->target = tm;
     v->off = ds->acts_bytes;
     v->packed = ds->acts_arena + v->off;
     v->stride = stride;
-    hexrex_parallel_for(DF2_BASE_ROWS / HX4_TILE_N, df2_pack_rows, v);
+    df2_pack_base(v, v->ja_enabled);
     ds->acts_bytes = total;
     ds->vocab = v;
-    fprintf(stderr, "[DFlash2] draft vocab=%u + prompt, target vocab=%u\n", v->rows, LFM3_VOCAB);
+    fprintf(stderr, "[DFlash2] draft vocab=%u + prompt, target vocab=%u%s\n", v->rows, LFM3_VOCAB,
+            v->ja_enabled ? " (Japanese selection enabled)" : "");
 }
 
 /* LFM3 often restates a single-turn instruction after <think>. Keep the
@@ -371,14 +438,23 @@ static void df2_prepare_opening(dflash2_state_t *ds, const int32_t *prompt, uint
 }
 
 /* Use the complete current input, even on an exact server prefix hit.
- * Only the suffix beyond the static rows needs repacking and invalidation. */
-void dflash2_prepare_vocab(dflash2_state_t *ds, const int32_t *prompt, uint32_t n) {
-    if (!ds) return;
+ * Share the same DMA allocation across both selections. A switch can
+ * precede a cache hit or a cancelled request with no draft invocation. */
+bool dflash2_prepare_request(dflash2_state_t *ds, const int32_t *prompt, uint32_t n, bool greedy) {
+    if (!ds) return false;
     df2_prepare_opening(ds, prompt, n);
     df2_vocab_t *v = ds->vocab;
-    if (!v) return;
+    if (!v) return false;
+    bool japanese = false;
+    if (v->ja_enabled && greedy && !ds->code_prior && prompt) {
+        for (uint32_t i = 0; i < n && !japanese; ++i) japanese = df2_has_id(v->kana, (uint32_t)prompt[i]);
+    }
+    if (japanese != v->ja_active) {
+        df2_pack_base(v, japanese);
+        v->base_dirty = true;
+    }
     uint8_t seen[sizeof(v->selected)];
-    memcpy(seen, v->selected, sizeof(seen));
+    memcpy(seen, japanese ? v->japanese : v->selected, sizeof(seen));
     v->rows = DF2_BASE_ROWS;
     while (prompt && n && v->rows < DF2_VOCAB_ROWS) {
         uint32_t id = (uint32_t)prompt[--n];
@@ -390,11 +466,23 @@ void dflash2_prepare_vocab(dflash2_state_t *ds, const int32_t *prompt, uint32_t 
         if (!(seen[id / 8u] & (1u << (id % 8u)))) v->ids[v->rows++] = id;
     }
     df2_pack_rows(DF2_BASE_ROWS / HX4_TILE_N, v->rows / HX4_TILE_N, v);
-    v->dirty_bytes = ds->needs_full_inval ? 0u : (v->rows - DF2_BASE_ROWS) * v->stride;
+    if (ds->needs_full_inval) v->base_dirty = false;
+    uint32_t unchanged = v->base_dirty ? 0u : DF2_BASE_ROWS;
+    v->dirty_bytes = ds->needs_full_inval ? 0u : (v->rows - unchanged) * v->stride;
+    return japanese;
+}
+
+void dflash2_prepare_vocab(dflash2_state_t *ds, const int32_t *prompt, uint32_t n) {
+    (void)dflash2_prepare_request(ds, prompt, n, true);
 }
 
 int dflash2_state_alloc_for_pair(dflash2_state_t *ds, const dflash2_model_t *dm, const lfm3_model_t *tm,
                                  uint32_t max_seq) {
+    return dflash2_state_alloc_for_chat(ds, dm, tm, max_seq, NULL);
+}
+
+int dflash2_state_alloc_for_chat(dflash2_state_t *ds, const dflash2_model_t *dm, const lfm3_model_t *tm,
+                                 uint32_t max_seq, const hexrex_tokenizer_t *ja_tok) {
     if (!ds || max_seq == 0u) return HEXREX_ERR_INVALID;
     memset(ds, 0, sizeof(*ds));
     ds->max_seq = max_seq;
@@ -462,8 +550,11 @@ int dflash2_state_alloc_for_pair(dflash2_state_t *ds, const dflash2_model_t *dm,
      * buffer above grows by an odd number of HVX vectors. */
     ds->acts_bytes = (size_t)((cur + 255ull) & ~255ull);
 
-    if (dm && dm->dsp && dm->weights_ring_ready) {
-        df2_try_vocab(ds, dm, tm);
+    if (dm && !dm->dsp && ja_tok) {
+        df2_try_vocab(ds, dm, tm, ja_tok);
+        if (ds->acts_arena) memset(ds->acts_arena, 0, (size_t)cur);
+    } else if (dm && dm->dsp && dm->weights_ring_ready) {
+        df2_try_vocab(ds, dm, tm, ja_tok);
         if (!ds->acts_arena) ds->acts_arena = hexrex_sess_alloc_shared(dm->dsp, ds->acts_bytes, &ds->acts_fd);
         if (ds->acts_arena) {
             memset(ds->acts_arena, 0, (size_t)cur);
@@ -1145,10 +1236,22 @@ static void df2_refine_function_tree(const dflash2_state_t *ds, const df2_code_b
     if (drop) df2_filter_tree(tree, DF2_BLOCK, drop);
 }
 
+typedef struct {
+    const dflash2_model_t *dm;
+    const float *hp;
+    int32_t anchor_tok;
+    const int32_t (*cand)[DF2_SEL_TOPK];
+    const float (*cu)[DF2_SEL_TOPK];
+    const float *cm;
+    float (*lpo)[DF2_SEL_TOPK][DF2_SEL_TOPK];
+} df2_lattice_job_t;
+
+static void df2_lattice_rows(const df2_lattice_job_t *j, uint32_t idx, uint32_t begin, uint32_t end);
+
 static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_nodes,
                       const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                       const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree,
-                      bool adaptive, bool code_prior, const df2_code_block_t *block) {
+                      bool adaptive, bool code_prior, const df2_code_block_t *block, const df2_lattice_job_t *lazy) {
     if (!block && (!cand || !lpo)) return HEXREX_ERR_INVALID;
     if (num_nodes < 1u) num_nodes = 1u;
     if (num_nodes > DF2_MAX_TREE_NODES) num_nodes = DF2_MAX_TREE_NODES;
@@ -1170,6 +1273,7 @@ static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_node
     float rank_product[DF2_CODE_NODES + 1u] = {1.f};
     uint64_t drop = 0;
     uint32_t prev_col = 0u;
+    uint16_t ready[DF2_BLOCK - 1u] = {0};
     for (uint32_t n = 0; n < num_nodes; ++n) {
         uint32_t depth = out_tree->depth[n];
         float *scores = frontier + n * width;
@@ -1179,6 +1283,11 @@ static int build_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t num_node
             int rc = df2_expand_code(block, depth, out_tree->tokens[n], path, scores);
             if (rc != HEXREX_OK) return rc;
         } else {
+            /* Paths that end in the same token at the same depth have identical transitions. */
+            if (lazy && !(ready[depth] & (1u << prev_col))) {
+                df2_lattice_rows(lazy, depth, prev_col, prev_col + 1u);
+                ready[depth] |= 1u << prev_col;
+            }
             for (uint32_t c = 0; c < width; ++c) scores[c] = path + lpo[depth][prev_col][c];
             if (code_prior) df2_score_code_pairs(out_tree->tokens[n], cand[depth + 1u], scores);
         }
@@ -1229,14 +1338,14 @@ void dflash2_build_tree_from_lattice(int32_t anchor_tok, uint32_t anchor_pos, ui
                                      const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                                      const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK],
                                      dflash2_tree_t *out_tree) {
-    build_tree(anchor_tok, anchor_pos, num_nodes, cand, lpo, out_tree, false, false, NULL);
+    build_tree(anchor_tok, anchor_pos, num_nodes, cand, lpo, out_tree, false, false, NULL, NULL);
 }
 
 void dflash2_build_fold8_tree(int32_t anchor_tok, uint32_t anchor_pos, uint32_t max_nodes,
                               const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                               const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], dflash2_tree_t *out_tree) {
     if (max_nodes > DF2_FOLD8_MAX_NODES) max_nodes = DF2_FOLD8_MAX_NODES;
-    build_tree(anchor_tok, anchor_pos, max_nodes, cand, lpo, out_tree, true, false, NULL);
+    build_tree(anchor_tok, anchor_pos, max_nodes, cand, lpo, out_tree, true, false, NULL, NULL);
 }
 
 /* Precompute interleaved RoPE cos/sin once per block position */
@@ -1326,6 +1435,7 @@ static void df2_swiglu_worker(uint32_t m_start, uint32_t m_end, void *arg) {
 
 typedef struct {
     const float *dlogits;
+    const df2_vocab_t *packed;
     int32_t (*cand)[DF2_SEL_TOPK];
     float (*cu)[DF2_SEL_TOPK];
     float *cm;
@@ -1335,7 +1445,8 @@ static void df2_top_worker(uint32_t idx_start, uint32_t idx_end, void *arg) {
     const df2_top_job_t *j = (const df2_top_job_t *)arg;
     for (uint32_t idx = idx_start; idx < idx_end; ++idx) {
         const uint32_t k = idx + 1u;
-        const float *lg = j->dlogits + (size_t)idx * LFM3_VOCAB;
+        uint32_t rows = j->packed ? j->packed->rows : LFM3_VOCAB;
+        const float *lg = j->dlogits + (size_t)idx * rows;
 
         int32_t top_i[DF2_SEL_TOPK];
         float top_v[DF2_SEL_TOPK];
@@ -1345,7 +1456,7 @@ static void df2_top_worker(uint32_t idx_start, uint32_t idx_end, void *arg) {
         }
         float max_lg = -INFINITY;
         float thresh = -INFINITY;
-        for (uint32_t v = 0; v < LFM3_VOCAB; ++v) {
+        for (uint32_t v = 0; v < rows; ++v) {
             float val = lg[v];
             if (val > max_lg) max_lg = val;
             if (val > thresh) {
@@ -1363,13 +1474,13 @@ static void df2_top_worker(uint32_t idx_start, uint32_t idx_end, void *arg) {
         /* Skip tail logits < max_lg - 20.0 (exp(-20) = 2e-9 -> zero precision loss, >10x faster!) */
         const float cutoff = max_lg - 20.0f;
         double lse_sum = 0.0;
-        for (uint32_t v = 0; v < LFM3_VOCAB; ++v) {
+        for (uint32_t v = 0; v < rows; ++v) {
             float val = lg[v];
             if (val > cutoff) lse_sum += (double)expf(val - max_lg);
         }
         double s16 = 0.0;
         for (uint32_t r = 0; r < DF2_SEL_TOPK; ++r) {
-            j->cand[k][r] = top_i[r];
+            j->cand[k][r] = j->packed ? (int32_t)j->packed->ids[top_i[r]] : top_i[r];
             j->cu[k][r] = top_v[r];
             s16 += (double)expf(top_v[r] - max_lg);
         }
@@ -1377,52 +1488,42 @@ static void df2_top_worker(uint32_t idx_start, uint32_t idx_end, void *arg) {
     }
 }
 
-typedef struct {
-    const dflash2_model_t *dm;
-    const float *hp;
-    int32_t anchor_tok;
-    const int32_t (*cand)[DF2_SEL_TOPK];
-    const float (*cu)[DF2_SEL_TOPK];
-    const float *cm;
-    float (*lpo)[DF2_SEL_TOPK][DF2_SEL_TOPK];
-} df2_lattice_job_t;
-
-static void df2_lattice_worker(uint32_t idx_start, uint32_t idx_end, void *arg) {
-    const df2_lattice_job_t *j = (const df2_lattice_job_t *)arg;
+static void df2_lattice_rows(const df2_lattice_job_t *j, uint32_t idx, uint32_t begin, uint32_t end) {
     float succ_rows[DF2_SEL_TOPK][DF2_SEL_RANK];
     float pred_row[DF2_SEL_RANK];
     float ph[DF2_SEL_RANK];
 
-    for (uint32_t idx = idx_start; idx < idx_end; ++idx) {
-        const uint32_t k = idx + 1u;
-        const float *hpk = j->hp + (size_t)idx * DF2_SEL_RANK;
-        for (uint32_t s_idx = 0; s_idx < DF2_SEL_TOPK; ++s_idx) {
-            hexrex_embed_lookup(&j->dm->sel_succ_cb, (uint32_t)j->cand[k][s_idx], succ_rows[s_idx]);
+    const uint32_t k = idx + 1u;
+    const float *hpk = j->hp + (size_t)idx * DF2_SEL_RANK;
+    for (uint32_t s_idx = 0; s_idx < DF2_SEL_TOPK; ++s_idx) {
+        hexrex_embed_lookup(&j->dm->sel_succ_cb, (uint32_t)j->cand[k][s_idx], succ_rows[s_idx]);
+    }
+
+    for (uint32_t pi = begin; pi < end; ++pi) {
+        int32_t pred_tok = (k == 1u) ? j->anchor_tok : j->cand[k - 1u][pi];
+        hexrex_embed_lookup(&j->dm->sel_pred_cb, (uint32_t)pred_tok, pred_row);
+        for (uint32_t r = 0; r < DF2_SEL_RANK; ++r) {
+            ph[r] = pred_row[r] * hpk[r];
         }
 
-        const uint32_t n_pi = (k == 1u) ? 1u : DF2_SEL_TOPK;
-        for (uint32_t pi = 0; pi < n_pi; ++pi) {
-            int32_t pred_tok = (k == 1u) ? j->anchor_tok : j->cand[k - 1u][pi];
-            hexrex_embed_lookup(&j->dm->sel_pred_cb, (uint32_t)pred_tok, pred_row);
-            for (uint32_t r = 0; r < DF2_SEL_RANK; ++r) {
-                ph[r] = pred_row[r] * hpk[r];
-            }
-
-            float sc[DF2_SEL_TOPK];
-            float m_sc = -INFINITY;
-            for (uint32_t ci = 0; ci < DF2_SEL_TOPK; ++ci) {
-                float dot = df2_transition_dot(ph, succ_rows[ci]);
-                sc[ci] = j->cu[k][ci] + dot;
-                if (sc[ci] > m_sc) m_sc = sc[ci];
-            }
-            float sum_e = 0.0f;
-            for (uint32_t ci = 0; ci < DF2_SEL_TOPK; ++ci) sum_e += expf(sc[ci] - m_sc);
-            float log_z = logf(sum_e);
-            for (uint32_t ci = 0; ci < DF2_SEL_TOPK; ++ci) {
-                j->lpo[idx][pi][ci] = (sc[ci] - m_sc - log_z) + j->cm[k];
-            }
+        float sc[DF2_SEL_TOPK];
+        float m_sc = -INFINITY;
+        for (uint32_t ci = 0; ci < DF2_SEL_TOPK; ++ci) {
+            float dot = df2_transition_dot(ph, succ_rows[ci]);
+            sc[ci] = j->cu[k][ci] + dot;
+            if (sc[ci] > m_sc) m_sc = sc[ci];
+        }
+        float sum_e = 0.0f;
+        for (uint32_t ci = 0; ci < DF2_SEL_TOPK; ++ci) sum_e += expf(sc[ci] - m_sc);
+        float log_z = logf(sum_e);
+        for (uint32_t ci = 0; ci < DF2_SEL_TOPK; ++ci) {
+            j->lpo[idx][pi][ci] = (sc[ci] - m_sc - log_z) + j->cm[k];
         }
     }
+}
+
+static void df2_lattice_worker(uint32_t idx_start, uint32_t idx_end, void *arg) {
+    for (uint32_t idx = idx_start; idx < idx_end; ++idx) df2_lattice_rows(arg, idx, 0, idx ? DF2_SEL_TOPK : 1u);
 }
 
 /* Run 5-layer bidirectional block-16 drafter + rank-256 candidate selector -> draft tree */
@@ -1448,6 +1549,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
 
     /* 2A. Fast Path: All 5 bidirectional DFlash2 layers + final_norm + sel_hidden_proj + cross-slot NPU lm_head! */
     bool used_npu_topk = false;
+    const df2_vocab_t *cpu_vocab = NULL;
     bool short_code = false;
     df2_vocab_t *vocab = ds->vocab && ds->vocab->target == tm ? ds->vocab : NULL;
     if (ds->dsp_ring_active && dm->all_layers_ring_ready) {
@@ -1596,9 +1698,10 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
             if (vocab && vocab->dirty_bytes) {
                 cmds[nc++] = (hexrex_cmd_t){.opcode = HEXREX_OP_NOP,
                                             .flags = slot_f | HEXREX_FLAG_SKIP_CACHE_FLUSH,
-                                            .a_va = vocab->off + DF2_BASE_ROWS * vocab->stride,
+                                            .a_va = vocab->off + vocab->rows * vocab->stride - vocab->dirty_bytes,
                                             .sync_in_bytes = vocab->dirty_bytes};
                 vocab->dirty_bytes = 0u;
+                vocab->base_dirty = false;
             }
             memset(&cmds[nc], 0, sizeof(cmds[nc]));
             cmds[nc].opcode = HEXREX_OP_LM_HEAD_TOPK_HVX;
@@ -1717,7 +1820,17 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
         }
 
         /* Shared target lm_head (1 single pass via 15-row AVX-512 block!) + selector hidden projection */
-        hexrex_linear_f32(tm->dsp, ds->buf_x, &tm->embed_tokens, ds->buf_dlogits, DF2_BLOCK - 1u);
+        hxr_tensor_t head = tm->embed_tokens;
+        hxr_tensor_desc_t desc;
+        if (vocab && vocab->ja_active && !tm->dsp && greedy) {
+            cpu_vocab = vocab;
+            desc = *head.desc;
+            desc.shape[0] = vocab->rows;
+            desc.nbytes = (uint64_t)vocab->stride * vocab->rows;
+            head.desc = &desc;
+            head.data = vocab->packed;
+        }
+        hexrex_linear_f32(tm->dsp, ds->buf_x, &head, ds->buf_dlogits, DF2_BLOCK - 1u);
         hexrex_linear_f32(dm->dsp, ds->buf_x, &dm->sel_hidden_proj, ds->buf_hp, DF2_BLOCK - 1u);
     }
 
@@ -1731,7 +1844,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
                 block.ids[k][r] = (int32_t)vocab->ids[id];
             }
         }
-        int rc = build_tree(anchor_tok, c, tree_nodes, NULL, NULL, out_tree, true, true, &block);
+        int rc = build_tree(anchor_tok, c, tree_nodes, NULL, NULL, out_tree, true, true, &block, NULL);
         if (rc != HEXREX_OK) return rc;
         const uint32_t learned_rows = out_tree->num_rows;
         df2_extend_code(out_tree, tree_nodes);
@@ -1767,19 +1880,20 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
             cm[k] = (mass > 0.0f) ? 0.0f : mass;
         }
     } else {
-        df2_top_job_t tjob = {ds->buf_dlogits, cand, cu, cm};
+        df2_top_job_t tjob = {ds->buf_dlogits, cpu_vocab, cand, cu, cm};
         hexrex_parallel_for(DF2_BLOCK - 1u, df2_top_worker, &tjob);
     }
 
     /* 5. Parallel Selector Step 2 (df2_lattice): 16x16 low-rank transition log-probabilities */
     float lpo[DF2_BLOCK - 1u][DF2_SEL_TOPK][DF2_SEL_TOPK];
     df2_lattice_job_t ljob = {dm, ds->buf_hp, anchor_tok, cand, cu, cm, lpo};
-    hexrex_parallel_for(DF2_BLOCK - 1u, df2_lattice_worker, &ljob);
+    const bool lazy = greedy && ds->adaptive_tree && vocab && vocab->ja_active;
+    if (!lazy) hexrex_parallel_for(DF2_BLOCK - 1u, df2_lattice_worker, &ljob);
 
     /* 6. Selector Step 3 (df2_tree): Best-first draft tree expansion */
     if (ds->adaptive_tree && tree_nodes > DF2_FOLD8_MAX_NODES) tree_nodes = DF2_FOLD8_MAX_NODES;
     build_tree(anchor_tok, c, tree_nodes, cand, lpo, out_tree, ds->adaptive_tree,
-               ds->adaptive_tree && greedy && ds->code_prior, NULL);
+               ds->adaptive_tree && greedy && ds->code_prior, NULL, lazy ? &ljob : NULL);
     ds->last_tree_nodes = out_tree->num_rows - 1u;
     return HEXREX_OK;
 }

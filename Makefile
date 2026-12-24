@@ -305,7 +305,7 @@ $(AND_DIR)/hexrex-qwen4: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_qwen4_cli.c $(
 		-o $@ $(AND_LDFLAGS)
 	@echo "[ANDROID ARM64] Built $@ ($$(wc -c < $@) bytes)"
 
-$(AND_DIR)/hexrex-server: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_server.c include/hexrex_chat_ui.h $(HOST_SERVER_SRCS)
+$(AND_DIR)/hexrex-server: $(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_server.c include/hexrex_chat_ui.h include/hexrex_decode_stats.h $(HOST_SERVER_SRCS)
 	@mkdir -p $(AND_DIR)
 	$(ANDROID_CC) $(AND_CFLAGS) -DHEXREX_WITH_DFLASH2=1 -Wno-deprecated-declarations \
 		$(GEN_DIR)/hexrex_dsp_stub.c host/hexrex_server.c $(HOST_SERVER_SRCS) \
