@@ -200,10 +200,19 @@ static int test_tree_vs_seq_lfm3(const char *hxr_path) {
     if (paging == HEXREX_OK) {
         for (uint32_t n = 2u; n > 0u; --n) {
             if (lfm3_forward_seq(&m, &st_seq, post_toks, n, false, false, lg_seq) != HEXREX_OK ||
-                lfm3_forward_seq(&m, &st_tree, post_toks, n, false, false, lg_tree) != HEXREX_OK ||
-                memcmp(lg_seq, lg_tree, LFM3_VOCAB * sizeof(float))) {
+                lfm3_forward_seq(&m, &st_tree, post_toks, n, false, false, lg_tree) != HEXREX_OK) {
                 paging = HEXREX_ERR_INVALID;
                 break;
+            }
+            /* Require finite scores and preserve signed zero in this bit-level check. */
+            for (uint32_t v = 0; v < LFM3_VOCAB; ++v) {
+                uint32_t resident_bits, paged_bits;
+                memcpy(&resident_bits, &lg_seq[v], sizeof(resident_bits));
+                memcpy(&paged_bits, &lg_tree[v], sizeof(paged_bits));
+                if (!isfinite(lg_seq[v]) || resident_bits != paged_bits) {
+                    paging = HEXREX_ERR_INVALID;
+                    break;
+                }
             }
         }
     }
