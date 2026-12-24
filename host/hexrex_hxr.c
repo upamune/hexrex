@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <math.h>
+#include "../include/hexrex_w4a8_ref.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -222,7 +223,8 @@ int hxr_open(hxr_file_t *hf, const char *path, bool mmap_all) {
         hf->fd = -1;
         return HEXREX_ERR_IO;
     }
-    if (hf->hdr.magic != HXR_MAGIC || hf->hdr.version != HXR_VERSION || hf->hdr.num_tensors == 0u ||
+    const bool w4 = hf->hdr.version == HXR_VERSION_W4A8 && hf->hdr.arch == HXR_ARCH_LFM3_1_7B;
+    if (hf->hdr.magic != HXR_MAGIC || (!w4 && hf->hdr.version != HXR_VERSION) || hf->hdr.num_tensors == 0u ||
         hf->hdr.num_tensors > HXR_MAX_TENSORS) {
         close(hf->fd);
         hf->fd = -1;
@@ -254,11 +256,18 @@ int hxr_open(hxr_file_t *hf, const char *path, bool mmap_all) {
     /* Validate every tensor descriptor against file bounds to prevent OOB mmap/pread */
     const uint64_t data_start = (uint64_t)sizeof(hxr_header_t) + (uint64_t)desc_bytes;
     const uint64_t fsz = (uint64_t)hf->file_size;
+    bool found_w4 = false;
     for (uint32_t i = 0; i < hf->hdr.num_tensors; ++i) {
         hf->descs[i].name[HXR_MAX_NAME - 1] = '\0';
         const uint64_t off = hf->descs[i].offset;
         const uint64_t nb = hf->descs[i].nbytes;
-        if (off > fsz || nb > fsz - off || (nb > 0u && off < data_start)) {
+        const hxr_tensor_desc_t *d = hf->descs + i;
+        found_w4 |= d->dtype == HXR_DTYPE_W4A8_V81;
+        const bool bad_w4 = d->dtype == HXR_DTYPE_W4A8_V81 &&
+                            (!w4 || d->ndim != 2 || !nb || off % 128 || nb != w4a8_bytes(d->shape[0], d->shape[1]) ||
+                             strncmp(d->name, "model.layers.", 13) != 0);
+        if (bad_w4 || (w4 && !found_w4 && i + 1 == hf->hdr.num_tensors) || off > fsz || nb > fsz - off ||
+            (nb > 0u && off < data_start)) {
             free(hf->descs);
             hf->descs = NULL;
             close(hf->fd);
@@ -1484,6 +1493,8 @@ int hexrex_linear_f32(hexrex_dsp_session_t *sess, const float *x_mk, const hxr_t
     const uint32_t N = w_nk->desc->shape[0];
     const uint32_t K = w_nk->desc->shape[1];
 
+    if (w_nk->desc->dtype == HXR_DTYPE_W4A8_V81)
+        return hexrex_w4a8_ref(x_mk, (const hexrex_w4a8_t *)w_nk->data, y_mn, M, N, K);
     if (sess != NULL && !hexrex_sess_is_ring_bound(sess) && w_nk->desc->dtype == HXR_DTYPE_HX4_V81) {
         hexrex_hw_info_t hw;
         if (hexrex_sess_query_hw(sess, &hw) == HEXREX_OK && hw.dsp_arch == 0x81u && hw.hmx_available) {

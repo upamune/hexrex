@@ -91,6 +91,8 @@ Run a standalone target, a three-run greedy soak and a sampled request without l
 ./fold8.sh --fast --adaptive-tree --download --bench-only
 ```
 
+For the experimental [calibrated W4A8 target and SpecForge benchmark](docs/W4A8.md), run `./fold8.sh --w4a8 --download --serve-only`. This configuration uses native four-bit weights and eight-bit activations for the LFM3 backbone. The tied head and draft keep HX4.
+
 The standard HX4 target keeps embeddings, K/V and convolution outputs in FP16 and defaults to 33 draft nodes. `--fast` quantizes these weights too and writes a separate `-full.hxr` file. This can change the answer. Fast mode defaults to 15 nodes. `--adaptive-tree` adjusts the node count each cycle with a cap of 31.
 
 The following single-stream measurements used full HX4 and adaptive greedy DFlash2 on the Fold8. The earlier CLI runs used revision `edb36ad`. The release check used the bundled binaries from `bd0e151`. They measured generated tokens, including reasoning.

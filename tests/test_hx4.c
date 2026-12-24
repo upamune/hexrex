@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
-#include "../include/hexrex_types.h"
+#include "../include/hexrex_w4a8_ref.h"
 #include "../include/hexrex_hxr.h"
 
 static uint32_t g_s = 0x517CC1B7u;
@@ -19,7 +19,46 @@ static float randf(void) {
     return ((float)(int32_t)(g_s >> 16) - 32768.0f) / 32768.0f;
 }
 
+/* Exercise all nibble positions with a known two-group dot product.
+ * One group is negative, the other has an independent dynamic scale. */
+static int test_w4a8(void) {
+    hexrex_w4a8_t w[2] = {0};
+    if (w4a8_bytes(32, 512) != sizeof(w) || w4a8_bytes(32, 128) || w4a8_bytes(33, 512)) return 0;
+    float x[2][512] = {0}, out[2][32];
+    for (uint32_t g = 0; g < 2; g++) {
+        for (uint32_t k = 0; k < 256; k++) {
+            x[0][g * 256 + k] = (g ? 3.f : 1.f) * (k == 1 ? -126.f : k & 1 ? -127.f : 127.f);
+            for (uint32_t c = 0; c < 32; c++) {
+                int q = (int)((k + c + g) & 15) - 8;
+                w[g].qs[w4a8_offset(c, k)] |= (uint8_t)((q & 15) << (k & 4));
+                w[g].correction[c] += 8 * q;
+                w[g].scale[c] = g ? 0.25f : 0.5f;
+            }
+        }
+    }
+    if (hexrex_w4a8_ref(x[0], w, out[0], 2, 32, 512) != HEXREX_OK) return 0;
+    for (uint32_t c = 0; c < 32; c++) {
+        int expected = 0;
+        for (uint32_t g = 0; g < 2; g++) {
+            int sum = 0;
+            for (uint32_t k = 0; k < 256; k++) {
+                int q = (int)((k + c + g) & 15) - 8;
+                if (w4a8_weight(w + g, c, k) != q) return 0;
+                sum += q * (k == 1 ? -126 : k & 1 ? -127 : 127);
+            }
+            expected += (int)floor(sum / 16.0) * (g ? 12 : 8);
+        }
+        if (out[0][c] != expected || out[1][c] != 0.f) return 0;
+    }
+    return 1;
+}
+
 int main(void) {
+    if (!test_w4a8()) {
+        fprintf(stderr, "[FAIL] W4A8 layout, correction or reference arithmetic\n");
+        return 8;
+    }
+    puts("[TEST_W4A8] Layout, group scales and zero point passed");
     const uint32_t N = 256, K = 512;
     float *w_f32 = (float *)malloc((size_t)N * K * sizeof(float));
     float *w_dq = (float *)malloc((size_t)N * K * sizeof(float));

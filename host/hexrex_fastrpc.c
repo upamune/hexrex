@@ -30,7 +30,7 @@
 #include <arm_neon.h>
 #endif
 
-#include "../include/hexrex_types.h"
+#include "../include/hexrex_w4a8_ref.h"
 #include "../include/hexrex_dsp_abi.h"
 #include "../include/hexrex_ring.h"
 #include "../include/hexrex_fastrpc.h"
@@ -68,6 +68,10 @@ struct hexrex_dsp_session {
     bool loopback_running;
     uint32_t next_seq;
     uint64_t compute_ops;
+    bool profile;
+    struct {
+        uint64_t calls, cycles;
+    } op_stats[HEXREX_OP_FFN_W4A8 + 1u];
 
     /* Multi-slot bound arenas (0..HEXREX_MAX_ARENAS-1) for zero-copy ring ops.
      * Host modifies `arenas[s]` only while the corresponding slot is quiescent
@@ -1055,6 +1059,11 @@ static void *loopback_worker_fn(void *arg) {
                                 (uint16_t *)resolve_rw_va(a_base, cmd.c_va), cmd.m, cmd.n, cmd.k);
                 cpl.status = HEXREX_OK;
                 break;
+            case HEXREX_OP_MATMUL_W4A8:
+                cpl.status = hexrex_w4a8_ref((const float *)resolve_ro_va(a_base, cmd.a_va),
+                                             (const hexrex_w4a8_t *)resolve_ro_va(w_base, cmd.b_va),
+                                             (float *)resolve_rw_va(a_base, cmd.c_va), cmd.m, cmd.n, cmd.k);
+                break;
             case HEXREX_OP_MATMUL_HX4_HMX:
             case HEXREX_OP_GEMV_HX4_HVX:
             case HEXREX_OP_MATMUL_W8A8_HMX:
@@ -1333,6 +1342,8 @@ int hexrex_sess_open(hexrex_dsp_session_t **out_sess, bool force_cpu) {
     if (!out_sess) return HEXREX_ERR_INVALID;
     hexrex_dsp_session_t *s = (hexrex_dsp_session_t *)calloc(1, sizeof(*s));
     if (!s) return HEXREX_ERR_NOMEM;
+    const char *profile = getenv("HEXREX_PROFILE");
+    s->profile = profile && !strcmp(profile, "1");
     s->ring_fd = -1;
     s->init_weights_fd = -1;
     s->init_acts_fd = -1;
@@ -1598,6 +1609,17 @@ int hexrex_sess_bind_ring(hexrex_dsp_session_t *sess, const void *weights_base, 
 
 void hexrex_sess_close(hexrex_dsp_session_t *sess) {
     if (!sess) return;
+    if (sess->profile && sess->use_cdsp) {
+        uint64_t total = 0;
+        for (unsigned i = 0; i <= HEXREX_OP_FFN_W4A8; ++i) total += sess->op_stats[i].cycles;
+        for (unsigned i = 0; i <= HEXREX_OP_FFN_W4A8 && total; ++i) {
+            uint64_t cycles = sess->op_stats[i].cycles;
+            if (!cycles) continue;
+            fprintf(stderr, "[CDSP BATCH] op=%u calls=%llu pcycles=%llu share=%.2f%%\n", i,
+                    (unsigned long long)sess->op_stats[i].calls, (unsigned long long)cycles,
+                    100. * (double)cycles / (double)total);
+        }
+    }
     hexrex_sess_unbind_ring(sess);
     if (sess->loopback_running && sess->ring_shm) {
         atomic_store_explicit(&sess->ring_shm->shutdown, 1u, memory_order_release);
@@ -1622,6 +1644,12 @@ void hexrex_sess_close(hexrex_dsp_session_t *sess) {
 
 bool hexrex_sess_is_cdsp(const hexrex_dsp_session_t *sess) {
     return sess ? sess->use_cdsp : false;
+}
+
+bool hexrex_sess_has_ffn_w4a8(const hexrex_dsp_session_t *sess) {
+    return sess && sess->use_cdsp && sess->ring_shm &&
+           atomic_load_explicit(&sess->ring_shm->dsp_ready, memory_order_acquire) &&
+           (sess->ring_shm->features & HEXREX_FEATURE_FFN_W4A8) != 0u;
 }
 
 bool hexrex_sess_has_ffn_hx4(const hexrex_dsp_session_t *sess) {
@@ -1984,6 +2012,11 @@ int hexrex_sess_ring_exec_batch(hexrex_dsp_session_t *sess, const hexrex_cmd_t *
         }
         hexrex_cpl_t cpl;
         while (hexrex_ring_cq_pop(sess->ring_shm, &cpl)) {
+            if (sess->profile && recvd < count && cmds[recvd].opcode <= HEXREX_OP_FFN_W4A8) {
+                unsigned op = cmds[recvd].opcode;
+                sess->op_stats[op].calls++;
+                sess->op_stats[op].cycles += cpl.pcycles;
+            }
             if (cpls && recvd < count) cpls[recvd] = cpl;
             if (cpl.status != HEXREX_OK && first_err == HEXREX_OK) first_err = cpl.status;
             recvd++;
@@ -1993,7 +2026,16 @@ int hexrex_sess_ring_exec_batch(hexrex_dsp_session_t *sess, const hexrex_cmd_t *
             idle_spins = 0u;
             if (timeout_s > 0.0) last_prog_t = hexrex_now_sec();
         } else {
-            if (timeout_s > 0.0 && (++idle_spins & 4095u) == 0u && (hexrex_now_sec() - last_prog_t) > timeout_s) {
+            /* The CDSP can finish a long queue autonomously. Avoid keeping an
+             * Oryon core at full utilization through the whole forward pass.
+             * Poll normally near the tail. Count sleeping time in the watchdog. */
+            bool queued = sess->use_cdsp && sent - recvd >= 16u;
+            if (queued) {
+                struct timespec delay = {0, 150000};
+                nanosleep(&delay, NULL);
+            }
+            if (timeout_s > 0.0 && (queued || (++idle_spins & 4095u) == 0u) &&
+                (hexrex_now_sec() - last_prog_t) > timeout_s) {
                 sess->watchdog_timeouts++;
                 fprintf(stderr, "[FASTRPC] Ring batch watchdog timeout (%u/%u done) after %.2fs\n", recvd, count,
                         timeout_s);

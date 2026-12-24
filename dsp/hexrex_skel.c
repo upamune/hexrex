@@ -50,6 +50,9 @@ extern int hexrex_v81_matmul_hx4_hmx(const hexrex_vtcm_t *vtcm, const uint16_t *
 extern int hexrex_v81_matmul_hx4_f32_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
                                          float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
 
+#include "../include/hexrex_w4a8.h"
+extern int hexrex_v81_w4a8(const hexrex_vtcm_t *, const float *, const hexrex_w4a8_t *, float *, uint32_t, uint32_t,
+                           uint32_t, int);
 extern int hexrex_v81_matmul_hx4_w8a8_hmx(const hexrex_vtcm_t *vtcm, const float *a_f32, const hx4_v81_tile_t *w_hx4,
                                           float *c_fp32, uint32_t M, uint32_t N, uint32_t K);
 
@@ -570,6 +573,11 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
                                            (float *)(acts_base + cmd->c_va), cmd->m, cmd->n, cmd->k);
         }
         break;
+    case HEXREX_OP_MATMUL_W4A8:
+        rc = hexrex_v81_w4a8(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
+                             (const hexrex_w4a8_t *)(w_eff + cmd->b_va), (float *)(acts_base + cmd->c_va), cmd->m,
+                             cmd->n, cmd->k, 0);
+        break;
     case HEXREX_OP_MATMUL_W8A8_HMX:
         rc = hexrex_v81_matmul_hx4_w8a8_hmx(&ctx->vtcm, (const float *)(acts_base + cmd->a_va),
                                             (const hx4_v81_tile_t *)(w_eff + cmd->b_va),
@@ -605,6 +613,28 @@ static int dispatch_cmd(hexrex_skel_ctx_t *ctx, const hexrex_cmd_t *cmd, uint8_t
                                                 state_6xD, dim);
             }
         }
+        break;
+    }
+    case HEXREX_OP_FFN_W4A8: {
+        /* 34 x 7680 gates and up values fit together with 8 KiB spare.
+         * Reuse the normalized activation tiles and scales for up. */
+        _Static_assert(2u * 34u * 7680u * sizeof(float) <= VTCM_SIZE_MOE, "W4A8 FFN");
+        if (!cmd->m || cmd->m > 34u || cmd->k != 2048u || cmd->n != 7680u ||
+            (cmd->flags & HEXREX_FLAG_WEIGHTS_IN_ACTS)) {
+            rc = HEXREX_ERR_INVALID;
+            break;
+        }
+        const float *x = (const float *)(acts_base + cmd->a_va);
+        float *gate = (float *)hexrex_vtcm_moe_ptr(&ctx->vtcm), *up = gate + cmd->m * cmd->n;
+        rc =
+            hexrex_v81_w4a8(&ctx->vtcm, x, (const hexrex_w4a8_t *)(w_eff + cmd->b_va), gate, cmd->m, cmd->n, cmd->k, 0);
+        if (rc != HEXREX_OK) break;
+        rc = hexrex_v81_w4a8(&ctx->vtcm, x, (const hexrex_w4a8_t *)(w_eff + cmd->d_va), up, cmd->m, cmd->n, cmd->k, 1);
+        if (rc != HEXREX_OK) break;
+        swiglu_job_t job = {gate, gate, up};
+        hexrex_dsp_pool_parallel_for(&ctx->hvx_pool, cmd->m * cmd->n / 32u, 32u, swiglu_worker, &job);
+        rc = hexrex_v81_w4a8(&ctx->vtcm, gate, (const hexrex_w4a8_t *)(w_eff + cmd->e_va),
+                             (float *)(acts_base + cmd->c_va), cmd->m, cmd->k, cmd->n, 0);
         break;
     }
     case HEXREX_OP_FFN_HX4:
@@ -867,7 +897,8 @@ AEEResult hexrex_dsp_run_ring_worker(remote_handle64 h, int32_t shm_fd, uint32_t
     shm->vtcm_bytes = ctx->vtcm.size;
     shm->num_hvx = 1u + (pool_owned ? ctx->hvx_pool.active_workers : 0u);
     shm->has_hmx = (uint32_t)g.hmx_mode;
-    shm->features = g.hmx_mode && ctx->vtcm.size >= VTCM_OFF_STATE ? HEXREX_FEATURE_FFN_HX4 : 0u;
+    shm->features =
+        g.hmx_mode && ctx->vtcm.size >= VTCM_OFF_STATE ? (HEXREX_FEATURE_FFN_HX4 | HEXREX_FEATURE_FFN_W4A8) : 0u;
     atomic_store_explicit(&shm->dsp_ready, 1u, memory_order_release);
     qurt_mem_cache_clean((qurt_addr_t)shm, sizeof(*shm), QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
 

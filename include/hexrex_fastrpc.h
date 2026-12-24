@@ -30,6 +30,7 @@ int hexrex_sess_query_hw(hexrex_dsp_session_t *sess, hexrex_hw_info_t *info);
 
 /* Query whether session is bound to real Hexagon v81 CDSP (true) or host loopback (false). */
 bool hexrex_sess_is_cdsp(const hexrex_dsp_session_t *sess);
+bool hexrex_sess_has_ffn_w4a8(const hexrex_dsp_session_t *sess);
 bool hexrex_sess_has_ffn_hx4(const hexrex_dsp_session_t *sess);
 
 /* Query whether persistent SPSC ring arenas are currently bound on this session. */

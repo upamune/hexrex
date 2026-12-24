@@ -1,0 +1,8 @@
+An astronomer records the position of an object over several months. The observed path changes a little each night as the Earth moves around the Sun. To compare observations, she keeps the time, location and weather with each measurement. On cloudy nights she studies the older records instead.
+駅に着いたら、まず案内板で電車の出発時刻を確認します。待ち合わせ場所は北口の改札を出てすぐの本屋さんです。到着したら連絡してください。予定が変わった場合は、午後の会議をオンラインで開くこともできます。
+A small shop sells twelve notebooks at three dollars each. The owner spends eight dollars on packaging. The revenue is 12 * 3 = 36 dollars. Subtracting the packaging cost leaves 28 dollars before other expenses.
+def moving_average(samples, width):
+    if width < 1:
+        raise ValueError("window must be positive")
+    for end in range(width, len(samples) + 1):
+        yield sum(samples[end - width:end]) / width

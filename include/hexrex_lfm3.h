@@ -42,6 +42,12 @@ extern "C" {
 #define LFM3_RESIDENT    24576u
 #define LFM3_VOCAB       128000u
 
+/* Sums of squared projection inputs from a CPU prefill. */
+typedef struct {
+    float op_in[LFM3_HIDDEN], op_out[LFM3_HIDDEN];
+    float ffn_in[LFM3_HIDDEN], ffn_down[LFM3_INTER];
+} lfm3_calibration_t;
+
 /* Exact DFlash2 tap layer indices */
 static const uint32_t LFM3_TAP_LAYERS[LFM3_NUM_TAPS] = {2u, 6u, 10u, 18u, 22u};
 
@@ -153,6 +159,7 @@ typedef struct {
     /* Captured tap hidden states for DFlash2: [max_batch, 5 * 2048] (carved from acts_arena!) */
     float *tap_hidden;
 
+    lfm3_calibration_t *calibration; /* optional caller-owned array, one entry per layer */
     /* Reusable forward scratch buffers (all carved from acts_arena for 100% NPU execution!) */
     float *buf_h;                    /* [max_batch, 2048] */
     float *buf_norm;                 /* [max_batch, 2048] */

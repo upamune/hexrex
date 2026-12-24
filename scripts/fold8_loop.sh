@@ -23,6 +23,8 @@ QUANT_EMBED=""
 SOAK_RUNS="${HEXREX_SOAK:-3}"
 AUTO_DOWNLOAD="${HEXREX_AUTO_DOWNLOAD:-0}"
 BENCH_ONLY=0
+SERVE_ONLY=0
+W4A8=0
 SKIP_BUILD=0
 ADB_TARGET="${ADB_CONNECT:-}"
 MODE="auto"
@@ -35,8 +37,10 @@ HEXREX — Galaxy Z Fold8 Ultra (Hexagon v81 NPU) One-Command Runner
 Usage:
   ./fold8.sh [options]                 Run EVERYTHING (Build -> Push -> Probe -> Bench -> API Server)
   ./fold8.sh --bench-only              Build -> Push -> Probe -> Benchmarks/Soak, then exit
-  ./fold8.sh --download                Auto-download & HX4-quantize LFM3-1.7B + DFlash2 if missing
+  ./fold8.sh --download                Auto-download & quantize LFM3-1.7B + DFlash2 if missing
   ./fold8.sh --fast --download         Separate fully quantized HX4 target, tree=15 (can change output)
+  ./fold8.sh --w4a8 --download         Calibrated W4A8 target, HX4 head and draft, tree=33
+  ./fold8.sh --serve-only              Deploy and start the server without benchmark warm-up
   ./fold8.sh --connect <IP>:<PORT>     Connect over Wireless ADB first
   ./fold8.sh --no-build                Reuse existing build/hexagon + build/android binaries
   ./fold8.sh --port <PORT>             Local/device HTTP server port (default: 8080)
@@ -66,6 +70,15 @@ while [[ $# -gt 0 ]]; do
         --bench-only|--no-server|bench)
             BENCH_ONLY=1
             MODE="auto"
+            shift
+            ;;
+        --serve-only)
+            SERVE_ONLY=1
+            shift
+            ;;
+        --w4a8)
+            W4A8=1
+            LFM3_NAME=lfm3-1.7b-w4a8.hxr
             shift
             ;;
         --fast)
@@ -121,6 +134,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "$W4A8" == 1 && -n "$QUANT_EMBED" ]] || [[ "$SERVE_ONLY" == 1 && ( "$BENCH_ONLY" == 1 || "$MODE" != auto ) ]]; then
+    echo "[ERROR] Select one target (--fast or --w4a8) and one run mode." >&2
+    exit 1
+fi
 
 if [[ -n "$ADAPTIVE" ]]; then
     TREE_NODES="${TREE_NODES:-31}"
@@ -187,6 +205,13 @@ smart_push() {
     local lsz rsz
     lsz="$(file_size "$src")"
     rsz="$(remote_file_size "$dev" "$dst")"
+    # Distinct calibration files produce equal-sized targets.
+    if [[ "$rsz" == "$lsz" && "$W4A8" == 1 && "$dst" == "$REMOTE_DIR/$LFM3_NAME" ]]; then
+        local local_hash remote_hash
+        local_hash="$(shasum -a 256 "$src" | awk '{print $1}')"
+        remote_hash="$(adb -s "$dev" shell "sha256sum '$dst'" | awk '{print $1}')"
+        if [[ "$local_hash" != "$remote_hash" ]]; then rsz=0; fi
+    fi
     if [[ "$rsz" == "$lsz" && "$lsz" != "0" ]]; then
         echo "  [SKIP] $(basename "$src") already on Fold8 Ultra ($((lsz / 1048576)) MiB, exact size match)"
     else
@@ -320,11 +345,15 @@ done
 adb -s "$DEV" shell "chmod +x $REMOTE_DIR/hexrex-*"
 # The ring worker is one long-running RPC. The stock 10 s watchdog
 # terminates it mid-soak. Scope the override to these binaries only.
-adb -s "$DEV" shell "cd $REMOTE_DIR/lib && for bin in hexrex-cli hexrex-server; do
-    if [ ! -e \$bin.debugconfig ]; then
-        echo rpctimeout=900000 > \$bin.debugconfig || exit 1
+# The five-set test hit the old 15-minute limit during MT-Bench.
+# Upgrade only our previous default and keep custom configurations intact.
+adb -s "$DEV" shell "cd $REMOTE_DIR/lib || exit 1
+    if [ ! -e hexrex-cli.debugconfig ]; then
+        echo rpctimeout=900000 > hexrex-cli.debugconfig || exit 1
     fi
-done"
+    if [ ! -e hexrex-server.debugconfig ] || [ \"\$(cat hexrex-server.debugconfig)\" = rpctimeout=900000 ]; then
+        echo rpctimeout=3600000 > hexrex-server.debugconfig || exit 1
+    fi"
 echo "  Deployed libhexrex_dsp_skel.so + ARM64 binaries OK."
 
 # /system/lib64 MUST precede /vendor/lib64 on Android 15-17 so system liblog.so resolves system libc++.so
@@ -415,7 +444,7 @@ TOK_LOCAL="$(find_local_file "tokenizer.json" "${TOK_SEARCH_DIRS[@]}" || true)"
 # Optional auto-download & HX4 quantization when requested (--download) and not already on device
 REMOTE_LFM3_SZ="$(remote_file_size "$DEV" "$REMOTE_DIR/$LFM3_NAME")"
 if [[ "$AUTO_DOWNLOAD" -eq 1 && -z "$LFM3_LOCAL" && "$REMOTE_LFM3_SZ" == "0" ]]; then
-    echo "  [--download] Preparing LiquidAI/LFM3-1.7B & LFM3-1.7B-DFlash2 for HX4_V81..."
+    echo "  [--download] Preparing LiquidAI/LFM3-1.7B & LFM3-1.7B-DFlash2 for $LFM3_NAME..."
     DL_ROOT="${HEXREX_MODEL_DIR:-$ROOT/models}"
     mkdir -p "$DL_ROOT/hxr"
     if [[ ! -f "$DL_ROOT/LFM3-1.7B/tokenizer.json" || ! -f "$DL_ROOT/LFM3-1.7B/model.safetensors" ||
@@ -433,7 +462,11 @@ PYEOF
     else
         make -C "$ROOT" -j"$(host_cpus)" build/host/hexrex-quant
     fi
-    "$ROOT/build/host/hexrex-quant" --input "$DL_ROOT/LFM3-1.7B" --output "$DL_ROOT/hxr/$LFM3_NAME" --arch auto --mode hx4 $QUANT_EMBED --threads "$(host_cpus)"
+    if [[ "$W4A8" == 1 ]]; then
+        "$ROOT/scripts/quantize_w4a8.sh" "$DL_ROOT/LFM3-1.7B" "$DL_ROOT/hxr/$LFM3_NAME" "$(host_cpus)"
+    else
+        "$ROOT/build/host/hexrex-quant" --input "$DL_ROOT/LFM3-1.7B" --output "$DL_ROOT/hxr/$LFM3_NAME" --arch auto --mode hx4 $QUANT_EMBED --threads "$(host_cpus)"
+    fi
     if [[ ! -f "$DL_ROOT/hxr/lfm3-dflash2-hx4.hxr" ]]; then
         "$ROOT/build/host/hexrex-quant" --input "$DL_ROOT/LFM3-1.7B-DFlash2" --output "$DL_ROOT/hxr/lfm3-dflash2-hx4.hxr" --arch auto --mode hx4 --threads "$(host_cpus)"
     fi
@@ -442,8 +475,8 @@ PYEOF
     TOK_LOCAL="$DL_ROOT/LFM3-1.7B/tokenizer.json"
 fi
 
-if [[ -n "$QUANT_EMBED" && -z "$LFM3_LOCAL" && "$REMOTE_LFM3_SZ" == "0" ]]; then
-    echo "[ERROR] Missing $LFM3_NAME. Run with --fast --download."
+if [[ ( -n "$QUANT_EMBED" || "$W4A8" == 1 ) && -z "$LFM3_LOCAL" && "$REMOTE_LFM3_SZ" == "0" ]]; then
+    echo "[ERROR] Missing $LFM3_NAME. Re-run with --download."
     exit 1
 fi
 if [[ -n "$LFM3_LOCAL" ]]; then
@@ -476,7 +509,7 @@ REMOTE_ENGRAM="$(adb -s "$DEV" shell "ls $REMOTE_DIR/*.hxen 2>/dev/null | head -
 # Step 6: Run Real-Weight Benchmarks (Phase 1, 2, 3) & Start Phase 4 Server
 # ----------------------------------------------------------------------------
 echo ""
-echo "[6/6] Running on-device inference benchmarks & thermal soak..."
+echo "[6/6] Running on-device inference..."
 
 # Observe Android's own thermal state between processes. Keep all three
 # iterations in one CLI invocation so soak measurements stay continuous.
@@ -518,10 +551,15 @@ run_greedy() {
     fi
 }
 
-if [[ "$HAS_REMOTE_LFM3" != "0" && "$HAS_REMOTE_TOK" != "0" ]]; then
+if [[ "$SERVE_ONLY" == 1 ]]; then
+    if [[ "$HAS_REMOTE_LFM3" == 0 || "$HAS_REMOTE_TOK" == 0 ]]; then
+        echo "[ERROR] Missing target or tokenizer. Re-run with --download." >&2
+        exit 1
+    fi
+elif [[ "$HAS_REMOTE_LFM3" != "0" && "$HAS_REMOTE_TOK" != "0" ]]; then
     echo ""
     before_benchmark
-    echo "--- [Phase 1] LFM3-1.7B Baseline (HX4_V81, no drafter, 64 tok) ---"
+    echo "--- [Phase 1] LFM3-1.7B Baseline ($LFM3_NAME, no drafter, 64 tok) ---"
     run_greedy "--max-tokens 64"
     BASELINE_IDS="$GREEDY_IDS"
 
@@ -554,7 +592,7 @@ else
     echo "         Re-run with: ./fold8.sh --download   (or set HEXREX_MODEL_DIR=/path/to/hxr)"
 fi
 
-if [[ -n "$REMOTE_QWEN4" ]]; then
+if [[ "$SERVE_ONLY" == 0 && -n "$REMOTE_QWEN4" ]]; then
     echo ""
     before_benchmark
     echo "--- [Phase 3] Qwen4-35B-A3B MoE (+ UFS Streaming, <= 6 GiB RAM ceiling) ---"

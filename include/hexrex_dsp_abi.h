@@ -41,11 +41,15 @@ typedef enum {
     /* FP32 [m,2048] -> HX4 gate/up [n,2048] -> SwiGLU -> HX4 down [2048,n].
      * a/c are input/output offsets, b/d/e are gate/up/down weight offsets. */
     HEXREX_OP_FFN_HX4 = 25,
+    /* FP32 [m,k] dynamic A8, signed W4 [n,k]. Fused offsets match FFN_HX4. */
+    HEXREX_OP_MATMUL_W4A8 = 26,
+    HEXREX_OP_FFN_W4A8 = 27,
     HEXREX_OP_SHUTDOWN = 255
 } hexrex_dsp_op_t;
 
-#define HEXREX_MAX_ARENAS      4u
-#define HEXREX_FEATURE_FFN_HX4 (1u << 0)
+#define HEXREX_MAX_ARENAS       4u
+#define HEXREX_FEATURE_FFN_HX4  (1u << 0)
+#define HEXREX_FEATURE_FFN_W4A8 (1u << 1)
 
 /* Command flags */
 #define HEXREX_FLAG_FUSE_SWIGLU       (1u << 0)

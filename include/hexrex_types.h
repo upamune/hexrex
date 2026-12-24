@@ -113,10 +113,11 @@ _Static_assert(sizeof(hx2_v81_tile_t) == HX2_TILE_BYTES, "hx2_v81_tile_t must be
 /* ============================================================================
  * .hxr Binary Model Container Format (zero-copy mmap & 4096B UFS page aligned)
  * ============================================================================ */
-#define HXR_MAGIC    0x31525848u  /* "HXR1" */
-#define HXR_VERSION  1u
-#define HXR_ALIGN    4096u        /* UFS 4.0 & ARM64/Hexagon page alignment */
-#define HXR_MAX_NAME 96u
+#define HXR_MAGIC        0x31525848u  /* "HXR1" */
+#define HXR_VERSION      1u
+#define HXR_VERSION_W4A8 2u /* Reject the new matrix layout in legacy loaders. */
+#define HXR_ALIGN        4096u        /* UFS 4.0 & ARM64/Hexagon page alignment */
+#define HXR_MAX_NAME     96u
 
 typedef enum {
     HXR_ARCH_LFM3_1_7B = 1,
@@ -132,6 +133,7 @@ typedef enum {
     HXR_DTYPE_HX2_V81 = 4,  /* Custom 2-bit HMX/HVX tile-native format (MoE) */
     HXR_DTYPE_I8 = 5,
     HXR_DTYPE_I32 = 6,
+    HXR_DTYPE_W4A8_V81 = 7,
 } hxr_dtype_t;
 
 typedef struct __attribute__((packed)) {

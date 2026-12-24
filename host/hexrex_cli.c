@@ -41,6 +41,7 @@ static int parse_csv_tokens(const char *csv, int32_t *out, int max_n) {
 }
 
 int main(int argc, char **argv) {
+    const char *cal_path = NULL;
     const char *model_path = NULL;
     const char *draft_path = NULL;
     const char *tok_path = NULL;
@@ -109,6 +110,8 @@ int main(int argc, char **argv) {
             require_dsp = true;
         else if (strcmp(argv[i], "--cpu") == 0)
             use_cpu = true;
+        else if (strcmp(argv[i], "--calibrate-w4a8") == 0 && i + 1 < argc)
+            cal_path = argv[++i];
         else if (strcmp(argv[i], "--print-ids") == 0)
             print_ids = true;
     }
@@ -120,7 +123,7 @@ int main(int argc, char **argv) {
                 "[--tokens 124894,...] [--max-tokens 32] [--dump-logits out.bin] "
                 "[--temperature 0.0] [--top-k 0] [--top-p 1.0] [--min-p 0.0] "
                 "[--repeat-penalty 1.0] [--seed 42] [--chat] [--threads 4] "
-                "[--soak 1] [--print-ids] [--cpu | --require-dsp]\n",
+                "[--soak 1] [--print-ids] [--cpu | --require-dsp] [--calibrate-w4a8 file]\n",
                 argv[0]);
         return 1;
     }
@@ -212,6 +215,30 @@ int main(int argc, char **argv) {
     int status = 1;
     int32_t *reference_ids = NULL;
     int reference_len = 0;
+    if (cal_path) {
+        if (!use_cpu || draft_path || require_dsp || n_prompt <= 0 ||
+            model.layers[0].w1.desc->dtype != HXR_DTYPE_BF16) {
+            fprintf(stderr, "Calibration needs --cpu, a BF16 LFM3 model and a prompt.\n");
+            goto cleanup;
+        }
+        size_t bytes = LFM3_NUM_LAYERS * sizeof(lfm3_calibration_t);
+        state.calibration = calloc(1, bytes);
+        if (state.calibration &&
+            lfm3_forward_seq(&model, &state, prompt_ids, (uint32_t)n_prompt, false, false, NULL) == HEXREX_OK) {
+            FILE *f = fopen(cal_path, "wb");
+            if (f) {
+                bool ok = fwrite("W4C1", 1, 4, f) == 4 && fwrite(state.calibration, 1, bytes, f) == bytes;
+                if (fclose(f) == 0 && ok) status = 0;
+            }
+        }
+        free(state.calibration);
+        state.calibration = NULL;
+        if (status)
+            fprintf(stderr, "Calibration failed.\n");
+        else
+            fprintf(stderr, "W4A8 calibration: %d input tokens, %u layers\n", n_prompt, LFM3_NUM_LAYERS);
+        goto cleanup;
+    }
     if (print_ids && soak_runs > 1 && !sampled_mode) {
         reference_ids = malloc((size_t)(max_tokens + 64) * sizeof(*reference_ids));
         if (!reference_ids) {

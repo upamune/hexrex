@@ -2512,6 +2512,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[ERROR] Failed to load LFM3 model: %s\n", model_path);
             return 1;
         }
+        if (!custom_model_id && ctx.model.layers[0].w1.desc->dtype == HXR_DTYPE_W4A8_V81)
+            ctx.model_id = "lfm3-1.7b-w4a8";
         (void)lfm3_prefix_snap_init(&ctx.snap_sys, (uint32_t)resident_seq, false);
         (void)lfm3_prefix_snap_init(&ctx.snap_turn, (uint32_t)resident_seq, true);
         (void)lfm3_prefix_snap_init(&ctx.snap_post, (uint32_t)resident_seq, false);

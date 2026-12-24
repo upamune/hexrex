@@ -32,7 +32,9 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 
-#include "../include/hexrex_types.h"
+#include <math.h>
+#include "../include/hexrex_w4a8.h"
+#include "../include/hexrex_lfm3.h"
 #include "../include/hexrex_hxr.h"
 #include "../include/hexrex_ufs.h"
 
@@ -712,6 +714,10 @@ static hxr_dtype_t target_dtype_for(const st_entry_t *e, const char *mode, bool 
         strstr(e->name, "norm") != NULL || strstr(e->name, "shared_expert_gate") != NULL) {
         return HXR_DTYPE_F32;
     }
+    if (strcmp(mode, "w4a8") == 0 && should_quantize_tile(e, "hx4", true)) {
+        if (strstr(e->name, "embed_tokens") || strstr(e->name, "lm_head")) return HXR_DTYPE_HX4_V81;
+        if (w4a8_bytes(e->shape[0], e->shape[1])) return HXR_DTYPE_W4A8_V81;
+    }
     if (should_quantize_tile(e, mode, quant_embed)) {
         return (strcmp(mode, "hx2") == 0) ? HXR_DTYPE_HX2_V81 : HXR_DTYPE_HX4_V81;
     }
@@ -745,17 +751,131 @@ static int write_all(int fd, const void *buf, size_t nbytes) {
 }
 
 static uint64_t bytes_for_matrix(hxr_dtype_t dt, uint32_t N, uint32_t K, uint64_t nelem) {
+    if (dt == HXR_DTYPE_W4A8_V81) return w4a8_bytes(N, K);
     if (dt == HXR_DTYPE_HX4_V81) return (uint64_t)(N >> 5) * (uint64_t)(K >> 5) * sizeof(hx4_v81_tile_t);
     if (dt == HXR_DTYPE_HX2_V81) return (uint64_t)(N >> 5) * (uint64_t)(K >> 5) * sizeof(hx2_v81_tile_t);
     if (dt == HXR_DTYPE_F32) return nelem * sizeof(float);
     return nelem * sizeof(uint16_t);
 }
 
+static lfm3_calibration_t *calibration;
+
+static bool load_calibration(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char magic[4];
+    calibration = calloc(LFM3_NUM_LAYERS, sizeof(*calibration));
+    bool ok = calibration && fread(magic, 1, 4, f) == 4 && !memcmp(magic, "W4C1", 4) &&
+              fread(calibration, sizeof(*calibration), LFM3_NUM_LAYERS, f) == LFM3_NUM_LAYERS && fgetc(f) == EOF;
+    fclose(f);
+    return ok;
+}
+
+static const float *w4_importance(const st_entry_t *e) {
+    unsigned l;
+    if (sscanf(e->name, "model.layers.%u.", &l) != 1 || l >= LFM3_NUM_LAYERS) return NULL;
+    const lfm3_calibration_t *c = calibration + l;
+    if (strstr(e->name, ".weight")) {
+        if (strstr(e->name, ".feed_forward.w2.")) return e->shape[1] == LFM3_INTER ? c->ffn_down : NULL;
+        if (e->shape[1] != LFM3_HIDDEN) return NULL;
+        if (strstr(e->name, ".feed_forward.")) return c->ffn_in;
+        if (strstr(e->name, ".o_proj.") || strstr(e->name, ".out_proj.")) return c->op_out;
+        return c->op_in;
+    }
+    return NULL;
+}
+
+typedef struct {
+    const uint16_t *weights;
+    hexrex_w4a8_t *dst;
+    const float *importance;
+    uint32_t k;
+} w4_quant_job_t;
+
+static inline int w4_round(float x) {
+    int v = (int)(x + copysignf(0.5f, x));
+    return v < -8 ? -8 : v > 7 ? 7 : v;
+}
+
+/* Fit a signed scale per channel and group, including both tails. */
+static void quant_w4a8(uint32_t begin, uint32_t end, void *arg) {
+    w4_quant_job_t *j = arg;
+    for (uint32_t i = begin; i < end; i++) {
+        const uint32_t groups = j->k / W4A8_GROUP;
+        const uint16_t *src = j->weights + (size_t)(i / groups) * 32 * j->k + (i % groups) * W4A8_GROUP;
+        hexrex_w4a8_t *p = j->dst + i;
+        float importance[W4A8_GROUP];
+        if (j->importance) {
+            const float *sq = j->importance + (i % groups) * W4A8_GROUP;
+            float sum = 0;
+            for (uint32_t k = 0; k < W4A8_GROUP; k++) sum += sq[k];
+            float damp = 0.01f * sum / W4A8_GROUP;
+            for (uint32_t k = 0; k < W4A8_GROUP; k++) importance[k] = sq[k] + damp;
+        }
+        memset(p, 0, sizeof(*p));
+        for (uint32_t n = 0; n < 32; n++) {
+            float x[W4A8_GROUP], peak = 0;
+            for (uint32_t k = 0; k < W4A8_GROUP; k++) {
+                x[k] = hexrex_bf16_to_f32(src[n * j->k + k]);
+                peak = fmaxf(peak, fabsf(x[k]));
+            }
+            if (peak < 1e-20f) continue;
+            float scale = peak / 7.f, best = INFINITY;
+            for (int r = 0; r <= 8; r++) {
+                float candidate = peak * ((1.f - .045f * r) / 7.f), inv = 1.f / candidate;
+                float err = 0;
+                for (uint32_t k = 0; k < W4A8_GROUP; k++) {
+                    float diff = x[k] - candidate * w4_round(x[k] * inv);
+                    err += (j->importance ? importance[k] : 1.f) * diff * diff;
+                }
+                if (err < best) {
+                    best = err;
+                    scale = candidate;
+                }
+            }
+            /* Least-squares refit with a fixed codebook, then round again. */
+            if (j->importance)
+                for (int iter = 0; iter < 3; iter++) {
+                    float dot = 0, sq = 0, inv = 1.f / scale;
+                    for (uint32_t k = 0; k < W4A8_GROUP; k++) {
+                        float q = (float)w4_round(x[k] * inv);
+                        dot += importance[k] * q * x[k];
+                        sq += importance[k] * q * q;
+                    }
+                    if (!(sq > 0 && dot > 0)) break;
+                    scale = fmaxf(dot / sq, peak / 16.f);
+                }
+            float inv = 1.f / scale;
+            p->scale[n] = scale;
+            for (uint32_t k = 0; k < W4A8_GROUP; k++) {
+                int q = w4_round(x[k] * inv);
+                p->qs[w4a8_offset(n, k)] |= (uint8_t)((q & 15) << (k & 4u));
+                p->correction[n] += 8 * q;
+            }
+        }
+    }
+}
+
 static int convert_tensor_payload(const st_entry_t *e, const void *src_v, hxr_dtype_t target_dt, void *work_v) {
     uint64_t nelem = 1u;
     for (uint32_t k = 0u; k < e->ndim; ++k) nelem *= e->shape[k];
 
-    if (target_dt == HXR_DTYPE_HX4_V81) {
+    if (target_dt == HXR_DTYPE_W4A8_V81) {
+        if (strcmp(e->dtype, "BF16") != 0) return -1;
+        const float *importance = NULL;
+        if (calibration) {
+            importance = w4_importance(e);
+            if (!importance) return -1;
+            double sum = 0;
+            for (uint32_t k = 0; k < e->shape[1]; k++) {
+                if (!(importance[k] >= 0 && importance[k] < 1e20f)) return -1;
+                sum += importance[k];
+            }
+            if (sum == 0) return -1;
+        }
+        w4_quant_job_t job = {src_v, work_v, importance, e->shape[1]};
+        hexrex_parallel_for((e->shape[0] / 32u) * (e->shape[1] / W4A8_GROUP), quant_w4a8, &job);
+    } else if (target_dt == HXR_DTYPE_HX4_V81) {
         if (strcmp(e->dtype, "BF16") == 0)
             hexrex_quantize_bf16_to_hx4((hx4_v81_tile_t *)work_v, (const uint16_t *)src_v, e->shape[0], e->shape[1]);
         else if (strcmp(e->dtype, "F16") == 0)
@@ -1154,6 +1274,7 @@ int main(int argc, char **argv) {
     const char *in_path = NULL;
     const char *out_path = NULL;
     const char *cfg_path = NULL;
+    const char *cal_path = NULL;
     const char *arch_str = "lfm3";
     const char *mode = "hx4";
     const char *expert_mode = NULL;
@@ -1175,6 +1296,8 @@ int main(int argc, char **argv) {
             arch_str = argv[++i];
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc)
             mode = argv[++i];
+        else if (strcmp(argv[i], "--calibration") == 0 && i + 1 < argc)
+            cal_path = argv[++i];
         else if (strcmp(argv[i], "--expert-mode") == 0 && i + 1 < argc)
             expert_mode = argv[++i];
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc)
@@ -1202,7 +1325,8 @@ int main(int argc, char **argv) {
                 "Usage:\n"
                 "  %s --input <dir|model.safetensors.index.json|model.safetensors> --output <out.hxr>\n"
                 "     [--config <config.json>] [--arch auto|lfm3|dflash2|qwen4]\n"
-                "     [--mode hx4|hx2|bf16|f16|f32] [--expert-mode hx4|hx2|f32] [--quant-embed] [--threads N]\n"
+                "     [--mode hx4|w4a8|hx2|bf16|f16|f32] [--calibration file] [--expert-mode hx4|hx2|f32] "
+                "[--quant-embed] [--threads N]\n"
                 "  %s --build-engram <in.safetensors|in.f32> --output <out.hxen>\n"
                 "     --engram-heads H --engram-dim D [--engram-tensor <name>] [--threads N]\n",
                 argv[0], argv[0]);
@@ -1391,6 +1515,22 @@ int main(int argc, char **argv) {
         hdr.arch = (uint32_t)arch;
     }
 
+    if (strcmp(mode, "w4a8") == 0 && arch != HXR_ARCH_LFM3_1_7B) {
+        fprintf(stderr, "W4A8 requires the LFM3-1.7B BF16 target.\n");
+        free(exp_map);
+        free(entries);
+        free(shards);
+        return 1;
+    }
+    if (cal_path && (strcmp(mode, "w4a8") != 0 || !load_calibration(cal_path))) {
+        fprintf(stderr, "Invalid --calibration file or mode (requires w4a8).\n");
+        free(calibration);
+        free(exp_map);
+        free(entries);
+        free(shards);
+        return 1;
+    }
+    if (strcmp(mode, "w4a8") == 0) hdr.version = HXR_VERSION_W4A8;
     /* 4. Build unified output tensor plan */
     uint32_t out_count = total_slabs;
     for (uint32_t i = 0u; i < num_entries; ++i) {
@@ -1433,7 +1573,7 @@ int main(int argc, char **argv) {
         plans[oi].dtype = dt;
         d->dtype = (uint32_t)dt;
         d->nbytes = bytes_for_matrix(dt, e->shape[0], e->shape[1], nelem);
-        if (dt == HXR_DTYPE_HX4_V81 || dt == HXR_DTYPE_HX2_V81) q_params += nelem;
+        if (dt == HXR_DTYPE_W4A8_V81 || dt == HXR_DTYPE_HX4_V81 || dt == HXR_DTYPE_HX2_V81) q_params += nelem;
         d->offset = cur_off;
         cur_off = align_up(cur_off + d->nbytes, HXR_ALIGN);
         oi++;
@@ -1660,6 +1800,7 @@ int main(int argc, char **argv) {
     double elapsed = hexrex_now_sec() - t0;
     shard_mapper_close(&sm);
     close(ofd);
+    free(calibration);
     free(slice_f32);
     free(work_buf);
     free(plans);
@@ -1678,6 +1819,7 @@ int main(int argc, char **argv) {
 fail:
     shard_mapper_close(&sm);
     close(ofd);
+    free(calibration);
     free(slice_f32);
     free(work_buf);
     free(plans);

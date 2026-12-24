@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
-#include "../include/hexrex_types.h"
+#include "../include/hexrex_w4a8_ref.h"
 #include "../include/hexrex_fastrpc.h"
 
 static uint32_t g_rng = 0xCAFEBABEu;
@@ -211,26 +211,44 @@ static int check_lm_greedy(hexrex_dsp_session_t *sess) {
 
 /* Compare the packed FFN against the four individual ring operations,
  * using distinct weights for all three matrices and every output channel. */
-static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
-    const uint32_t h = 2048u, span = 32u * h, tmp = 32u * width;
-    const uint32_t tiles = (width / 32u) * (h / 32u), wb = tiles * HX4_TILE_BYTES;
+static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width, bool w4) {
+    const uint32_t h = 2048u, rows = w4 ? 34u : 32u, span = rows * h, tmp = rows * width;
+    const uint32_t tiles = (width / 32u) * (h / 32u), wb = w4 ? (uint32_t)w4a8_bytes(width, h) : tiles * HX4_TILE_BYTES;
+    const uint32_t linear = w4 ? HEXREX_OP_MATMUL_W4A8 : HEXREX_OP_MATMUL_HX4_HMX;
+    const uint32_t fused = w4 ? HEXREX_OP_FFN_W4A8 : HEXREX_OP_FFN_HX4;
     const uint32_t ab = (3u * span + 2u * tmp) * sizeof(float);
     int wfd = -1, afd = -1;
     hx4_v81_tile_t *w = hexrex_sess_alloc_shared(sess, 3u * wb, &wfd);
     float *a = hexrex_sess_alloc_shared(sess, ab, &afd);
-    const uint32_t sizes[] = {1, 2, 7, 16, 17, 19, 31, 32};
+    const uint32_t sizes[] = {1, 2, 7, 16, 17, 19, 31, 32, 33, 34};
+    const uint32_t cases = w4 ? 10u : 8u;
     uint32_t passed = 0u;
     int rc = HEXREX_ERR_INVALID;
     if (w && a) {
         uint32_t seed = 42u;
-        for (uint32_t i = 0; i < 3u * tiles; i++) {
-            for (uint32_t j = 0; j < sizeof(w[i].qs); j += 4u) {
-                seed = seed * 1664525u + 1013904223u;
-                memcpy(w[i].qs + j, &seed, sizeof(seed));
+        if (w4) {
+            hexrex_w4a8_t *p = (hexrex_w4a8_t *)w;
+            for (uint32_t i = 0; i < 3u * wb / sizeof(*p); i++) {
+                for (uint32_t j = 0; j < sizeof(p[i].qs); j += 4u) {
+                    seed = seed * 1664525u + 1013904223u;
+                    memcpy(p[i].qs + j, &seed, sizeof(seed));
+                }
+                for (uint32_t c = 0; c < 32; c++) {
+                    p[i].scale[c] = (float)(1u + ((i + c) % 7u)) / 1024.0f;
+                    int sum = 0;
+                    for (uint32_t k = 0; k < W4A8_GROUP; k++) sum += w4a8_weight(p + i, c, k);
+                    p[i].correction[c] = 8 * sum;
+                }
             }
-            for (uint32_t j = 0; j < 32u; j++)
-                w[i].scales[j] = hexrex_f32_to_fp16((float)(1u + ((i + j) % 7u)) / 1024.0f);
-        }
+        } else
+            for (uint32_t i = 0; i < 3u * tiles; i++) {
+                for (uint32_t j = 0; j < sizeof(w[i].qs); j += 4u) {
+                    seed = seed * 1664525u + 1013904223u;
+                    memcpy(w[i].qs + j, &seed, sizeof(seed));
+                }
+                for (uint32_t j = 0; j < 32u; j++)
+                    w[i].scales[j] = hexrex_f32_to_fp16((float)(1u + ((i + j) % 7u)) / 1024.0f);
+            }
         memset(a, 0, ab);
         for (uint32_t i = 0; i < span; i++) a[i] = frand(1.0f);
         hexrex_sess_sync_dmabuf(sess, wfd, true);
@@ -239,21 +257,21 @@ static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
             const uint32_t bytes = span * sizeof(float);
             const uint32_t gate = 3u * bytes, up = gate + tmp * sizeof(float);
             const uint32_t mid = HEXREX_FLAG_SKIP_CACHE_INVAL | HEXREX_FLAG_SKIP_CACHE_FLUSH;
-            for (uint32_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            for (uint32_t i = 0; i < cases; i++) {
                 uint32_t m = sizes[i];
                 /* A missing write or a reused prefix must not pass the comparison. */
                 for (uint32_t j = 0; j < span; ++j) {
                     a[span + j] = 1.0f;
                     a[2u * span + j] = -1.0f;
                 }
-                hexrex_cmd_t ops[] = {{.opcode = HEXREX_OP_MATMUL_HX4_HMX,
+                hexrex_cmd_t ops[] = {{.opcode = linear,
                                        .m = m,
                                        .k = h,
                                        .n = width,
                                        .flags = HEXREX_FLAG_ACT_F32 | HEXREX_FLAG_SKIP_CACHE_FLUSH,
                                        .c_va = gate,
                                        .sync_in_bytes = 3u * bytes},
-                                      {.opcode = HEXREX_OP_MATMUL_HX4_HMX,
+                                      {.opcode = linear,
                                        .m = m,
                                        .k = h,
                                        .n = width,
@@ -268,7 +286,7 @@ static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
                                        .a_va = gate,
                                        .b_va = up,
                                        .c_va = gate},
-                                      {.opcode = HEXREX_OP_MATMUL_HX4_HMX,
+                                      {.opcode = linear,
                                        .m = m,
                                        .k = width,
                                        .n = h,
@@ -276,7 +294,7 @@ static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
                                        .a_va = gate,
                                        .b_va = 2u * wb,
                                        .c_va = bytes},
-                                      {.opcode = HEXREX_OP_FFN_HX4,
+                                      {.opcode = fused,
                                        .m = m,
                                        .k = h,
                                        .n = width,
@@ -299,9 +317,13 @@ static int check_ffn(hexrex_dsp_session_t *sess, uint32_t width) {
     }
     if (a) hexrex_sess_free_shared(sess, a, ab);
     if (w) hexrex_sess_free_shared(sess, w, 3u * wb);
-    int ok = passed == sizeof(sizes) / sizeof(sizes[0]);
-    printf("[PROBE FFN] width=%u rows=1,2,7,16,17,19,31,32 exact=%u/8 rc=%d %s\n", width, passed, rc,
-           ok ? "PASS" : "FAIL");
+    int ok = passed == cases;
+    if (w4)
+        printf("[PROBE W4A8 FFN] width=%u rows=1,2,7,16,17,19,31,32,33,34 exact=%u/%u rc=%d %s\n", width, passed, cases,
+               rc, ok ? "PASS" : "FAIL");
+    else
+        printf("[PROBE FFN] width=%u rows=1,2,7,16,17,19,31,32 exact=%u/8 rc=%d %s\n", width, passed, rc,
+               ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -508,6 +530,69 @@ done:
     return passed == count;
 }
 
+/* Compare actual integer results to a separate calculation on ARM. Include
+ * a zero row, both sign extremes, a second M tile and a partial DMA panel. */
+static int check_w4a8(hexrex_dsp_session_t *sess, uint32_t m, uint32_t k, uint32_t n) {
+    const size_t wb = w4a8_bytes(n, k), ab = (size_t)m * (n + k) * sizeof(float);
+    if (!wb || !m) return 0;
+    int wfd = -1, afd = -1, rc = HEXREX_ERR_NOMEM;
+    hexrex_w4a8_t *w = hexrex_sess_alloc_shared(sess, wb, &wfd);
+    float *a = hexrex_sess_alloc_shared(sess, ab, &afd);
+    float *ref = calloc((size_t)m * n, sizeof(float));
+    uint32_t exact = 0, seed = 123;
+    hexrex_cpl_t cpl = {0};
+    if (w && a && ref) {
+        memset(w, 0, wb);
+        memset(a, 0, ab);
+        for (uint32_t r = 0; r < m; r++)
+            for (uint32_t i = 0; i < k; i++) {
+                seed = 1664525u * seed + 1013904223u;
+                a[r * k + i] = r == 2 ? 0.f : r == 1 || i % W4A8_GROUP == 0 ? 127.f : (float)((int)(seed % 255u) - 127);
+            }
+        for (uint32_t t = 0; t < wb / sizeof(*w); t++)
+            for (uint32_t c = 0; c < 32; c++) {
+                w[t].scale[c] = (float)(1 + (c + t) % 5) / 16.f;
+                for (uint32_t i = 0; i < W4A8_GROUP; i++) {
+                    seed = 1664525u * seed + 1013904223u;
+                    int v = c == 0 ? -8 : c == 1 ? 7 : (int)(seed >> 28) - 8;
+                    w[t].qs[w4a8_offset(c, i)] |= (uint8_t)((v & 15) << (i & 4));
+                    w[t].correction[c] += 8 * v;
+                }
+            }
+        rc = hexrex_w4a8_ref(a, w, ref, m, n, k);
+        if (rc != HEXREX_OK) goto done;
+        for (uint32_t i = 0; i < m * n; i++) a[m * k + i] = NAN;
+        hexrex_sess_sync_dmabuf(sess, wfd, true);
+        rc = hexrex_sess_bind_ring(sess, w, wfd, wb, a, afd, ab);
+        if (rc == HEXREX_OK) {
+            hexrex_cmd_t cmd = {.opcode = HEXREX_OP_MATMUL_W4A8,
+                                .flags = HEXREX_FLAG_ACT_F32,
+                                .m = m,
+                                .n = n,
+                                .k = k,
+                                .c_va = m * k * sizeof(float),
+                                .sync_in_bytes = m * k * sizeof(float),
+                                .sync_out_bytes = m * n * sizeof(float)};
+            rc = hexrex_sess_ring_exec_batch(sess, &cmd, &cpl, 1u);
+            hexrex_sess_unbind_ring(sess);
+            if (rc == HEXREX_OK)
+                for (uint32_t i = 0; i < m * n; i++) {
+                    if (a[m * k + i] == ref[i])
+                        exact++;
+                    else if (i == exact)
+                        fprintf(stderr, "W4A8 at %u expected %g got %g\n", i, ref[i], a[m * k + i]);
+                }
+        }
+    }
+done:
+    free(ref);
+    if (a) hexrex_sess_free_shared(sess, a, ab);
+    if (w) hexrex_sess_free_shared(sess, w, wb);
+    printf("[PROBE W4A8] M=%u K=%u N=%u rc=%d pcycles=%llu exact=%u/%u %s\n", m, k, n, rc,
+           (unsigned long long)cpl.pcycles, exact, m * n, exact == m * n ? "PASS" : "FAIL");
+    return exact == m * n;
+}
+
 int main(int argc, char **argv) {
     bool force_cpu = false;
     bool require_dsp = false;
@@ -641,12 +726,17 @@ int main(int argc, char **argv) {
         ok &= check_panels(sess, 34u, 6144u, 160u, true);
         ok &= check_panels(sess, 34u, 10240u, 96u, true);
         ok &= check_panels(sess, 34u, 2048u, 352u, false);
-        ok &= check_ffn(sess, 6144u);
-        ok &= check_ffn(sess, 7680u);
+        ok &= check_ffn(sess, 6144u, false);
+        ok &= check_ffn(sess, 7680u, false);
+        ok &= check_ffn(sess, 7680u, true);
         ok &= check_lm_greedy(sess);
         ok &= check_commit(sess);
         ok &= check_gqa(sess, false);
         ok &= check_gqa(sess, true);
+        ok &= check_w4a8(sess, 1, 2048, 992);
+        ok &= check_w4a8(sess, 34, 256, 64);
+        ok &= check_w4a8(sess, 17, 7680, 288);
+        ok &= check_w4a8(sess, 34, 2048, 2048);
     }
     printf("[MEM] Peak RSS (VmHWM): %.2f MiB | Final Temp: %.1f C\n", hexrex_get_peak_rss_bytes() / 1048576.0,
            hexrex_get_soc_temp_c());

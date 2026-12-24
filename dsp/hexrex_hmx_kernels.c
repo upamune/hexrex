@@ -232,6 +232,8 @@ static inline int fold8_ready(fold8_dma_slot_t *slot) {
     return d->dstate == HEXAGON_UDMA_DESC_DSTATE_COMPLETE;
 }
 
+#include "hexrex_w4a8_v81.h"
+
 /* LM projection only needs 256 KiB of activations. Borrow the front of
  * ACT to double-buffer 14 output tiles per bank without touching OUT. */
 #define LM_BANK_TILES   14u

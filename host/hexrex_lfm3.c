@@ -33,8 +33,8 @@ static inline uint64_t lfm3_w_off(const lfm3_model_t *m, const void *ptr) {
 
 static inline bool tensor_is_ring_linear(const hxr_tensor_t *t) {
     return t && t->desc &&
-           (t->desc->dtype == HXR_DTYPE_HX4_V81 || t->desc->dtype == HXR_DTYPE_HX2_V81 ||
-            t->desc->dtype == HXR_DTYPE_F16 || t->desc->dtype == HXR_DTYPE_F32);
+           (t->desc->dtype == HXR_DTYPE_W4A8_V81 || t->desc->dtype == HXR_DTYPE_HX4_V81 ||
+            t->desc->dtype == HXR_DTYPE_HX2_V81 || t->desc->dtype == HXR_DTYPE_F16 || t->desc->dtype == HXR_DTYPE_F32);
 }
 
 static inline uint32_t lfm3_lm_wgt_flag(const hxr_tensor_t *t) {
@@ -51,6 +51,8 @@ static inline hexrex_cmd_t make_linear_cmd(uint32_t M, uint64_t a_off, const hxr
     memset(&cmd, 0, sizeof(cmd));
     if (w->desc->dtype == HXR_DTYPE_F32) {
         cmd.opcode = HEXREX_OP_LINEAR_F32_HVX;
+    } else if (w->desc->dtype == HXR_DTYPE_W4A8_V81) {
+        cmd.opcode = HEXREX_OP_MATMUL_W4A8;
     } else if (w->desc->dtype == HXR_DTYPE_F16) {
         cmd.opcode = HEXREX_OP_LINEAR_F16_HVX;
     } else if (w->desc->dtype == HXR_DTYPE_HX2_V81) {
@@ -143,6 +145,12 @@ int lfm3_model_load(lfm3_model_t *m, const char *hxr_path, hexrex_dsp_session_t 
         if (hxr_find_tensor(&m->hxr, name, &lw->w2) != HEXREX_OK) goto fail;
         snprintf(name, sizeof(name), "model.layers.%u.feed_forward.w3.weight", l);
         if (hxr_find_tensor(&m->hxr, name, &lw->w3) != HEXREX_OK) goto fail;
+
+        if (m->hxr.hdr.version == HXR_VERSION_W4A8 &&
+            (lw->w1.desc->shape[0] != LFM3_INTER || lw->w1.desc->shape[1] != LFM3_HIDDEN ||
+             lw->w3.desc->shape[0] != LFM3_INTER || lw->w3.desc->shape[1] != LFM3_HIDDEN ||
+             lw->w2.desc->shape[0] != LFM3_HIDDEN || lw->w2.desc->shape[1] != LFM3_INTER))
+            goto fail;
 
         if (lw->type == 0u) {
             snprintf(name, sizeof(name), "model.layers.%u.conv.in_proj.weight", l);
@@ -741,6 +749,11 @@ typedef struct {
     uint32_t inter;
 } lfm3_swiglu_job_t;
 
+static void sum_squares(float *s, const float *x, uint32_t rows, uint32_t k) {
+    for (uint32_t r = 0; r < rows; r++, x += k)
+        for (uint32_t c = 0; c < k; c++) s[c] += x[c] * x[c];
+}
+
 static void lfm3_swiglu_worker(uint32_t r_start, uint32_t r_end, void *arg) {
     const lfm3_swiglu_job_t *j = (const lfm3_swiglu_job_t *)arg;
     for (uint32_t r = r_start; r < r_end; ++r) {
@@ -876,8 +889,20 @@ static int lfm3_ring_forward_all_layers(const lfm3_model_t *m, lfm3_state_t *st,
         cmds[nc++] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_op, lfm3_w_off(m, lw->post_operator_norm), st->off_h, eps,
                                       HEXREX_FLAG_FUSE_RESIDUAL | mid);
         cmds[nc++] = make_rmsnorm_cmd(M, LFM3_HIDDEN, st->off_h, lfm3_w_off(m, lw->ffn_norm), st->off_norm, eps, mid);
-        if (hexrex_ffn_hx4_cmd(&cmds[nc], m->dsp, M, LFM3_INTER, &lw->w1, &lw->w3, &lw->w2, st->off_norm, st->off_op,
-                               mid)) {
+        if (M <= 34 && lw->w1.desc->dtype == HXR_DTYPE_W4A8_V81 && lw->w2.desc->dtype == HXR_DTYPE_W4A8_V81 &&
+            lw->w3.desc->dtype == HXR_DTYPE_W4A8_V81 && hexrex_sess_has_ffn_w4a8(m->dsp)) {
+            cmds[nc++] = (hexrex_cmd_t){.opcode = HEXREX_OP_FFN_W4A8,
+                                        .flags = mid | HEXREX_FLAG_ACT_F32,
+                                        .m = M,
+                                        .n = LFM3_INTER,
+                                        .k = LFM3_HIDDEN,
+                                        .a_va = st->off_norm,
+                                        .b_va = lw->w1.desc->offset,
+                                        .c_va = st->off_op,
+                                        .d_va = lw->w3.desc->offset,
+                                        .e_va = lw->w2.desc->offset};
+        } else if (hexrex_ffn_hx4_cmd(&cmds[nc], m->dsp, M, LFM3_INTER, &lw->w1, &lw->w3, &lw->w2, st->off_norm,
+                                      st->off_op, mid)) {
             nc++;
         } else {
             cmds[nc++] = make_linear_cmd(M, st->off_norm, &lw->w1, st->off_ffn1, mid);
@@ -1079,6 +1104,8 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
                                lw->operator_norm, LFM3_HIDDEN, eps);
         }
 
+        lfm3_calibration_t *cal = st->calibration ? st->calibration + l : NULL;
+        if (cal) sum_squares(cal->op_in, st->buf_norm, M, LFM3_HIDDEN);
         if (lw->type == 0u) {
             /* ---- Lfm3ShortConv (width 7) ---- */
             hexrex_linear_f32(m->dsp, st->buf_norm, &lw->conv_in_proj, st->buf_bcx, M);
@@ -1151,6 +1178,7 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
                 }
             }
 
+            if (cal) sum_squares(cal->op_out, st->buf_norm, M, LFM3_HIDDEN);
             hexrex_linear_f32(m->dsp, st->buf_norm, &lw->conv_out_proj, st->buf_op, M);
         } else {
             /* ---- Lfm3Attention (full_attention or sliding_attention W=256) ---- */
@@ -1208,6 +1236,7 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
                 lfm3_attn_worker(0u, total_heads, &ajob);
             }
 
+            if (cal) sum_squares(cal->op_out, st->buf_norm, M, LFM3_HIDDEN);
             hexrex_linear_f32(m->dsp, st->buf_norm, &lw->o_proj, st->buf_op, M);
         }
 
@@ -1224,6 +1253,7 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
             hexrex_rmsnorm_f32(st->buf_norm + (size_t)r * LFM3_HIDDEN, st->buf_h + (size_t)r * LFM3_HIDDEN,
                                lw->ffn_norm, LFM3_HIDDEN, eps);
         }
+        if (cal) sum_squares(cal->ffn_in, st->buf_norm, M, LFM3_HIDDEN);
         hexrex_linear_f32(m->dsp, st->buf_norm, &lw->w1, st->buf_ffn1, M);
         hexrex_linear_f32(m->dsp, st->buf_norm, &lw->w3, st->buf_ffn3, M);
         if (M >= 4u) {
@@ -1234,6 +1264,7 @@ static int lfm3_forward_core(const lfm3_model_t *m, lfm3_state_t *st, const int3
                 st->buf_ffn1[i] = hexrex_silu_f32(st->buf_ffn1[i]) * st->buf_ffn3[i];
             }
         }
+        if (cal) sum_squares(cal->ffn_down, st->buf_ffn1, M, LFM3_INTER);
         hexrex_linear_f32(m->dsp, st->buf_ffn1, &lw->w2, st->buf_op, M);
         for (uint32_t r = 0; r < M; ++r) {
             float *op = st->buf_op + (size_t)r * LFM3_HIDDEN;
