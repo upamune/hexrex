@@ -32,6 +32,8 @@ public final class Chat extends Activity {
     private Conversation chat;
     private LocalChat request;
     private boolean bound, ready, failed, visible;
+    private boolean w4a8;
+    private IBinder engine;
     private int attempt;
     private final Runnable saveDraft = () -> chat.save(prefs);
     private final Runnable release = this::releaseEngine;
@@ -172,7 +174,7 @@ public final class Chat extends Activity {
             b.setEnabled(!busy);
             b.setAlpha(busy ? .36f : 1f);
         }
-        subtitle.setText(failed ? "接続できません・再試行" : ready ? "LFM3 1.7B  ·  NPU" : "モデルを準備中");
+        subtitle.setText(failed ? "接続できません・再試行" : ready ? "LFM3 1.7B  ·  " + (w4a8 ? "W4A8" : "HX4") + "  ·  NPU" : "モデルを準備中");
         dot.color = ready ? (ui.dark ? 0xff7ae9aa : 0xff179861) : failed ? 0xffcc6134 : ui.subtle;
         dot.invalidate();
     }
@@ -407,15 +409,43 @@ public final class Chat extends Activity {
         return new AlertDialog.Builder(this,ui.dark ? android.R.style.Theme_Material_Dialog_Alert
                 : android.R.style.Theme_Material_Light_Dialog_Alert).setTitle(title);
     }
-    private void info() {
-        dialog("Hexrex").setMessage("LFM3 1.7B  ·  HX4\nDFlash2  ·  Hexagon v81\n\n会話の入力と出力を合わせて最大262,144トークンです。\n\n回答の下の速度をタップすると、本文の生成速度も確認できます。")
-                .setPositiveButton("閉じる",null).show();
+    AlertDialog info() {
+        String target = "LFM3 1.7B" + (ready ? (w4a8 ? "  ·  W4A8（試験版）" : "  ·  HX4") : "");
+        AlertDialog.Builder box = dialog("Hexrex").setMessage(target + "\nDFlash2  ·  Hexagon v81\n\n会話の入力と出力を合わせて最大262,144トークンです。\n\n回答の下の速度をタップすると、本文の生成速度も確認できます。")
+                .setPositiveButton("閉じる",null);
+        File other = new File(getFilesDir(),w4a8 ? "lfm3-1.7b-hx4-full.hxr" : "lfm3-1.7b-w4a8.hxr");
+        if (ready && request == null && other.isFile())
+            box.setNeutralButton(w4a8 ? "HX4 に戻す" : "W4A8 を試す",(d,i) -> switchTarget());
+        return box.show();
+    }
+    private void switchTarget() {
+        if (request != null || !ready || engine == null) return;
+        File flag = new File(getFilesDir(),"w4a8.enabled");
+        try {
+            if (w4a8) {
+                if (flag.exists() && !flag.delete()) throw new IOException();
+            } else flag.createNewFile();
+        } catch (IOException e) {
+            Toast.makeText(this,"モデルの設定を保存できませんでした",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // Engine exits when the last client unbinds. Wait for the old
+        // socket owner to exit before starting the next model.
+        IBinder old = engine;
+        releaseEngine();
+        int current = attempt;
+        io.execute(() -> {
+            for (int i=0;i<100 && old.isBinderAlive();i++) SystemClock.sleep(20);
+            main.post(() -> { if (current == attempt && !isFinishing() && !isDestroyed()) connect(); });
+        });
     }
     private void details(JSONObject m) {
         dialog("生成の詳細").setMessage("生成全体　" + rate(m.optDouble("decode_tok_s"))
                 + "\n回答本文　" + rate(m.optDouble("answer_tok_s"))
                 + "\n末尾32トークン　" + rate(m.optDouble("answer_tail32_tok_s"))
                 + "\n最も遅い32トークン　" + rate(m.optDouble("answer_min32_tok_s"))
+                + (m.optDouble("decode_cooling_s",0)>0
+                        ? String.format(Locale.US,"\n生成中の冷却待ち　%.1f 秒",m.optDouble("decode_cooling_s")) : "")
                 + "\n\n入力　" + m.optInt("prompt_tokens") + " トークン"
                 + "\n生成　" + m.optInt("completion_tokens") + " トークン"
                 + "\n本文　" + m.optInt("answer_tokens") + " トークン"
@@ -462,6 +492,7 @@ public final class Chat extends Activity {
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName n,IBinder b) {
+            engine = b;
             int current = ++attempt;
             io.execute(() -> {
                 for (int i=0;i<80;i++) {
@@ -470,6 +501,7 @@ public final class Chat extends Activity {
                         boolean active = h.optBoolean("cdsp") && h.optBoolean("draft_cdsp");
                         main.post(() -> {
                             if (current != attempt) return;
+                            w4a8 = h.optString("model").endsWith("-w4a8");
                             ready=active;
                             failed=!active;
                             controls();
@@ -499,6 +531,7 @@ public final class Chat extends Activity {
         if (request != null) return;
         attempt++;
         if (bound) unbindService(connection);
+        engine=null;
         ready=bound=false;
         controls();
     }

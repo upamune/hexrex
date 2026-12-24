@@ -3,7 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 package=com.upamune.hexrex
 models=${HEXREX_MODEL_DIR:-build/fold8_models}
-files=("$models"/hxr/{lfm3-1.7b-hx4-full,lfm3-dflash2-hx4}.hxr "$models/LFM3-1.7B/tokenizer.json")
+case "${1:-}" in
+    --w4a8) target=lfm3-1.7b-w4a8.hxr ;;
+    "") target=lfm3-1.7b-hx4-full.hxr ;;
+    *) echo "Usage: android/install.sh [--w4a8]" >&2; exit 2 ;;
+esac
+files=("$models/hxr/$target" "$models/hxr/lfm3-dflash2-hx4.hxr" "$models/LFM3-1.7B/tokenizer.json")
 for src in "${files[@]}"; do
     [[ -s "$src" ]] || { echo "Missing $src. See android/README.md." >&2; exit 1; }
 done
@@ -23,3 +28,10 @@ for src in "${files[@]}"; do
     [[ $(adb shell "run-as $package sha256sum files/$name.part") == "$hash "* ]] || { echo "Checksum mismatch: $name"; exit 1; }
     adb shell "run-as $package chmod 600 files/$name.part && run-as $package mv files/$name.part files/$name"
 done
+
+# Select only after all three files match. Keep the other model for rollback.
+if [[ "${1:-}" == --w4a8 ]]; then
+    adb shell "run-as $package touch files/w4a8.enabled"
+else
+    adb shell "run-as $package rm -f files/w4a8.enabled"
+fi

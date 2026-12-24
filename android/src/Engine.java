@@ -25,7 +25,7 @@ public final class Engine extends Service {
                 }
                 String configName = getPackageName() + ":engine.debugconfig";
                 try (FileWriter config = new FileWriter(new File(root, configName))) {
-                    config.write("rpctimeout=900000\n");
+                    config.write("rpctimeout=3600000\n");
                 }
                 android.system.Os.setenv("ADSP_LIBRARY_PATH",
                         root + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp", true);

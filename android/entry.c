@@ -19,7 +19,7 @@ JNIEXPORT jint JNICALL Java_com_upamune_hexrex_Engine_serve(JNIEnv *env, jclass 
     setvbuf(stderr, NULL, _IONBF, 0);
     char *args[] = {"hexrex",
                     "--model",
-                    "lfm3-1.7b-hx4-full.hxr",
+                    access("w4a8.enabled", F_OK) == 0 ? "lfm3-1.7b-w4a8.hxr" : "lfm3-1.7b-hx4-full.hxr",
                     "--draft",
                     "lfm3-dflash2-hx4.hxr",
                     "--tokenizer",

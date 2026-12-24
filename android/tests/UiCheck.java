@@ -60,6 +60,20 @@ final class UiCheck {
             }
             snap(test,a,"start");
             if(!ready.get())throw new Exception("Not ready");
+            if(new File(ctx.getFilesDir(),"lfm3-1.7b-hx4-full.hxr").exists()
+                    && new File(ctx.getFilesDir(),"lfm3-1.7b-w4a8.hxr").exists()) {
+                boolean w4 = new File(ctx.getFilesDir(),"w4a8.enabled").exists();
+                for (boolean next : new boolean[]{!w4,w4}) {
+                    ready.set(false);
+                    test.runOnMainSync(() -> ((Chat)a).info().getButton(DialogInterface.BUTTON_NEUTRAL).performClick());
+                    for(int i=0;i<125&&!ready.get();i++){
+                        SystemClock.sleep(200);
+                        test.runOnMainSync(()->ready.set(find(root,next ? "W4A8  ·  NPU" : "HX4  ·  NPU")!=null));
+                    }
+                    if(!ready.get())throw new Exception("Target switch failed");
+                }
+                r.putString("targets","W4A8 and HX4 passed");
+            }
             test.runOnMainSync(()->{
                 ((EditText)find(root,"editor")).setText("「少し遅れます」を仕事相手に送る短いメールにして。");
                 find(root,"送信").performClick();

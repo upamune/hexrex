@@ -1,10 +1,10 @@
 # Hexrex for Fold8
 
-Open **Hexrex** and wait for the green dot beside **LFM3 1.7B · NPU**. Tap an example to edit it or write a message. Send with the arrow or Ctrl + Enter. The square stops generation. Tap the number below an answer to inspect decode speed including reasoning, visible answer speed, the last 32 answer tokens and the slowest 32-token window. Input processing is timed separately.
+Open **Hexrex** and wait for the green dot beside the model name and **NPU**. Tap an example to edit it or write a message. Send with the arrow or Ctrl + Enter. The square stops generation. Tap the number below an answer to inspect decode speed including reasoning, visible answer speed, the last 32 answer tokens and the slowest 32-token window. The detail view also shows time spent waiting for Android to cool during generation. Input processing is timed separately.
 
 The top left button opens local conversations and drafts. The top right button creates a new conversation. Interrupted replies stay visible and are excluded from the next model input. The model has a combined 262,144-token context for formatted history, input, reasoning and answer.
 
-The Android client binds a separate engine process. It streams responses over a Unix socket in the app's private directory. The app has no Internet permission and needs no ADB connection after provisioning. It uses full HX4 LFM3-1.7B with greedy DFlash2, adaptive trees up to 31 nodes and the Japanese draft vocabulary. The NPU indicator requires both target and draft CDSP sessions. Do not run a separate Hexrex server or benchmark concurrently.
+The Android client binds a separate engine process. It streams responses over a Unix socket in the app's private directory. The app has no Internet permission and needs no ADB connection after provisioning. By default it uses full HX4 LFM3-1.7B with greedy DFlash2, adaptive trees up to 31 nodes and the Japanese draft vocabulary. The NPU indicator requires both target and draft CDSP sessions. Do not run a separate Hexrex server or benchmark concurrently.
 
 ## Build and install
 
@@ -35,9 +35,13 @@ android/install.sh
 
 The build embeds the DSP from the Fold8 prebuilt archive. For a separate v81 build, set `HEXREX_SKEL` to its shared library. The output is `build/chat/Hexrex.apk`. Use `SKIP_NATIVE=1` only when the host native sources, generated bindings and NDK flags have not changed.
 
+## Choose the target
+
+The default installer selects full HX4. To try [calibrated W4A8](../docs/W4A8.md), prepare `hxr/lfm3-1.7b-w4a8.hxr` under the same model directory, build the APK and run `android/install.sh --w4a8`. The installer switches the target after checking all three files. It keeps the other target in private storage. Run `android/install.sh` to select full HX4 again. With both models installed, tap the title while idle to switch using **W4A8 を試す** or **HX4 に戻す**. The status line shows which model the server loaded. Switching restarts the engine and keeps the conversation. W4A8 can change both the wording and the length of replies.
+
 ## Device checks
 
-The test APK uses separate chat preferences. The first check binds the engine and exercises a two-turn Japanese conversation through EOS. The second tests the UI, generation meter, cancellation, history and draft restoration. Each successful check ends with `INSTRUMENTATION_CODE: -1`. Reinstall the normal build after testing.
+The test APK uses separate chat preferences. The first check binds the engine and exercises a two-turn Japanese conversation through EOS. The second tests the UI, generation meter, cancellation, history, draft restoration and switching in both directions when both models are present. Each successful check ends with `INSTRUMENTATION_CODE: -1`. Reinstall the normal build after testing.
 
 ```sh
 TEST_APP=1 android/build.sh
