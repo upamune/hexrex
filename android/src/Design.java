@@ -165,7 +165,7 @@ final class Design {
     }
     ImageView mark(int corner) {
         ImageView m = new ImageView(context);
-        m.setBackground(surface(0xff123d34, corner, 0));
+        m.setBackground(surface(context.getColor(R.color.brand_mint), corner, 0));
         m.setImageResource(R.drawable.mark);
         return m;
     }

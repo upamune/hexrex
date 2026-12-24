@@ -1,5 +1,5 @@
 <resources>
-    <color name="ink">#123D34</color>
+    <color name="brand_mint">#34D399</color>
     <style name="Theme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">#F8F9F6</item>
         <item name="android:windowLightStatusBar">true</item>

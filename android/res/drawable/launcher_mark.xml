@@ -1,0 +1,3 @@
+<!-- The 72 dp visible region of a 108 dp adaptive icon carries the avatar. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:inset="18dp" android:drawable="@drawable/mark"/>
