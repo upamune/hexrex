@@ -177,3 +177,25 @@ The two-turn Japanese development conversation above used greedy decoding with `
 | Updated | 2 | 2,067 / 632 | 47.60 | 72.11 | 48.39 | 42.36 | 3.66 | 19.02 |
 
 Across 952 traced steps, the draft averaged 6.87 ms, target verification 32.64 ms and commit 0.06 ms, excluding cooling between steps. Attention used 35.13% of batched DSP cycles and fused W4A8 FFN used 31.28%. At 3.6 tokens per step, sustaining 300 tok/s would require 12 ms per step including pauses. This subset falls short. Matching the sequential tokens guards speculative correctness. It does not establish language quality relative to BF16 or HX4.
+
+### Longer DFlash2 context and causal prefill on v81
+
+The Fold8 can process four draft KV heads together through 2,944 positions, two through 5,888, and one through 11,776. These counts include the 16 draft rows. The DSP reuses the same VTCM for each group, retaining a single softmax and HMX accumulation per query. Longer requests use the previous direct path. This changes the arithmetic of the draft above 2,944 positions. LFM3 still checks the selected tokens.
+
+For the target, the online attention loop overlaps the scalar exponential polynomial with HVX value accumulation when the running maximum stays constant. It preserves key order. Prefill batches of 35 to 256 rows use 1,280-key blocks in VTCM. Each row stops at its own causal boundary. Smaller batches retain the 1,792-key blocks.
+
+The Fold8 probe checked 66 bidirectional lengths including the group boundaries. The lowest cosine was 0.999999845 and the largest absolute error was 0.0005182. At 11,777 positions the direct results were bit-identical. The 256-row causal probe matched all four reference outputs bit for bit, taking 315 million cycles compared with 1,641 million for direct attention. The 32- and 34-row tree checks each matched all eight lengths.
+
+We repeated the two-turn development conversation with the same W4A8 model, greedy adaptive tree up to 31 candidates, Japanese draft vocabulary and no output truncation. We also asked where to tap for generation speed after feeding the model the README and the opening of the W4A8 guide from `4733bd6`. That test has a 4,694-token prompt. Each version ran once on SM-F976Q, starting each test at Android thermal status 1. The second turn started at 2. All 5,530 generated IDs and messages matched sequential W4A8 through EOS. The rates include cooling.
+
+| Version | Test | Input tok/s | Generated / answer | Decode tok/s | Answer tok/s | Last 32 | Slowest 32 | Tokens per step | Cooling s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cc4bd24` | Turn 1 | 416.79 | 1,393 / 245 | 99.58 | 192.92 | 167.41 | 99.68 | 3.58 | 0 |
+| Grouped draft and causal prefill | Turn 1 | 483.96 | 1,393 / 245 | 106.41 | 210.86 | 181.52 | 110.28 | 3.58 | 0 |
+| `cc4bd24` | Turn 2 | 802.30 | 2,067 / 632 | 50.59 | 71.11 | 49.21 | 42.31 | 3.66 | 16.02 |
+| Grouped draft and causal prefill | Turn 2 | 836.49 | 2,067 / 632 | 50.44 | 72.06 | 49.39 | 42.38 | 3.66 | 17.02 |
+| `cc4bd24` | Documents | 102.94 | 2,070 / 66 | 30.78 | 42.46 | 43.51 | 32.05 | 6.18 | 23.02 |
+| Grouped draft and HVX change only | Documents | 100.53 | 2,070 / 66 | 65.94 | 56.73 | 57.71 | 43.04 | 6.18 | 0 |
+| Grouped draft and causal prefill | Documents | 430.52 | 2,070 / 66 | 66.36 | 58.09 | 58.06 | 44.63 | 6.18 | 0 |
+
+Across the document request, batched attention used 135.0, 114.5 and 51.4 billion DSP cycles respectively, including prefill. Cooling explains part of the wall-time difference. On the two-turn conversation attention still took 34.61% of batched cycles and the W4A8 FFN took 31.76%. The follow-up showed little improvement and the slowest 32-token window remained far below 300 tok/s.

@@ -1442,13 +1442,16 @@ static inline void dsp_apply_rope_precomp(float *restrict v, const float *restri
  * Keep the unnormalized output, running max and denominator in VTCM. */
 /* No projection runs during attention. Use the scratch span between bias
  * and persistent state for longer blocks, including a full 34-row tree. */
-enum { FOLD8_GQA_BLOCK = 1792, FOLD8_GQA_QUERIES = 34 * 16 };
-typedef struct {
-    float acc[FOLD8_GQA_QUERIES][128];
-    float peak[FOLD8_GQA_QUERIES], sum[FOLD8_GQA_QUERIES];
+enum { FOLD8_GQA_BLOCK = 1792, FOLD8_PREFILL_BLOCK = 1280, FOLD8_PREFILL_ROWS = 256 };
+typedef struct __attribute__((aligned(128))) {
+    float acc[128];
+    float peak, sum;
 } fold8_carry_t;
-_Static_assert(sizeof(fold8_carry_t) + FOLD8_GQA_BLOCK * 4096u <= VTCM_OFF_STATE - VTCM_OFF_WGT_A,
-               "online attention scratch");
+_Static_assert(34u * 16u * sizeof(fold8_carry_t) + FOLD8_GQA_BLOCK * 4096u <= VTCM_OFF_STATE - VTCM_OFF_WGT_A,
+               "tree attention scratch");
+_Static_assert(FOLD8_PREFILL_ROWS * 16u * sizeof(fold8_carry_t) + FOLD8_PREFILL_BLOCK * 4096u <=
+                   VTCM_OFF_STATE - VTCM_OFF_WGT_A,
+               "causal attention scratch");
 typedef struct {
     const hexrex_gqa_desc_t *desc;
     const uint8_t *a_base;
@@ -1711,12 +1714,15 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
             uint32_t from = min_pos;
             int partial = 0;
             if (expanded && j->carry) {
+                /* In a causal batch each row finishes at its own key.
+                 * Leave completed outputs untouched in subsequent blocks. */
+                if (stop <= j->expanded_base) continue;
                 if (j->expanded_base) {
                     from = j->expanded_base;
                     n_seen = from;
-                    max_s = j->carry->peak[idx];
-                    sum_e = j->carry->sum[idx];
-                    memcpy(oh, j->carry->acc[idx], sizeof(local));
+                    max_s = j->carry[idx].peak;
+                    sum_e = j->carry[idx].sum;
+                    memcpy(oh, j->carry[idx].acc, sizeof(local));
                 }
                 const uint32_t end = j->expanded_base + j->expanded_len;
                 if (end < stop) {
@@ -1762,10 +1768,10 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                 }
                 if (bidir)
                     *(HVX_Vector *)scores = hvx_exp_neg(*(HVX_Vector *)scores, -87.0f);
-                else if (expanded)
-                    expanded_weights(scores, n);
-                else
+                else if (!expanded)
                     target_weights(scores, n);
+                else if (max_s != previous_max)
+                    expanded_weights(scores, n);
                 if (expanded) {
                     /* Four vectors hold all 128 channels across this block of values. */
                     HVX_Vector acc[4];
@@ -1774,7 +1780,26 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                     const HVX_Vector *values = (const HVX_Vector *)(ek + 512u * j->expanded_len);
                     /* Online maxima are monotone. A tie means no value in
                      * this block could have triggered a rescale. */
-                    if (max_s == previous_max) {
+                    if (!bidir && max_s == previous_max) {
+                        /* Interleave scalar target FMAs with the HVX value
+                         * reduction. Keep the original key order and the
+                         * exact power-of-two scale from the range reduction. */
+                        HVX_Vector f, scale;
+                        HVX_Vector reduced = hvx_exp_reduce(*(HVX_Vector *)scores, -87.f, &f, &scale);
+                        float high[32] __attribute__((aligned(128)));
+                        float exponents[32] __attribute__((aligned(128)));
+                        float factors[32] __attribute__((aligned(128)));
+                        *(HVX_Vector *)high = reduced;
+                        *(HVX_Vector *)exponents = f;
+                        *(HVX_Vector *)factors = scale;
+#pragma unroll 4
+                        for (uint32_t i = 0; i < n; ++i) {
+                            float r = high[i] + exponents[i] * 2.12194440e-4f;
+                            float w = hexrex_dsp_exp_poly(r) * factors[i];
+                            sum_e += w;
+                            fold8_add_value(acc, values + 4u * i, w);
+                        }
+                    } else if (max_s == previous_max) {
 #pragma unroll 2
                         for (uint32_t i = 0; i < n; ++i) {
                             const float w = scores[i];
@@ -1814,9 +1839,9 @@ static inline __attribute__((always_inline)) void dsp_gqa_heads(uint32_t idx_sta
                 n_seen += n;
             }
             if (expanded && partial) {
-                j->carry->peak[idx] = max_s;
-                j->carry->sum[idx] = sum_e;
-                memcpy(j->carry->acc[idx], oh, sizeof(local));
+                j->carry[idx].peak = max_s;
+                j->carry[idx].sum = sum_e;
+                memcpy(j->carry[idx].acc, oh, sizeof(local));
                 continue;
             }
         }
@@ -2039,20 +2064,23 @@ static void dsp_gqa_prep_m1_worker(uint32_t h_start, uint32_t h_end, void *arg) 
 
 /* One DFlash2 block shares its entire prefix across 16 positions and
  * four query heads per KV head. Each KV head therefore supplies two
- * complete 32-row HMX tiles. The causal target retains online FP32 GQA. */
-#define DRAFT_KV_TILES 92u
+ * complete 32-row HMX tiles. The causal target retains online FP32 GQA.
+ * Share the tile budget among four, two, or one KV head at a time.
+ * Keep a complete softmax and a single HMX accumulator for each query
+ * regardless of the prefix length. */
+#define DRAFT_KV_TILES 368u
 typedef struct __attribute__((aligned(128))) {
     uint8_t query[8][8192];
     /* All QK products finish before softmax. Their keys occupy exactly
      * the space for the widened score pairs, off the worker stacks. */
     union {
-        uint8_t key[4][DRAFT_KV_TILES][8192];
-        HVX_Vector rows[128][DRAFT_KV_TILES][2];
+        uint8_t key[DRAFT_KV_TILES][8192];
+        HVX_Vector rows[32 * DRAFT_KV_TILES][2];
     };
-    uint8_t value[4][4][DRAFT_KV_TILES][2048];
+    uint8_t value[4 * DRAFT_KV_TILES][2048];
     union {
         uint16_t tail[4][32 * 128];
-        uint8_t scores[8][DRAFT_KV_TILES][2048];
+        uint8_t scores[2 * DRAFT_KV_TILES][2048];
     };
     uint8_t out[8][4][2048];
 } draft_gqa_scratch_t;
@@ -2061,21 +2089,19 @@ _Static_assert(sizeof(draft_gqa_scratch_t) <= VTCM_OFF_STATE - VTCM_OFF_WGT_A, "
 typedef struct {
     const dsp_gqa_job_t *j;
     draft_gqa_scratch_t *work;
-    uint32_t len, nt;
+    uint32_t len, nt, heads, first;
 } draft_gqa_t;
 
-/* A query tile spans eight positions and four heads. A row pair
- * occupies one vector per 32 channels. The first 64 tasks each
- * pack one position for one KV head, with four queries. Each
- * remaining task transposes one block of keys and packs its values. */
+/* Each KV head has 16 tasks to pack four query heads at each position,
+ * then one task per 32-key tile to transpose keys and pack values. */
 static void draft_gqa_pack(uint32_t start, uint32_t end, void *arg) {
     const draft_gqa_t *b = arg;
     const dsp_gqa_job_t *j = b->j;
     const uint16_t *kc = (const uint16_t *)(j->a_base + j->desc->k_cache_off);
     const uint16_t *vc = (const uint16_t *)(j->a_base + j->desc->v_cache_off);
     for (uint32_t ix = start; ix < end; ix++) {
-        if (ix < 64) {
-            uint32_t kv = ix / 16, r = ix % 16;
+        if (ix < 16u * b->heads) {
+            uint32_t kv = b->first + ix / 16, r = ix % 16;
             const HVX_Vector *x = (const HVX_Vector *)(j->q_all + r * 2048 + kv * 512);
             HVX_Vector *dst = (HVX_Vector *)(b->work->query[kv * 2 + r / 8]) + (r % 8) * 2;
 #pragma unroll
@@ -2089,10 +2115,11 @@ static void draft_gqa_pack(uint32_t start, uint32_t end, void *arg) {
                 }
             }
         } else {
-            uint32_t kv = (ix - 64) % 4, t = (ix - 64) / 4;
+            uint32_t head = ix % b->heads, t = ix / b->heads - 16u;
+            uint32_t kv = b->first + head;
             uint32_t n = b->len - 32 * t;
             const uint16_t *key = kc + 32 * t * 512 + 128 * kv, *val = vc + 32 * t * 512 + 128 * kv;
-            uint8_t *packed = b->work->key[kv][t];
+            uint8_t *packed = b->work->key[head * b->nt + t];
             if (n < 32) {
                 /* Each head owns its last block until all pack tasks finish. */
                 uint16_t *tail = b->work->tail[kv];
@@ -2113,8 +2140,8 @@ static void draft_gqa_pack(uint32_t start, uint32_t end, void *arg) {
                     HVX_Vector v0 = 2 * r < n ? src[row + u] : Q6_V_vzero(),
                                v1 = 2 * r + 1 < n ? src[row + 8 + u] : Q6_V_vzero();
                     HVX_VectorPair pair = Q6_W_vshuff_VVR(v1, v0, -2);
-                    ((HVX_Vector *)(b->work->value[kv][u * 2][t]))[r] = Q6_V_lo_W(pair);
-                    ((HVX_Vector *)(b->work->value[kv][u * 2 + 1][t]))[r] = Q6_V_hi_W(pair);
+                    ((HVX_Vector *)(b->work->value[(head * 4 + u * 2) * b->nt + t]))[r] = Q6_V_lo_W(pair);
+                    ((HVX_Vector *)(b->work->value[(head * 4 + u * 2 + 1) * b->nt + t]))[r] = Q6_V_hi_W(pair);
                 }
             }
         }
@@ -2127,8 +2154,8 @@ static void draft_gqa_softmax(uint32_t start, uint32_t end, void *arg) {
     const draft_gqa_t *b = arg;
     HVX_Vector scale = hexrex_hvx_splat_f32(b->j->desc->attn_scale);
     for (uint32_t ix = start; ix < end; ++ix) {
-        HVX_Vector *base = (HVX_Vector *)(b->work->scores[ix / 16]) + (ix % 16);
-        HVX_Vector(*s)[2] = b->work->rows[ix];
+        HVX_Vector *base = (HVX_Vector *)(b->work->scores[(ix / 16) * b->nt]) + (ix % 16);
+        HVX_Vector(*s)[2] = b->work->rows + ix * b->nt;
         HVX_Vector z = Q6_V_vzero(), lo = hexrex_hvx_splat_f32(-1e10f);
         HVX_Vector peak[2] = {lo, lo};
         for (uint32_t t = 0; t < b->nt; t++) {
@@ -2174,20 +2201,25 @@ static void draft_gqa_finish(uint32_t start, uint32_t end, void *arg) {
 static void draft_gqa_hmx(const hexrex_vtcm_t *vtcm, dsp_gqa_job_t *j, uint32_t len) {
     uint32_t nt = (len + 31) / 32;
     draft_gqa_scratch_t *work = (draft_gqa_scratch_t *)hexrex_vtcm_wgt_a(vtcm);
-    draft_gqa_t b = {j, work, len, nt};
+    const uint32_t heads = nt <= DRAFT_KV_TILES / 4u ? 4u : nt <= DRAFT_KV_TILES / 2u ? 2u : 1u;
+    draft_gqa_t b = {j, work, len, nt, heads, 0};
     uint8_t *bias = hexrex_vtcm_bias_ptr(vtcm);
     hexrex_hmx_init_identity_bias(bias);
-    hexrex_dsp_pool_parallel_for(g_active_hvx_pool, 64 + nt * 4, 1u, draft_gqa_pack, &b);
-    /* Q K^T, followed by a softmax over valid positions only. */
-    for (uint32_t q = 0; q < 8; q++) {
-        for (uint32_t t = 0; t < nt; t++)
-            hexrex_hmx_mpy_fp16_32x32(work->query[q], work->key[q / 2][t], work->scores[q][t], bias, 4u);
-    }
-    hexrex_dsp_pool_parallel_for(g_active_hvx_pool, 128, 2u, draft_gqa_softmax, &b);
-    /* Reuse the score tiles as activations for the product with V. */
-    for (uint32_t q = 0; q < 8; q++) {
-        for (uint32_t u = 0; u < 4; u++)
-            hexrex_hmx_mpy_fp16_32x32(work->scores[q], work->value[q / 2][u], work->out[q][u], bias, nt);
+    for (b.first = 0; b.first < 4u; b.first += heads) {
+        hexrex_dsp_pool_parallel_for(g_active_hvx_pool, (16u + nt) * heads, 1u, draft_gqa_pack, &b);
+        /* Q and the final result retain their global head indices. All
+         * intermediate tiles are contiguous and local to this group. */
+        for (uint32_t q = 0; q < heads * 2; q++) {
+            for (uint32_t t = 0; t < nt; t++)
+                hexrex_hmx_mpy_fp16_32x32(work->query[2 * b.first + q], work->key[(q / 2) * nt + t],
+                                          work->scores[q * nt + t], bias, 4u);
+        }
+        hexrex_dsp_pool_parallel_for(g_active_hvx_pool, 32u * heads, 2u, draft_gqa_softmax, &b);
+        for (uint32_t q = 0; q < heads * 2; q++) {
+            for (uint32_t u = 0; u < 4; u++)
+                hexrex_hmx_mpy_fp16_32x32(work->scores[q * nt], work->value[((q / 2) * 4 + u) * nt],
+                                          work->out[2 * b.first + q][u], bias, nt);
+        }
     }
     hexrex_dsp_pool_parallel_for(g_active_hvx_pool, 64, 1u, draft_gqa_finish, &b);
 }
@@ -2263,18 +2295,16 @@ int hexrex_v81_gqa_attn_hvx(const hexrex_vtcm_t *vtcm, const hexrex_gqa_desc_t *
             if (first >= desc->sliding_win) job.expanded_base = first - (desc->sliding_win - 1u);
         }
         const uint64_t span = len - job.expanded_base;
-        if (span > 512u && len <= UINT32_MAX && M <= FOLD8_GQA_QUERIES / 16u && !desc->sliding_win &&
-            (tree_mode || (flags & HEXREX_FLAG_ATTN_BIDIR))) {
+        if (span > 512u && len <= UINT32_MAX && M <= FOLD8_PREFILL_ROWS && !desc->sliding_win) {
+            const uint32_t block = M <= 34u ? FOLD8_GQA_BLOCK : FOLD8_PREFILL_BLOCK;
             job.expanded = (float *)hexrex_vtcm_wgt_a(vtcm);
-            job.carry = (fold8_carry_t *)(job.expanded + FOLD8_GQA_BLOCK * 1024u);
+            job.carry = (fold8_carry_t *)(job.expanded + block * 1024u);
             for (uint32_t base = 0; base < len; base += job.expanded_len) {
                 const uint32_t left = (uint32_t)len - base;
                 job.expanded_base = base;
                 /* Preserve 32-position reduction boundaries. Keep enough valid
                  * keys in the last block to allow an 8-position dot group. */
-                job.expanded_len = left <= FOLD8_GQA_BLOCK        ? left
-                                   : left < FOLD8_GQA_BLOCK + 16u ? FOLD8_GQA_BLOCK - 32u
-                                                                  : FOLD8_GQA_BLOCK;
+                job.expanded_len = left <= block ? left : left < block + 16u ? block - 32u : block;
                 hexrex_dsp_pool_parallel_for(g_active_hvx_pool, job.expanded_len, 4u, fold8_unpack_kv, &job);
                 hexrex_dsp_pool_parallel_for(g_active_hvx_pool, M * H, 2u, dsp_gqa_head_worker, &job);
             }

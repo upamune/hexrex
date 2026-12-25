@@ -409,44 +409,55 @@ done:
 typedef struct __attribute__((aligned(128))) {
     hexrex_gqa_desc_t desc;
     hexrex_tree_meta_t meta;
-    _Alignas(128) float q[34][2048], k[34][512], v[34][512], gates[34][16], out[34][2048];
-    uint16_t tk[34][512], tv[34][512], kc[4097][512], vc[4097][512];
+    _Alignas(128) float q[256][2048], k[256][512], v[256][512], gates[256][16], out[256][2048];
+    uint16_t tk[34][512], tv[34][512], kv[][512];
 } gqa_test_t;
 
-static int check_gqa(hexrex_dsp_session_t *sess, bool bidir, uint32_t tree_rows) {
+enum gqa_case { GQA_PREFIX, GQA_TREE, GQA_DRAFT, GQA_PREFILL };
+static int check_gqa(hexrex_dsp_session_t *sess, enum gqa_case mode, uint32_t rows) {
+    const bool bidir = mode == GQA_DRAFT;
+    const bool causal = mode == GQA_PREFILL;
+    const bool prefix = mode == GQA_PREFIX;
     /* Cover every possible tail of the 32-key HVX block, then exercise
      * sliding windows, the VTCM boundary, and the direct fallback. */
     static const uint32_t lengths[] = {16u,  31u,  145u, 257u, 511u,  512u,  513u,  513u,  832u,  832u,  833u,  833u,
                                        847u, 847u, 848u, 848u, 1024u, 1024u, 1248u, 1248u, 2048u, 2048u, 4097u, 4097u};
     /* For DFlash2 the cache also contains the 16 draft rows. */
-    static const uint32_t prefixes[] = {0u,   1u,   15u,   16u,   17u,   63u,   95u,   128u,  145u,
-                                        192u, 223u, 239u,  240u,  241u,  496u,  497u,  816u,  817u,
-                                        831u, 832u, 1008u, 1232u, 2032u, 2927u, 2928u, 2929u, 4081u};
+    static const uint32_t prefixes[] = {0u,    1u,    15u,   16u,   17u,    63u,    95u,   128u,  145u,
+                                        192u,  223u,  239u,  240u,  241u,   496u,   497u,  816u,  817u,
+                                        831u,  832u,  1008u, 1232u, 2032u,  2927u,  2928u, 2929u, 4081u,
+                                        5871u, 5872u, 5873u, 8176u, 11759u, 11760u, 11761u};
     static const uint32_t full_lengths[] = {513, 1792, 1793, 1807, 1808, 2048, 3585, 4097};
+    /* Causal rows finish at different points in the 1,280-key block.
+     * Cover a short last block, a row on the boundary and two carries. */
+    static const uint32_t causal_lengths[] = {1025u, 1279u, 1280u, 2529u};
     uint64_t elapsed[2] = {0};
-    const uint32_t count =
-        tree_rows ? sizeof(full_lengths) / sizeof(full_lengths[0])
-                  : 32u + (bidir ? sizeof(prefixes) / sizeof(prefixes[0]) : sizeof(lengths) / sizeof(lengths[0]));
+    const uint32_t count = causal             ? sizeof(causal_lengths) / sizeof(causal_lengths[0])
+                           : mode == GQA_TREE ? sizeof(full_lengths) / sizeof(full_lengths[0])
+                                              : 32u + (bidir ? sizeof(prefixes) / sizeof(prefixes[0])
+                                                             : sizeof(lengths) / sizeof(lengths[0]));
     double min_cos = 1, max_err = 0;
     int wfd = -1, afd = -1, rc = HEXREX_ERR_NOMEM;
     uint32_t passed = 0;
     float *w = hexrex_sess_alloc_shared(sess, 4096u, &wfd);
-    gqa_test_t *a = hexrex_sess_alloc_shared(sess, sizeof(*a), &afd);
-    const size_t reference_bytes = (tree_rows ? tree_rows : bidir ? 16u : 4u) * sizeof(a->out[0]);
+    const uint32_t capacity = bidir ? 11777u : 4097u;
+    const uint32_t bytes = sizeof(gqa_test_t) + 2u * capacity * sizeof(((gqa_test_t *)0)->kv[0]);
+    gqa_test_t *a = hexrex_sess_alloc_shared(sess, bytes, &afd);
+    const size_t reference_bytes = (prefix ? 4u : rows) * sizeof(a->out[0]);
     float *reference = malloc(reference_bytes);
     if (!w || !a || !reference) goto done;
     for (uint32_t i = 0; i < 256u; ++i) w[i] = 1.0f + frand(.1f);
     for (uint32_t i = 0; i < 64u; ++i) w[256u + i] = powf(10000.0f, -(float)i / 64.f);
-    rc = hexrex_sess_bind_ring(sess, w, wfd, 4096u, a, afd, sizeof(*a));
+    rc = hexrex_sess_bind_ring(sess, w, wfd, 4096u, a, afd, bytes);
     if (rc != HEXREX_OK) goto done;
-    memset(a, 0, sizeof(*a));
+    memset(a, 0, bytes);
     a->desc = (hexrex_gqa_desc_t){.q_off = offsetof(gqa_test_t, q),
                                   .k_off = offsetof(gqa_test_t, k),
                                   .v_off = offsetof(gqa_test_t, v),
                                   .gate_off = offsetof(gqa_test_t, gates),
                                   .out_off = offsetof(gqa_test_t, out),
-                                  .k_cache_off = offsetof(gqa_test_t, kc),
-                                  .v_cache_off = offsetof(gqa_test_t, vc),
+                                  .k_cache_off = offsetof(gqa_test_t, kv),
+                                  .v_cache_off = offsetof(gqa_test_t, kv) + capacity * sizeof(a->kv[0]),
                                   .tree_k_off = offsetof(gqa_test_t, tk),
                                   .tree_v_off = offsetof(gqa_test_t, tv),
                                   .tree_meta_off = offsetof(gqa_test_t, meta),
@@ -457,23 +468,28 @@ static int check_gqa(hexrex_dsp_session_t *sess, bool bidir, uint32_t tree_rows)
                                   .head_dim = 128u,
                                   .norm_eps = 1e-5f,
                                   .attn_scale = 1.f / sqrtf(128.f)};
-    for (uint32_t p = 0; p < 4097u; ++p)
+    for (uint32_t p = 0; p < capacity; ++p)
         for (uint32_t i = 0; i < 512u; ++i) {
-            a->kc[p][i] = hexrex_f32_to_fp16(frand(1.f));
-            a->vc[p][i] = hexrex_f32_to_fp16(frand(1.f));
+            a->kv[p][i] = hexrex_f32_to_fp16(frand(1.f));
+            a->kv[capacity + p][i] = hexrex_f32_to_fp16(frand(1.f));
         }
     for (uint32_t l = 0; l < count; ++l) {
-        const uint32_t pos = tree_rows ? full_lengths[l] : l < 32u ? 32u + l : (bidir ? prefixes : lengths)[l - 32u];
+        const uint32_t pos = causal             ? causal_lengths[l]
+                             : mode == GQA_TREE ? full_lengths[l]
+                             : l < 32u          ? 32u + l
+                                                : (bidir ? prefixes : lengths)[l - 32u];
         uint32_t seed = g_rng;
         for (uint32_t pass = 0; pass < 2u; pass++) {
-            const uint32_t m = tree_rows ? tree_rows : bidir ? 16u : (pass ? 8u : 4u);
+            const uint32_t m = prefix ? (pass ? 8u : 4u) : rows;
             /* A nonzero window larger than the entire prefix selects the
              * original HVX path without masking any bidirectional keys. */
-            a->desc.sliding_win = (bidir || tree_rows) ? (pass ? 0u : 8192u) : ((l & 1u) ? 256u : 0u);
+            a->desc.sliding_win = !prefix ? (pass ? 0u : 16384u) : ((l & 1u) ? 256u : 0u);
             g_rng = seed;
-            for (uint32_t r = 0; r < (tree_rows ? tree_rows : bidir ? 16u : 8u); ++r) {
-                a->meta.parent_idx[r] = r ? (int32_t)((r - 1u) / 2u) : -1;
-                a->meta.pos_ids[r] = r ? a->meta.pos_ids[(r - 1u) / 2u] + 1u : pos;
+            for (uint32_t r = 0; r < (prefix ? 8u : rows); ++r) {
+                if (prefix || mode == GQA_TREE) {
+                    a->meta.parent_idx[r] = r ? (int32_t)((r - 1u) / 2u) : -1;
+                    a->meta.pos_ids[r] = r ? a->meta.pos_ids[(r - 1u) / 2u] + 1u : pos;
+                }
                 for (uint32_t i = 0; i < 2048u; ++i) a->q[r][i] = frand(1.f);
                 for (uint32_t i = 0; i < 512u; ++i) {
                     a->k[r][i] = frand(1.f);
@@ -483,13 +499,14 @@ static int check_gqa(hexrex_dsp_session_t *sess, bool bidir, uint32_t tree_rows)
             }
             memset(a->out, !pass ? 0 : 0xff, sizeof(a->out));
             hexrex_cmd_t cmd = {.opcode = HEXREX_OP_GQA_ATTN_HVX,
-                                .flags = bidir ? (HEXREX_FLAG_ATTN_BIDIR | HEXREX_FLAG_ROPE_INTERLEAVED)
-                                               : (HEXREX_FLAG_TREE_VERIFY | HEXREX_FLAG_ATTN_HAS_GATE),
+                                .flags = causal  ? HEXREX_FLAG_ATTN_HAS_GATE
+                                         : bidir ? (HEXREX_FLAG_ATTN_BIDIR | HEXREX_FLAG_ROPE_INTERLEAVED)
+                                                 : (HEXREX_FLAG_TREE_VERIFY | HEXREX_FLAG_ATTN_HAS_GATE),
                                 .m = m,
                                 .aux0 = pos,
                                 .aux1 = pos,
-                                .sync_in_bytes = sizeof(*a),
-                                .sync_out_bytes = sizeof(*a)};
+                                .sync_in_bytes = bytes,
+                                .sync_out_bytes = bytes};
             hexrex_cpl_t cpl = {0};
             rc = hexrex_sess_ring_exec_batch(sess, &cmd, &cpl, 1u);
             elapsed[pass] += cpl.pcycles;
@@ -497,7 +514,7 @@ static int check_gqa(hexrex_dsp_session_t *sess, bool bidir, uint32_t tree_rows)
             if (!pass) memcpy(reference, a->out, reference_bytes);
         }
         if (rc != HEXREX_OK || !isfinite(a->out[0][0])) break;
-        if (!bidir || pos + 16u > 2944u) {
+        if (!bidir || pos + 16u > 11776u) {
             if (memcmp(reference, a->out, reference_bytes) != 0) {
                 fprintf(stderr, "GQA mismatch bidir=%u pos=%u window=%u\n", bidir, pos, a->desc.sliding_win);
                 break;
@@ -524,19 +541,19 @@ static int check_gqa(hexrex_dsp_session_t *sess, bool bidir, uint32_t tree_rows)
     hexrex_sess_unbind_ring(sess);
 done:
     free(reference);
-    if (a) hexrex_sess_free_shared(sess, a, sizeof(*a));
+    if (a) hexrex_sess_free_shared(sess, a, bytes);
     if (w) hexrex_sess_free_shared(sess, w, 4096u);
     if (bidir)
         printf("[PROBE DRAFT] direct=%llu optimized=%llu pcycles\n", (unsigned long long)elapsed[0],
                (unsigned long long)elapsed[1]);
-    if (tree_rows)
-        printf("[PROBE GQA] M=%u KV=513..4097 direct=%llu staged=%llu pcycles exact=%u/%u rc=%d %s\n", tree_rows,
-               (unsigned long long)elapsed[0], (unsigned long long)elapsed[1], passed, count, rc,
-               passed == count ? "PASS" : "FAIL");
+    if (mode == GQA_TREE || causal)
+        printf("[PROBE GQA] M=%u %s direct=%llu staged=%llu pcycles exact=%u/%u rc=%d %s\n", rows,
+               causal ? "causal prefix=1025..2529" : "KV=513..4097", (unsigned long long)elapsed[0],
+               (unsigned long long)elapsed[1], passed, count, rc, passed == count ? "PASS" : "FAIL");
     else if (bidir)
-        printf(
-            "[PROBE BIDIR] M=16 KV=16..4097 (bit exact above 2944) cos_min=%.9f max_err=%.7f matched=%u/%u rc=%d %s\n",
-            min_cos, max_err, passed, count, rc, passed == count ? "PASS" : "FAIL");
+        printf("[PROBE BIDIR] M=16 KV=16..11777 (bit exact above 11776) cos_min=%.9f max_err=%.7f matched=%u/%u rc=%d "
+               "%s\n",
+               min_cos, max_err, passed, count, rc, passed == count ? "PASS" : "FAIL");
     else
         printf("[PROBE GQA] tree prefix 4 vs 8 rows, KV=16..4097 exact=%u/%u rc=%d %s\n", passed, count, rc,
                passed == count ? "PASS" : "FAIL");
@@ -744,10 +761,11 @@ int main(int argc, char **argv) {
         ok &= check_ffn(sess, 7680u, true);
         ok &= check_lm_greedy(sess);
         ok &= check_commit(sess);
-        ok &= check_gqa(sess, false, 0);
-        ok &= check_gqa(sess, false, 32);
-        ok &= check_gqa(sess, false, 34);
-        ok &= check_gqa(sess, true, 0);
+        ok &= check_gqa(sess, GQA_PREFIX, 0);
+        ok &= check_gqa(sess, GQA_TREE, 32);
+        ok &= check_gqa(sess, GQA_TREE, 34);
+        ok &= check_gqa(sess, GQA_DRAFT, 16);
+        ok &= check_gqa(sess, GQA_PREFILL, 256);
         ok &= check_w4a8(sess, 1, 2048, 992);
         ok &= check_w4a8(sess, 34, 256, 64);
         ok &= check_w4a8(sess, 17, 7680, 288);
