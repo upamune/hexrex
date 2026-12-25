@@ -109,6 +109,7 @@ def main():
     with args.output.open("a") as out:
         for mode in MODES if args.mode == "both" else [args.mode]:
             means = []
+            replies = capped = empty = empty_history = 0
             for name, samples in data.items():
                 rates = []
                 for index, turns in enumerate(samples[:args.limit_per_set]):
@@ -126,13 +127,25 @@ def main():
                             print(json.dumps(record, ensure_ascii=False), file=out, flush=True)
                         m = validate(result)
                         choice = result["choices"][0]
-                        messages.append(dict(role="assistant", content=choice["message"]["content"]))
+                        content = choice["message"]["content"]
+                        if turn and not messages[-2]["content"].strip():
+                            empty_history += 1
+                            print(*key, "WARNING: previous turn had no visible answer")
+                        replies += 1
+                        capped += choice["finish_reason"] == "length"
+                        if not content.strip():
+                            empty += 1
+                            print(*key, "WARNING: no visible answer")
+                        messages.append(dict(role="assistant", content=content))
                         rates.append(m["decode_tok_s"])
                         print(*key, m["completion_tokens"], choice["finish_reason"], m["decode_tok_s"],
-                              "tok/s", m["dflash2_accept"], "tok/cycle", flush=True)
+                              "tok/s", m["dflash2_accept"], "tok/cycle", m.get("decode_cooling_s", "unknown"),
+                              "s cooling", flush=True)
                 means.append(statistics.mean(rates))
                 print(f"{label} {mode} {name} {len(rates)} replies {means[-1]:.2f} tok/s", flush=True)
             print(f"{label} {mode} mean of 5 sets {statistics.mean(means):.2f} tok/s", flush=True)
+            print(f"{label} {mode} {replies} replies, {capped} capped, {empty} empty, "
+                  f"{empty_history} follow-ups to empty answers", flush=True)
 
 
 if __name__ == "__main__":
