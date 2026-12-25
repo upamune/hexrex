@@ -191,6 +191,11 @@ static bool srv_can_run(srv_ctx_t *ctx) {
 #ifdef __ANDROID__
         if (ctx->thermal && hexrex_now_sec() >= ctx->thermal_check) {
             bool hot = AThermal_getCurrentThermalStatus(ctx->thermal) >= ATHERMAL_STATUS_SEVERE;
+#ifdef HEXREX_APP
+            /* The UI and engine are separate processes. Recheck the private
+             * flag even during a pause so the switch takes effect in flight. */
+            if (hot && access("thermal-pause.disabled", F_OK) == 0) hot = false;
+#endif
             atomic_store(&ctx->cooling, hot);
             ctx->thermal_check = hexrex_now_sec() + 1.0;
         }

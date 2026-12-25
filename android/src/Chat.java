@@ -411,8 +411,35 @@ public final class Chat extends Activity {
     }
     AlertDialog info() {
         String target = "LFM3 1.7B" + (ready ? (w4a8 ? "  ·  W4A8（試験版）" : "  ·  HX4") : "");
-        AlertDialog.Builder box = dialog("Hexrex").setMessage(target + "\nDFlash2  ·  Hexagon v81\n\n会話の入力と出力を合わせて最大262,144トークンです。\n\n回答の下の速度をタップすると、本文の生成速度も確認できます。")
-                .setPositiveButton("閉じる",null);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout panel = ui.stack(true);
+        panel.setPadding(ui.dp(24),ui.dp(12),ui.dp(24),ui.dp(12));
+        scroll.addView(panel);
+        panel.addView(ui.label(target + "\nDFlash2  ·  Hexagon v81",15,ui.ink,true),ui.box(FULL,WRAP));
+        File disabled = new File(getFilesDir(),"thermal-pause.disabled");
+        Switch pause = new Switch(this);
+        pause.setText("高温時に生成を一時停止");
+        pause.setTextSize(15);
+        pause.setTextColor(ui.ink);
+        pause.setSwitchPadding(ui.dp(10));
+        pause.setMinHeight(ui.dp(52));
+        pause.setChecked(!disabled.exists());
+        pause.setOnCheckedChangeListener((button,enabled) -> {
+            try {
+                if (enabled) {
+                    if (disabled.exists() && !disabled.delete()) throw new IOException();
+                } else disabled.createNewFile();
+            } catch (IOException e) {
+                button.setChecked(!disabled.exists());
+                Toast.makeText(this,"冷却の設定を保存できませんでした",Toast.LENGTH_SHORT).show();
+            }
+        });
+        panel.addView(pause,ui.box(FULL,WRAP));
+        panel.addView(ui.label("オンにすると、端末が冷めるまで入力処理と生成を待ちます。オフでもAndroidの温度保護は働きます。",13,ui.subtle,false),ui.box(FULL,WRAP));
+        TextView help = ui.label("会話の入力と出力を合わせて最大262,144トークンです。回答の下の速度をタップすると、本文の生成速度も確認できます。",13,ui.subtle,false);
+        help.setPadding(0,ui.dp(16),0,0);
+        panel.addView(help,ui.box(FULL,WRAP));
+        AlertDialog.Builder box = dialog("Hexrex").setView(scroll).setPositiveButton("閉じる",null);
         File other = new File(getFilesDir(),w4a8 ? "lfm3-1.7b-hx4-full.hxr" : "lfm3-1.7b-w4a8.hxr");
         if (ready && request == null && other.isFile())
             box.setNeutralButton(w4a8 ? "HX4 に戻す" : "W4A8 を試す",(d,i) -> switchTarget());

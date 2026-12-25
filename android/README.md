@@ -2,6 +2,8 @@
 
 Open **Hexrex** and wait for the green dot beside the model name and **NPU**. Tap an example to edit it or write a message. Send with the arrow or Ctrl + Enter. The square stops generation. Tap the number below an answer to inspect decode speed including reasoning, visible answer speed, the last 32 answer tokens and the slowest 32-token window. The detail view also shows time spent waiting for Android to cool during generation. Input processing is timed separately.
 
+Tap **Hexrex** and use **高温時に生成を一時停止** to control the app’s cooling pause. It defaults to on. When Android reports severe heat or higher, Hexrex waits before continuing input processing or generation. The switch takes effect at the next temperature check, including during a pause, and persists across restarts. Android’s own thermal limits remain in effect.
+
 The top left button opens local conversations and drafts. The top right button creates a new conversation. Interrupted replies stay visible and are excluded from the next model input. The model has a combined 262,144-token context for formatted history, input, reasoning and answer.
 
 The Android client binds a separate engine process. It streams responses over a Unix socket in the app's private directory. The app has no Internet permission and needs no ADB connection after provisioning. By default it uses full HX4 LFM3-1.7B with greedy DFlash2, adaptive trees up to 31 nodes and the Japanese draft vocabulary. The NPU indicator requires both target and draft CDSP sessions. Do not run a separate Hexrex server or benchmark concurrently.
