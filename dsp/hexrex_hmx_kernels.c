@@ -1656,10 +1656,13 @@ static inline __attribute__((always_inline)) float fold8_online_max(float *score
 }
 
 static inline __attribute__((always_inline)) void fold8_add_value(HVX_Vector *acc, const HVX_Vector *v, float w) {
-    HVX_Vector vw = hexrex_hvx_splat_f32(w);
+    /* Each key has one FP32 weight. Feed its bits directly from a scalar
+     * register to all four HVX multiplies without a vector broadcast. */
+    int32_t bits;
+    memcpy(&bits, &w, sizeof(bits));
 #pragma unroll
     for (uint32_t l = 0; l < 4; ++l) {
-        HVX_Vector part = Q6_Vqf32_vmpy_VsfVsf(vw, v[l]);
+        HVX_Vector part = Q6_Vqf32_vmpy_VsfRsf(v[l], bits);
         acc[l] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(part, acc[l]));
     }
 }

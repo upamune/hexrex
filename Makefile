@@ -95,7 +95,7 @@ define BUILD_QURT_SIM_ELF
 		-I$(HEXAGON_SDK_ROOT)/rtos/qurt/compute$(1)/include \
 		-I$(HEXAGON_SDK_ROOT)/rtos/qurt/compute$(1)/include/qurt \
 		-I$(HEXAGON_SDK_ROOT)/rtos/qurt/compute$(1)/include/posix \
-		-Iinclude -Idsp -c dsp/hexrex_sim_main.c -o $(SIM_DIR)/$(1)/hexrex_sim_main.o
+		-Iinclude -Idsp $(3) -c dsp/hexrex_sim_main.c -o $(SIM_DIR)/$(1)/hexrex_sim_main.o
 	$(HEX_CC) -m$(1) -nodefaultlibs -nostdlib \
 		-Wl,-L$(HEXAGON_TOOLS)/target/hexagon/lib/$(1)/G0 \
 		-Wl,-L$(HEXAGON_TOOLS)/target/hexagon/lib/ \
@@ -118,12 +118,14 @@ define BUILD_QURT_SIM_ELF
 		-Wl,--end-group
 endef
 
+QURT_SIM_SRCS := dsp/hexrex_hmx_kernels.c dsp/hexrex_sim_main.c dsp/hexrex_hmx_v81.h dsp/hexrex_w4a8_v81.h include/hexrex_w4a8.h dsp/hexrex_hvx_v81.h dsp/hexrex_dsp_pool.h include/hexrex_dsp_abi.h
+
 sim: $(SIM_DIR)/hexrex_hmx_v79_sim.elf $(SIM_DIR)/hexrex_v81_sim.elf
 
-$(SIM_DIR)/hexrex_hmx_v79_sim.elf: dsp/hexrex_hmx_kernels.c dsp/hexrex_sim_main.c dsp/hexrex_hmx_v81.h dsp/hexrex_w4a8_v81.h include/hexrex_w4a8.h dsp/hexrex_hvx_v81.h dsp/hexrex_dsp_pool.h include/hexrex_dsp_abi.h
+$(SIM_DIR)/hexrex_hmx_v79_sim.elf: $(QURT_SIM_SRCS)
 	$(call BUILD_QURT_SIM_ELF,v79,$@)
 
-$(SIM_DIR)/hexrex_v81_sim.elf: dsp/hexrex_hmx_kernels.c dsp/hexrex_sim_main.c dsp/hexrex_hmx_v81.h dsp/hexrex_w4a8_v81.h include/hexrex_w4a8.h dsp/hexrex_hvx_v81.h dsp/hexrex_dsp_pool.h include/hexrex_dsp_abi.h
+$(SIM_DIR)/hexrex_v81_sim.elf: $(QURT_SIM_SRCS)
 	$(call BUILD_QURT_SIM_ELF,v81,$@)
 
 run-sim: sim
@@ -137,6 +139,21 @@ run-sim: sim
 		--usefs $(SIM_DIR)/v81 --cosim_file $(SIM_DIR)/v81/q6ss.cfg \
 		--l2tcm_base 0xd800 --subsystem_base 0xFC90 --rtos $(SIM_DIR)/v81/osam.cfg \
 		$(HEXAGON_SDK_ROOT)/rtos/qurt/computev81/sdksim_bin/runelf.pbn -- $(SIM_DIR)/hexrex_v81_sim.elf
+
+# QuRT runelf does not forward program arguments. Build the Fold8
+# attention test in its own directory so it cannot replace the normal ELF.
+.PHONY: run-gqa-sim
+GQA_QUICK ?= 0
+GQA_DIR := $(SIM_DIR)/gqa-$(GQA_QUICK)
+$(GQA_DIR)/hexrex_v81_sim.elf: SIM_DIR := $(GQA_DIR)
+$(GQA_DIR)/hexrex_v81_sim.elf: $(QURT_SIM_SRCS) Makefile
+	$(call BUILD_QURT_SIM_ELF,v81,$@,-DHEXREX_SIM_GQA=$(GQA_QUICK))
+
+run-gqa-sim: $(GQA_DIR)/hexrex_v81_sim.elf
+	$(HEX_SIM) -mv81na_2 --simulated_returnval \
+		--usefs $(GQA_DIR)/v81 --cosim_file $(GQA_DIR)/v81/q6ss.cfg \
+		--l2tcm_base 0xd800 --subsystem_base 0xFC90 --rtos $(GQA_DIR)/v81/osam.cfg \
+		$(HEXAGON_SDK_ROOT)/rtos/qurt/computev81/sdksim_bin/runelf.pbn -- $<
 
 # Production FastRPC Skeleton (dsp/hexrex_skel.c) + Real LFM3-1.7B Weights on hexagon-sim!
 $(HOST_DIR)/export_lfm3_dsp_vectors: tests/export_lfm3_dsp_vectors.c host/hexrex_fastrpc.c host/hexrex_hxr.c

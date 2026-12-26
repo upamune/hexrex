@@ -812,6 +812,63 @@ typedef struct {
     uint32_t K;
 } linear_job_t;
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+/* CPU verification of the same packed weights used by HMX. Each byte
+ * holds weights for k and k+4. SUDOT consumes four signed weights and
+ * four unsigned activations per channel, with no weight expansion buffer.
+ * Two queries share each load. The last row can also run on its own. */
+static void linear_w4a8_worker(uint32_t start, uint32_t end, void *arg) {
+    const linear_job_t *j = arg;
+    const hexrex_w4a8_t *weights = j->w->data;
+    const uint32_t groups = j->K / W4A8_GROUP;
+    for (size_t m = 0; m < j->M; m += 2) {
+        const uint32_t rows = m + 1u < j->M ? 2u : 1u;
+        for (uint32_t g = 0; g < groups; g++) {
+            uint8_t a[2][W4A8_GROUP];
+            float scale[2];
+            for (uint32_t r = 0; r < rows; r++) {
+                const float *x = j->x + (m + r) * j->K + g * W4A8_GROUP;
+                float peak = 0.f;
+                for (uint32_t k = 0; k < W4A8_GROUP; k++) peak = fmaxf(peak, fabsf(x[k]));
+                const float inv = peak > 1e-20f ? 127.f / peak : 0.f;
+                for (uint32_t k = 0; k < W4A8_GROUP; k++) {
+                    float u = fminf(127.f, fmaxf(-127.f, x[k] * inv));
+                    a[r][k] = (uint8_t)(128 + (int)(u + copysignf(.5f, u)));
+                }
+                scale[r] = inv == 0.f ? 0.f : peak * (16.f / 127.f);
+            }
+            for (uint32_t t = start; t < end; t++) {
+                const hexrex_w4a8_t *w = weights + (size_t)t * groups + g;
+                int32x4_t sums[2][8] = {0};
+                for (uint32_t k = 0; k < W4A8_GROUP; k += 8) {
+                    uint8x8_t x0 = vld1_u8(a[0] + k);
+                    uint8x8_t x1 = rows == 2 ? vld1_u8(a[1] + k) : vdup_n_u8(0);
+                    for (uint32_t b = 0; b < 8; b++) {
+                        int8x16_t q = vreinterpretq_s8_u8(vld1q_u8(w->qs + w4a8_offset(4u * b, k)));
+                        int8x16_t lo = vshrq_n_s8(vshlq_n_s8(q, 4), 4);
+                        int8x16_t hi = vshrq_n_s8(q, 4);
+                        sums[0][b] = vsudotq_lane_s32(vsudotq_lane_s32(sums[0][b], lo, x0, 0), hi, x0, 1);
+                        if (rows == 2)
+                            sums[1][b] = vsudotq_lane_s32(vsudotq_lane_s32(sums[1][b], lo, x1, 0), hi, x1, 1);
+                    }
+                }
+                /* Match the reference's signed right shift before correction,
+                 * followed by FP32 accumulation in increasing group order. */
+                for (uint32_t r = 0; r < rows; r++) {
+                    float *y = j->y + (m + r) * j->N + t * 32u;
+                    int32_t acc[32];
+                    for (uint32_t b = 0; b < 8; b++) vst1q_s32(acc + b * 4u, sums[r][b]);
+                    for (uint32_t c = 0; c < 32; c++) {
+                        int32_t dot = (acc[c] >> 4) - w->correction[c];
+                        y[c] = (g ? y[c] : 0.f) + dot * (scale[r] * w->scale[c]);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
 static void linear_hx4_worker(uint32_t nt_start, uint32_t nt_end, void *arg) {
     const linear_job_t *j = (const linear_job_t *)arg;
     const hx4_v81_tile_t *tiles = (const hx4_v81_tile_t *)j->w->data;
@@ -1493,8 +1550,16 @@ int hexrex_linear_f32(hexrex_dsp_session_t *sess, const float *x_mk, const hxr_t
     const uint32_t N = w_nk->desc->shape[0];
     const uint32_t K = w_nk->desc->shape[1];
 
-    if (w_nk->desc->dtype == HXR_DTYPE_W4A8_V81)
+    if (w_nk->desc->dtype == HXR_DTYPE_W4A8_V81) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+        if (!w4a8_bytes(N, K)) return HEXREX_ERR_INVALID;
+        linear_job_t w4 = {x_mk, w_nk, y_mn, M, N, K};
+        hexrex_parallel_for(N >> 5, linear_w4a8_worker, &w4);
+        return HEXREX_OK;
+#else
         return hexrex_w4a8_ref(x_mk, (const hexrex_w4a8_t *)w_nk->data, y_mn, M, N, K);
+#endif
+    }
     if (sess != NULL && !hexrex_sess_is_ring_bound(sess) && w_nk->desc->dtype == HXR_DTYPE_HX4_V81) {
         hexrex_hw_info_t hw;
         if (hexrex_sess_query_hw(sess, &hw) == HEXREX_OK && hw.dsp_arch == 0x81u && hw.hmx_available) {

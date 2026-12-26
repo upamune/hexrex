@@ -221,3 +221,36 @@ Below position 768 the previous history expansion is unchanged. From there, the 
 **Timing estimate only.** The older Fold8 W4A8 two-turn trace has 952 measured steps. A least-squares fit for draft, verification and commit together gives `23.694 + 2.430 L + (0.341 + 0.680 L) M` ms, where L is the prefix in units of 1,024 tokens and M includes the anchor. The trace excluded thermal pauses and covered positions 25–2,358 with 6–32 rows. Applying it to HX4, five-row trees and longer contexts is an extrapolation. Counting every step that overlaps a window, estimated aggregate answer time fell 12.5%, the sum of last-32 times fell 9.2% and the sum of the slowest-32 times fell 12.9%. Two of the 12 tails got more expensive. With half the estimated per-row cost, the advantage shrinks. Additional verification passes can dominate if rows are cheaper still.
 
 These estimates cannot establish 300 tok/s. On the Fold8 compare both server builds against one sequential reference with the procedure above. Keep the same weights, initial thermal status and cooling setting, and compare full token IDs through EOS. Measure the full reply, visible answer, final window and slowest window separately.
+
+### Where the remaining Japanese decode time goes
+
+We also replayed the policy from `3bfcf07` on three separate W4A8 outputs with HX4 DFlash2, the Japanese shortlist, greedy selection and a cap of 31. The three prompts asked about avoiding falling back asleep, writing a short message about a delayed train and finding three things to do at home on the weekend. The weekend prompt also appears in the HX4 tuning set. The saved top-16 draft lists came from a Mac CPU pass over the fixed sequential outputs. For each answer we include every verification step that overlaps the visible text. The short message uses all 15 tokens as its window.
+
+| W4A8 task | Generated IDs including EOS | Visible tokens | Passes before → after | Target rows before → after | Estimated body time change | Estimated tail time change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Alarm | 4,669 | 462 | 57 → 63 | 1,001 → 668 | −17.0% | −5.8% |
+| Delay | 1,068 | 15 | 2 → 2 | 33 → 24 | −10.8% | −10.8% |
+| Weekend | 1,159 | 305 | 65 → 69 | 850 → 607 | −5.5% | −3.4% |
+
+The 15 replies together have 9,389 visible tokens. Rows fell from 32,430 to 22,366 while passes rose from 2,577 to 2,815. The timing fit above predicts 12.5% less aggregate body time, 8.6% less time in the final windows and 13.9% less time in the slowest windows. Another experiment allowed up to four more proposals copied from history even when the draft missed them. Requiring 4, 6, 8 or 12 matching tokens increased estimated body time by 7.0%, 3.0%, 1.6% or 0.4% respectively. We left that change out.
+
+At 300 generated tokens per second, a 16-token block has 53.33 ms available. At a 2,048-token prefix the fit gives 55.77 ms for 16 target rows even if all 15 proposals match and the target emits a bonus token. In the replay the filtered policy averaged only 3.34 visible tokens per overlapping pass. The fit is specific to an older build, and positions above 2,358 are outside the measured range. Improving acceptance and cutting the cost of each target pass both matter. No device run was made for these changes.
+
+**Greedy agreement.** CPU generation with the new tree matched sequential LFM3 through EOS on all three W4A8 replies and on the 990-ID HX4 follow-up about red sunsets. That covers 7,886 generated IDs. The verification counts also matched replay exactly at 1,172, 250, 338 and 290 passes respectively. The long W4A8 checks used a Mac test build with an accelerated integer dot product. We repeated the delay prompt end to end with the regular ARM64 host CLI. Both CPU implementations matched the scalar W4A8 reference on all 109,536 FP32 outputs checked.
+
+### Fold8 HVX attention and ARM64 verification
+
+The staged attention loop now multiplies each of four value vectors by the same FP32 scalar register. This saves a broadcast per key and keeps the original summation order. We compared the old and new HVX kernels on synthetic gated tree verification with 16 query heads, four KV heads, width 128, five additional HVX workers and 8 MiB VTCM in the v81 simulator. Each build ran direct, staged, staged and direct on identical input. Every output matched the direct path bit for bit. The table shows the two staged measurements averaged and rounded to the nearest cycle.
+
+| Prefix | Rows | Sliding window | Previous pcycles | Scalar operand pcycles | Change |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 9 | — | 384,114 | 370,050 | -3.7% |
+| 769 | 5 | — | 897,903 | 871,530 | -2.9% |
+| 1,535 | 7 | — | 2,294,208 | 2,230,704 | -2.8% |
+| 1,793 | 8 | — | 3,050,228 | 2,970,064 | -2.6% |
+| 2,048 | 11 | — | 4,622,026 | 4,499,188 | -2.7% |
+| 1,808 | 6 | 256 | 400,940 | 386,529 | -3.6% |
+
+With the Hexagon simulator environment set up, use `make run-gqa-sim` for the six cases or `make run-gqa-sim GQA_QUICK=1` for the first case. To compare revisions, change only the kernel in a separate checkout with the same test harness. The cycle counts above cover the attention call. The simulator cannot establish end-to-end Galaxy throughput or thermal behavior.
+
+The ARM64 CPU fallback uses I8MM signed-by-unsigned dot products over packed W4A8 weights. Two input rows share the same weight loads. A single-thread Apple M3 microbenchmark with 2,048 input and output channels and 1, 5, 11, 16 or 34 rows was 11.7–19.4 times faster than the scalar projection. Each shape used a warmup and the median of six alternating thread CPU time samples. This speeds up offline validation. It does not change HMX matrix multiplication.

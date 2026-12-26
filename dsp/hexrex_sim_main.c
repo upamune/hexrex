@@ -13,6 +13,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -245,6 +246,98 @@ static int sim_acquire_vtcm(hexrex_vtcm_t *vtcm, qurt_mem_region_t *reg_out) {
     return 0;
 }
 
+#ifdef HEXREX_SIM_GQA
+/* Exercise the actual Fold8 tree shape without a model or FastRPC. */
+typedef struct __attribute__((aligned(128))) {
+    hexrex_gqa_desc_t desc;
+    hexrex_tree_meta_t meta;
+    _Alignas(128) float q[16][2048], k[16][512], v[16][512], gates[16][16], out[16][2048];
+    uint16_t tk[16][512], tv[16][512], kc[2048][512], vc[2048][512];
+} gqa_test_t;
+
+static int sim_fold8_gqa(const hexrex_vtcm_t *vtcm, int quick) {
+    static gqa_test_t data;
+    gqa_test_t *a = &data;
+    static _Alignas(128) float w[1024], gold[16][2048];
+    for (uint32_t i = 0; i < 256u; ++i) w[i] = 1.0f + rand_sym(.1f);
+    for (uint32_t i = 0; i < 64u; ++i) w[256u + i] = powf(10000.0f, -(float)i / 64.f);
+    a->desc = (hexrex_gqa_desc_t){.q_off = offsetof(gqa_test_t, q),
+                                  .k_off = offsetof(gqa_test_t, k),
+                                  .v_off = offsetof(gqa_test_t, v),
+                                  .gate_off = offsetof(gqa_test_t, gates),
+                                  .out_off = offsetof(gqa_test_t, out),
+                                  .k_cache_off = offsetof(gqa_test_t, kc),
+                                  .v_cache_off = offsetof(gqa_test_t, vc),
+                                  .tree_k_off = offsetof(gqa_test_t, tk),
+                                  .tree_v_off = offsetof(gqa_test_t, tv),
+                                  .tree_meta_off = offsetof(gqa_test_t, meta),
+                                  .k_norm_w_off = 512u,
+                                  .inv_freq_w_off = 1024u,
+                                  .num_heads = 16u,
+                                  .num_kv_heads = 4u,
+                                  .head_dim = 128u,
+                                  .norm_eps = 1e-5f,
+                                  .attn_scale = 1.f / sqrtf(128.f)};
+    for (uint32_t p = 0; p < 2048u; ++p)
+        for (uint32_t i = 0; i < 512u; ++i) {
+            a->kc[p][i] = hexrex_f32_to_fp16(rand_sym(1.f));
+            a->vc[p][i] = hexrex_f32_to_fp16(rand_sym(1.f));
+        }
+
+    /* Reset the same input for each pass, since RoPE overwrites Q and K.
+     * Test direct, staged, staged, direct so a warm cache cannot favor
+     * just one path. Include a partial last tile and a sliding layer. */
+    const struct {
+        uint32_t pos, rows, window;
+    } cases[] = {
+        {128, 9, 0}, {769, 5, 0}, {1535, 7, 0}, {1793, 8, 0}, {2048, 11, 0}, {1808, 6, 256},
+    };
+    const size_t count = quick ? 1 : sizeof(cases) / sizeof(cases[0]);
+    for (size_t i = 0; i < count; i++) {
+        const uint32_t pos = cases[i].pos, seed = rng_state, m = cases[i].rows;
+        a->desc.sliding_win = cases[i].window;
+        unsigned long long ts[4];
+        for (int pass = 0; pass < 4; pass++) {
+            rng_state = seed;
+            for (uint32_t r = 0; r < m; r++) {
+                a->meta.parent_idx[r] = r ? (int32_t)((r - 1u) / 2u) : -1;
+                a->meta.pos_ids[r] = r ? a->meta.pos_ids[(r - 1u) / 2u] + 1u : pos;
+                for (uint32_t l = 0; l < 2048; l++) a->q[r][l] = rand_sym(1);
+                for (uint32_t l = 0; l < 512; l++) {
+                    a->k[r][l] = rand_sym(1);
+                    a->v[r][l] = rand_sym(1);
+                }
+                for (uint32_t l = 0; l < 16; l++) a->gates[r][l] = rand_sym(1);
+            }
+            memset(a->out, pass ? 0xff : 0, sizeof(a->out));
+            uint64_t start = qurt_get_core_pcycles();
+            int rc =
+                hexrex_v81_gqa_attn_hvx((pass == 1 || pass == 2) ? vtcm : NULL, &a->desc, (const uint8_t *)w,
+                                        (uint8_t *)a, m, pos, pos, HEXREX_FLAG_TREE_VERIFY | HEXREX_FLAG_ATTN_HAS_GATE);
+            ts[pass] = qurt_get_core_pcycles() - start;
+            if (rc) {
+                printf("[FAIL] GQA position=%u pass=%d rc=%d\n", (unsigned)pos, pass, rc);
+                return 2;
+            }
+            if (pass == 0) memcpy(gold, a->out, m * sizeof(gold[0]));
+            for (uint32_t r = 0; r < m; ++r) {
+                for (uint32_t c = 0; c < 2048; ++c) {
+                    if (!isfinite(a->out[r][c]) || memcmp(&gold[r][c], &a->out[r][c], sizeof(float))) {
+                        printf("[FAIL] GQA position=%u pass=%d row=%u channel=%u\n", (unsigned)pos, pass, (unsigned)r,
+                               (unsigned)c);
+                        return 2;
+                    }
+                }
+            }
+        }
+        printf("[MATCH] pos=%u M=%u sliding=%u direct=%llu expanded=%llu expanded=%llu direct=%llu\n", (unsigned)pos,
+               (unsigned)m, (unsigned)a->desc.sliding_win, ts[0], ts[1], ts[2], ts[3]);
+    }
+    puts("SIM GQA PASS");
+    return 0;
+}
+#endif
+
 int main(void) {
     printf("=============================================================\n");
     printf("HEXREX Phase 0-3 Bare-Metal Hexagon HMX/HVX/VTCM Verifier\n");
@@ -272,6 +365,24 @@ int main(void) {
     int hvx_rc = qurt_hvx_lock(QURT_HVX_MODE_128B);
     printf("[HW]  qurt_hvx_lock(128B): rc=%d\n", hvx_rc);
 
+#ifdef HEXREX_SIM_GQA
+    {
+        if (hvx_rc != QURT_EOK) return 1;
+        hexrex_v81_set_hmx_active(0);
+        hexrex_dsp_pool_t pool;
+        hexrex_dsp_pool_init(&pool, HEXREX_DSP_MAX_WORKERS);
+        uint32_t workers = hexrex_dsp_pool_acquire_hvx(&pool);
+        hexrex_v81_set_active_pool(&pool);
+        printf("[GQA] HVX workers=%u\n", (unsigned)workers);
+        rc = sim_fold8_gqa(&vtcm, HEXREX_SIM_GQA);
+        hexrex_v81_set_active_pool(NULL);
+        hexrex_dsp_pool_release_hvx(&pool);
+        hexrex_dsp_pool_destroy(&pool);
+        qurt_hvx_unlock();
+        if (vtcm_reg) qurt_mem_region_delete(vtcm_reg);
+        return rc;
+    }
+#endif
     int hmx_rc = qurt_hmx_lock();
     int hmx_ok = (hmx_rc == QURT_EOK);
     hexrex_v81_set_hmx_active(hmx_ok);

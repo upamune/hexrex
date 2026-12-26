@@ -53,12 +53,45 @@ static int test_w4a8(void) {
     return 1;
 }
 
+/* Check the CPU projection against independent scalar arithmetic for
+ * odd row tails, paired rows, channel tiles and multiple K groups. */
+static int test_w4a8_projection(void) {
+    enum { M = 34, N = 128, K = 768 };
+    static hexrex_w4a8_t w[(N / 32) * (K / W4A8_GROUP)];
+    static float x[M * K], expected[M * N], actual[M * N];
+    hxr_tensor_desc_t desc = {.dtype = HXR_DTYPE_W4A8_V81, .ndim = 2, .shape = {N, K}};
+    hxr_tensor_t wt = {&desc, w};
+    for (size_t t = 0; t < sizeof(w) / sizeof(w[0]); t++) {
+        for (uint32_t k = 0; k < sizeof(w[t].qs); k++) w[t].qs[k] = (uint8_t)(t * 13u + k * 37u + k / 31u);
+        for (uint32_t c = 0; c < 32; c++) {
+            w[t].scale[c] = (float)(c + t + 1) / 311.f;
+            for (uint32_t k = 0; k < W4A8_GROUP; k++) w[t].correction[c] += 8 * w4a8_weight(&w[t], c, k);
+        }
+    }
+    for (uint32_t i = 0; i < M * K; i++) x[i] = i / K == 1 ? 0.f : ((int)(i * 17u % 251u) - 125) / 13.f;
+    if (hexrex_w4a8_ref(x, w, expected, M, N, K) != HEXREX_OK) return 0;
+    const uint32_t rows[] = {1, 2, 5, 15, 31, 32, 34};
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        for (size_t k = 0; k < M * N; k++) actual[k] = NAN;
+        if (hexrex_linear_f32(NULL, x, &wt, actual, rows[i]) != HEXREX_OK ||
+            memcmp(expected, actual, rows[i] * N * sizeof(float)))
+            return 0;
+        if (rows[i] < M && !isnan(actual[rows[i] * N])) return 0;
+    }
+    return 1;
+}
+
 int main(void) {
     if (!test_w4a8()) {
         fprintf(stderr, "[FAIL] W4A8 layout, correction or reference arithmetic\n");
         return 8;
     }
     puts("[TEST_W4A8] Layout, group scales and zero point passed");
+    if (!test_w4a8_projection()) {
+        fprintf(stderr, "[FAIL] W4A8 projection differs from scalar reference\n");
+        return 9;
+    }
+    puts("[TEST_W4A8] CPU projection matches scalar reference bit for bit");
     const uint32_t N = 256, K = 512;
     float *w_f32 = (float *)malloc((size_t)N * K * sizeof(float));
     float *w_dq = (float *)malloc((size_t)N * K * sizeof(float));
