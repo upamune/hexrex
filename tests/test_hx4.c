@@ -74,7 +74,7 @@ static int test_w4a8_projection(void) {
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         for (size_t k = 0; k < M * N; k++) actual[k] = NAN;
         if (hexrex_linear_f32(NULL, x, &wt, actual, rows[i]) != HEXREX_OK ||
-            memcmp(expected, actual, rows[i] * N * sizeof(float)))
+            memcmp(expected, actual, rows[i] * N * sizeof(float)) != 0)
             return 0;
         if (rows[i] < M && !isnan(actual[rows[i] * N])) return 0;
     }

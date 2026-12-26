@@ -322,7 +322,7 @@ static int sim_fold8_gqa(const hexrex_vtcm_t *vtcm, int quick) {
             if (pass == 0) memcpy(gold, a->out, m * sizeof(gold[0]));
             for (uint32_t r = 0; r < m; ++r) {
                 for (uint32_t c = 0; c < 2048; ++c) {
-                    if (!isfinite(a->out[r][c]) || memcmp(&gold[r][c], &a->out[r][c], sizeof(float))) {
+                    if (!isfinite(a->out[r][c]) || memcmp(&gold[r][c], &a->out[r][c], sizeof(float)) != 0) {
                         printf("[FAIL] GQA position=%u pass=%d row=%u channel=%u\n", (unsigned)pos, pass, (unsigned)r,
                                (unsigned)c);
                         return 2;
