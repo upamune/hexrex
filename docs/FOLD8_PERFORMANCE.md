@@ -105,6 +105,8 @@ With `--adaptive-tree`, the Japanese path evaluates the 16-way transition probab
 
 The CLI and server also check whether an expanded path repeats text from this request. For each of the first 16 tree rows, they look back up to 4,096 positions in the serialized prompt and verified output. The longest match of 2 to 16 tokens wins, with ties going to the most recent occurrence. The search follows existing children and proposes at most one missing child per match. The new token must be a non-special ID in DFlash2’s top 16 at that depth. This adds at most eight rows without exceeding the configured tree cap. LFM3 verifies these rows in the same pass as the original candidates. No history pointer survives the step.
 
+For greedy adaptive Japanese decoding, once the root position reaches 768 the engine [filters the expanded tree](#reducing-japanese-verification-work-offline) before sending it to LFM3. The full target vocabulary and acceptance rule stay the same.
+
 Use the same build, full HX4 weights and tokenizer for all runs. The first two dialogues helped choose the vocabulary. The first three helped choose the history search limits. The script asks six pairs of questions and feeds the previous answer into each follow-up. It uses greedy decoding, allows the remaining context and rejects empty or truncated replies. Run the server commands separately, stopping each server with Ctrl+C before starting the next one. Run the corresponding Python command in another terminal. Use fresh output paths under `build/`.
 
 ```sh
@@ -199,3 +201,23 @@ We repeated the two-turn development conversation with the same W4A8 model, gree
 | Grouped draft and causal prefill | Documents | 430.52 | 2,070 / 66 | 66.36 | 58.09 | 58.06 | 44.63 | 6.18 | 0 |
 
 Across the document request, batched attention used 135.0, 114.5 and 51.4 billion DSP cycles respectively, including prefill. Cooling explains part of the wall-time difference. On the two-turn conversation attention still took 34.61% of batched cycles and the W4A8 FFN took 31.76%. The follow-up showed little improvement and the slowest 32-token window remained far below 300 tok/s.
+
+### Reducing Japanese verification work offline
+
+Full attention reads more keys per candidate as the conversation grows. A tree that was cheap at the beginning of the answer can take longer to verify than drafting another block. This experiment changes the ARM64 tree selection for `--adaptive-tree --ja-draft` on greedy requests with Japanese draft selection and verified history. It leaves sampling, fixed trees, the DSP and both checkpoints unchanged.
+
+Below position 768 the previous history expansion is unchanged. From there, the controller records how many tokens matched when following an earlier phrase. It scores the original proposals using the path log probability, raw draft logit gaps from the top choice, depth and evidence from repeated phrases. A history-only edge inherits the last known path score because its parent may have no computed transition row. The threshold increases with the number of rows and prefix length, with the length term capped at 2,560 positions. Removing a node removes all its descendants. The anchor and first four proposals are protected so a normal tree still qualifies for staged attention. A smaller user cap or final token budget takes precedence.
+
+**Replay on the Mac.** We used the six two-turn conversations in [bench_japanese.py](../scripts/bench_japanese.py) with full HX4, the Japanese draft vocabulary and a 31-candidate limit. The fixed sequential outputs have 21,392 non-EOS tokens including 8,607 answer tokens. For each possible anchor we reconstructed the tree from saved draft logits, shortlist mass and selector projections. Each policy advanced to its own next anchor along the sequential output. The first three conversations informed the scoring rule and the 768-token cutoff. The other three were also used in earlier vocabulary and history experiments.
+
+| Count across 12 replies | History expansion at `5e63997` | Filtering after expansion |
+| --- | ---: | ---: |
+| Verification passes, including opening | 6,218 | 6,725 |
+| Target rows, including anchors | 83,976 | 60,140 |
+| Verification passes touching the answer | 2,453 | 2,681 |
+| Target rows touching the answer | 30,546 | 21,067 |
+| Sum of answer rows × their committed prefix lengths | 89,778,350 | 56,324,408 |
+
+**Timing estimate only.** The older Fold8 W4A8 two-turn trace has 952 measured steps. A least-squares fit for draft, verification and commit together gives `23.694 + 2.430 L + (0.341 + 0.680 L) M` ms, where L is the prefix in units of 1,024 tokens and M includes the anchor. The trace excluded thermal pauses and covered positions 25–2,358 with 6–32 rows. Applying it to HX4, five-row trees and longer contexts is an extrapolation. Counting every step that overlaps a window, estimated aggregate answer time fell 12.5%, the sum of last-32 times fell 9.2% and the sum of the slowest-32 times fell 12.9%. Two of the 12 tails got more expensive. With half the estimated per-row cost, the advantage shrinks. Additional verification passes can dominate if rows are cheaper still.
+
+These estimates cannot establish 300 tok/s. On the Fold8 compare both server builds against one sequential reference with the procedure above. Keep the same weights, initial thermal status and cooling setting, and compare full token IDs through EOS. Measure the full reply, visible answer, final window and slowest window separately.

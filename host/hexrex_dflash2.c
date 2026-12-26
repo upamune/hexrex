@@ -1094,7 +1094,8 @@ static int32_t df2_try_child(dflash2_tree_t *tree, uint32_t parent, int32_t tok,
 
 /* Search backwards so equal-length matches favor recent text. At most
  * one block of path tokens is needed, including the root and its prefix. */
-static uint32_t df2_match_suffix(const dflash2_tree_t *tree, uint32_t row, const int32_t *history, uint32_t n) {
+static uint32_t df2_match_suffix(const dflash2_tree_t *tree, uint32_t row, const int32_t *history, uint32_t n,
+                                 uint32_t *matched) {
     int32_t key[DF2_BLOCK];
     uint32_t len = 0;
     while (row) {
@@ -1116,14 +1117,15 @@ static uint32_t df2_match_suffix(const dflash2_tree_t *tree, uint32_t row, const
             if (best == len) break;
         }
     }
+    *matched = best;
     return next;
 }
 
 /* A prompt or earlier answer may repeat inside a predicted branch.
  * Follow shared edges, then add only the first missing child if the
  * drafter also proposed it. Never displace an existing candidate. */
-void dflash2_extend_history(dflash2_tree_t *tree, uint32_t max_nodes, const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
-                            const int32_t *history, uint32_t hist_len) {
+static void df2_extend_history(dflash2_tree_t *tree, uint32_t max_nodes, const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                               const int32_t *history, uint32_t hist_len, uint8_t *support) {
     if (!history || hist_len < 3u || !tree || !cand || !tree->num_rows || tree->num_rows > DF2_FOLD8_MAX_NODES ||
         tree->tokens[0] != history[hist_len - 1u])
         return;
@@ -1133,7 +1135,8 @@ void dflash2_extend_history(dflash2_tree_t *tree, uint32_t max_nodes, const int3
     if (limit > tree->num_rows + 8u) limit = tree->num_rows + 8u;
     for (uint32_t i = 0; i < seeds && tree->num_rows < limit; ++i) {
         uint32_t parent = i;
-        uint32_t next = df2_match_suffix(tree, i, history, hist_len);
+        uint32_t matched = 0;
+        uint32_t next = df2_match_suffix(tree, i, history, hist_len, &matched);
         while (next < hist_len && tree->depth[parent] < DF2_BLOCK - 1u) {
             int32_t tok = history[next++];
             if ((uint32_t)tok >= DF2_MASK_TOKEN) break;
@@ -1143,10 +1146,78 @@ void dflash2_extend_history(dflash2_tree_t *tree, uint32_t max_nodes, const int3
             if (j == DF2_SEL_TOPK) break;
             uint32_t rows = tree->num_rows;
             int32_t child = df2_try_child(tree, parent, tok, limit);
-            if (child < 0 || tree->num_rows != rows) break;
+            if (child < 0) break;
+            if (support && matched > support[child]) support[child] = (uint8_t)matched;
+            if (tree->num_rows != rows) break;
+            ++matched;
             parent = (uint32_t)child;
         }
     }
+}
+
+void dflash2_extend_history(dflash2_tree_t *tree, uint32_t max_nodes, const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                            const int32_t *history, uint32_t hist_len) {
+    df2_extend_history(tree, max_nodes, cand, history, hist_len, NULL);
+}
+
+/* A long prefix makes each extra verification row more expensive. Score
+ * edges after history expansion so repeated phrases compete with the
+ * drafter's alternatives. Only LFM3 decides which tokens to commit. */
+void dflash2_refine_ja_tree(dflash2_tree_t *tree, uint32_t max_nodes, const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                            const float cu[DF2_BLOCK][DF2_SEL_TOPK],
+                            const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], const int32_t *history,
+                            uint32_t hist_len) {
+    if (!tree || !tree->num_rows || tree->num_rows > DF2_FOLD8_MAX_NODES + 1u || !cand || !cu || !lpo || !history ||
+        !hist_len || tree->tokens[0] != history[hist_len - 1u])
+        return;
+    /* Short prefixes have cheap attention. Another verification pass
+     * can cost more than all the rows saved by pruning. */
+    if (tree->pos_ids[0] < 768u) {
+        dflash2_extend_history(tree, max_nodes, cand, history, hist_len);
+        return;
+    }
+    uint8_t support[DF2_FOLD8_MAX_NODES + 1u] = {0};
+    const uint32_t learned = tree->num_rows;
+    df2_extend_history(tree, max_nodes, cand, history, hist_len, support);
+    if (tree->num_rows <= 5u) return;
+
+    /* Fit on Japanese draft traces. Cap the length penalty beyond 2,560
+     * tokens and keep the first four proposals plus the root,
+     * the minimum batch for the Fold8 staged attention kernel. */
+    const float cutoff = -3.f + fminf(tree->pos_ids[0] / 2048.f, 1.25f) + .06f * (tree->num_rows - 12.f);
+    struct {
+        float path, gap;
+        uint32_t column, copies;
+    } state[DF2_FOLD8_MAX_NODES + 1u] = {0};
+    uint64_t drop = 0;
+    for (uint32_t i = 1; i < tree->num_rows; ++i) {
+        const uint32_t d = tree->depth[i], p = (uint32_t)tree->parent_idx[i];
+        if (d == 0 || d >= DF2_BLOCK || p >= i) return;
+        if (drop & (UINT64_C(1) << p)) {
+            drop |= UINT64_C(1) << i;
+            continue;
+        }
+        uint32_t k = 0;
+        while (k < DF2_SEL_TOPK && cand[d][k] != tree->tokens[i]) ++k;
+        if (k == DF2_SEL_TOPK) return;
+        const float gap = cu[d][k] - cu[d][0];
+        state[i].column = k;
+        state[i].gap = state[p].gap + gap;
+        state[i].copies = state[p].copies + (support[i] > 0);
+        float score;
+        if (i < learned) {
+            state[i].path = state[p].path + lpo[d - 1u][state[p].column][k];
+            score = .5f + .75f * state[i].path + .25f * (state[i].gap + gap) + (d == 1u ? .5f : 0.f) - .125f * d +
+                    .25f * (state[i].copies + fminf(4.f, support[i]));
+        } else {
+            /* A history-only parent may have no computed transition row
+             * in the lazy lattice. Inherit the last known path instead. */
+            state[i].path = state[p].path;
+            score = .5f + .5f * (state[p].path + gap) + .125f * state[p].gap + .25f * fminf(6.f, support[i]);
+        }
+        if (i > 4u && score < cutoff) drop |= UINT64_C(1) << i;
+    }
+    if (drop) df2_filter_tree(tree, DF2_BLOCK, drop);
 }
 
 /* Prioritize two majority continuations, then follow frequent phrases
@@ -1952,7 +2023,7 @@ static int dflash2_draft_tree(const lfm3_model_t *tm, const dflash2_model_t *dm,
     if (ds->adaptive_tree && tree_nodes > DF2_FOLD8_MAX_NODES) tree_nodes = DF2_FOLD8_MAX_NODES;
     build_tree(anchor_tok, c, tree_nodes, cand, lpo, out_tree, ds->adaptive_tree,
                ds->adaptive_tree && greedy && ds->code_prior, NULL, lazy ? &ljob : NULL);
-    if (lazy && history) dflash2_extend_history(out_tree, tree_nodes, cand, history, c + 1u);
+    if (lazy && history) dflash2_refine_ja_tree(out_tree, tree_nodes, cand, cu, lpo, history, c + 1u);
     ds->last_tree_nodes = out_tree->num_rows - 1u;
     return HEXREX_OK;
 }

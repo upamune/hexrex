@@ -490,6 +490,66 @@ static int test_history_tree(void) {
     return 0;
 }
 
+static int test_ja_verify_rows(void) {
+    int32_t cand[DF2_BLOCK][DF2_SEL_TOPK] = {0};
+    float cu[DF2_BLOCK][DF2_SEL_TOPK] = {0};
+    float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK] = {0};
+    int32_t hist[769] = {0};
+    for (uint32_t d = 1; d < DF2_BLOCK; d++)
+        for (uint32_t k = 0; k < DF2_SEL_TOPK; k++) cand[d][k] = (int32_t)(d * 100 + k);
+    /* Drop one branch and its child. The surviving grandchild has a
+     * new parent index but must keep its original position and token. */
+    dflash2_tree_t before = {.num_rows = 9,
+                             .tokens = {3, 100, 101, 102, 103, 201, 200, 301, 300},
+                             .parent_idx = {-1, 0, 0, 0, 0, 1, 2, 5, 6},
+                             .depth = {0, 1, 1, 1, 1, 2, 2, 3, 3}};
+    cu[2][1] = -12.f;
+    for (uint32_t pos = 767; pos <= 768; ++pos) {
+        hist[pos] = 3;
+        dflash2_tree_t t = before;
+        for (uint32_t i = 0; i < t.num_rows; i++) t.pos_ids[i] = pos + t.depth[i];
+        dflash2_refine_ja_tree(&t, 31, cand, cu, lpo, hist, pos + 1);
+        if (pos == 767 && t.num_rows != 9) return 1;
+        if (pos == 768 && (t.num_rows != 7 || t.tokens[5] != 200 || t.parent_idx[5] != 2 || t.tokens[6] != 300 ||
+                           t.parent_idx[6] != 5 || t.pos_ids[6] != 771))
+            return 1;
+        hist[pos] = 0;
+    }
+
+    /* Identical logits. Only the first history has a repeated suffix
+     * supporting the fifth proposal. There must always be five rows. */
+    hist[767] = 2;
+    hist[768] = 3;
+    hist[0] = 2;
+    hist[1] = 3;
+    before.num_rows = 6;
+    before.tokens[5] = 104;
+    before.parent_idx[5] = 0;
+    before.depth[5] = 1;
+    for (uint32_t i = 0; i < before.num_rows; i++) before.pos_ids[i] = 768 + before.depth[i];
+    cu[1][4] = -2.f;
+    lpo[0][0][4] = -4.f;
+    for (int i = 0; i < 2; ++i) {
+        hist[2] = i ? 42 : 104;
+        dflash2_tree_t t = before;
+        dflash2_refine_ja_tree(&t, 31, cand, cu, lpo, hist, 769);
+        if (t.num_rows != (i ? 5u : 6u)) return 1;
+    }
+    /* Extend the root outside the original lattice. A weak history
+     * proposal can be filtered without evaluating any new transitions. */
+    hist[2] = 105;
+    before.num_rows = 5;
+    lpo[0][0][5] = NAN;
+    for (int i = 0; i < 2; ++i) {
+        cu[1][5] = i ? -12.f : -2.f;
+        dflash2_tree_t t = before;
+        dflash2_refine_ja_tree(&t, 31, cand, cu, lpo, hist, 769);
+        if (t.num_rows != (i ? 5u : 6u) || (!i && t.tokens[5] != 105)) return 1;
+    }
+    printf("[TEST_DFLASH2] Japanese row budget, history support and ancestor remap: PASS\n");
+    return 0;
+}
+
 static int test_answer_clock(void) {
     hexrex_answer_clock_t clock = {.thinking = true};
     const int32_t ids[] = {1, 2, 3, 4, 5};
@@ -514,6 +574,10 @@ static int test_answer_clock(void) {
 }
 
 int main(int argc, char **argv) {
+    if (test_ja_verify_rows() != 0) {
+        fprintf(stderr, "[FAIL] Japanese verification rows\n");
+        return 1;
+    }
     if (test_history_tree() != 0) {
         fprintf(stderr, "[FAIL] history tree extension\n");
         return 1;

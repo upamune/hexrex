@@ -249,6 +249,13 @@ int dflash2_step_greedy_with_history(const lfm3_model_t *tm, lfm3_state_t *ts, c
 void dflash2_extend_history(dflash2_tree_t *tree, uint32_t max_nodes, const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
                             const int32_t *history, uint32_t hist_len);
 
+/* Refine an adaptive Japanese tree using verified history and draft scores.
+ * cu holds sorted raw logits. Only transitions on original edges must be initialized. */
+void dflash2_refine_ja_tree(dflash2_tree_t *tree, uint32_t max_nodes, const int32_t cand[DF2_BLOCK][DF2_SEL_TOPK],
+                            const float cu[DF2_BLOCK][DF2_SEL_TOPK],
+                            const float lpo[DF2_BLOCK - 1][DF2_SEL_TOPK][DF2_SEL_TOPK], const int32_t *history,
+                            uint32_t hist_len);
+
 /* Execute one full DFlash2 speculative cycle with temperature / top_k / top_p / min_p / repeat_penalty sampling:
  *   - Uses deterministic best-first tree + coupled exact target sampling at each tree node
  *   - Mathematically 100% unbiased (P(emit v) == p_target(v)) AND bit-for-bit identical to
