@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#000000" />
+    <meta
+      name="description"
+      content="Run LFM3-1.7B offline on the Galaxy Z Fold8 Ultra. Explore the C11 engine, Android app and measured Japanese chat performance on Hexagon v81."
+    />
+    <title>HEXREX | LLM inference on Hexagon v81</title>
+    <meta property="og:title" content="HEXREX | LLM inference on Hexagon v81" />
+    <meta property="og:type" content="website" />
+    <meta
+      property="og:description"
+      content="Offline chat and a local API on the Galaxy Z Fold8 Ultra. See measured Japanese chat speeds and the effect of cooling."
+    />
+    <link rel="canonical" href="https://upamune.github.io/hexrex-site/" />
+    <meta property="og:url" content="https://upamune.github.io/hexrex-site/" />
+    <meta property="og:image" content="https://upamune.github.io/hexrex-site/assets/social.png" />
+    <meta property="og:image:alt" content="HEXREX. Bare metal LLM inference on Hexagon v81." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preload" href="./assets/geist.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+    <link rel="stylesheet" href="./assets/tokens.css" />
+    <link rel="stylesheet" href="./style.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <a class="skip button-sm" href="#main">Skip to content</a>
+    <header id="header">
+      <nav aria-label="Main">
+        <a class="brand" href="#overview" aria-label="HEXREX home"
+          ><img src="./assets/logo.svg" alt="HEXREX" width="120" height="28"
+        /></a>
+        <div class="links title-4" id="links">
+          <a href="#overview" aria-current="location">Overview</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#benchmarks">Benchmarks</a>
+          <a href="#faq">FAQ</a>
+        </div>
+        <a
+          class="repo button-sm"
+          href="https://github.com/upamune/hexrex-site"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="Website source on GitHub, opens in a new tab"
+        >
+          <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#github-logo" /></svg>Site code<svg
+            class="icon ext"
+            aria-hidden="true"
+          >
+            <use href="./assets/icons.svg#arrow-up-right" />
+          </svg>
+        </a>
+        <button
+          class="toggle"
+          type="button"
+          aria-label="Open navigation"
+          aria-controls="links"
+          aria-expanded="false"
+        >
+          <span></span><span></span>
+        </button>
+      </nav>
+    </header>
+    <main id="main">
+      <section id="overview" class="intro" aria-labelledby="headline">
+        <div class="hero">
+          <div class="art">
+            <img
+              src="./assets/chip.webp"
+              alt="Concept rendering of a black processor bearing the mint HEXREX dinosaur."
+              width="1536"
+              height="1024"
+              fetchpriority="high"
+            />
+          </div>
+          <div class="wrap">
+            <div class="copy">
+              <div class="eyebrow caption-3">
+                <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#cpu" /></svg> Android NPU
+                engine
+              </div>
+              <h1 class="heading-1" id="headline">Run LLMs directly<br />on Hexagon v81.</h1>
+              <p class="title-2">
+                Chat offline with LFM3-1.7B on a Galaxy Z Fold8 Ultra. Hexrex runs the model on the phone’s NPU and serves a local API over USB.
+              </p>
+              <div class="hero-action">
+                <a class="primary button-md" href="#benchmarks">
+                  <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#chart-bar" /></svg>
+                  See device results
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="metrics wrap">
+          <dl>
+            <div>
+              <dt class="caption-2">LFM3 parameters</dt>
+              <dd class="heading-3">1.7<span>B</span></dd>
+            </div>
+            <div>
+              <dt class="caption-2">HX4 weights</dt>
+              <dd class="heading-3">4 <span>bit</span></dd>
+            </div>
+            <div>
+              <dt class="caption-2">Adaptive draft limit</dt>
+              <dd class="heading-3">31 <span>nodes</span></dd>
+            </div>
+            <div>
+              <dt class="caption-2">Local NPU memory</dt>
+              <dd class="heading-3">8 <span>MiB</span></dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <section class="wrap section" id="architecture" aria-labelledby="arch-title">
+        <div class="reveal">
+          <div class="eyebrow caption-3">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#circuitry" /></svg>Architecture
+          </div>
+          <h2 class="heading-2" id="arch-title">A shorter path to the NPU.</h2>
+          <p class="body-3 lead">
+            Moving model weights between memory and compute takes time. HEXREX packs the weights for Hexagon
+            and keeps intermediate results close to the vector units.
+          </p>
+        </div>
+        <div class="features">
+          <article class="reveal">
+            <div class="schematic" aria-hidden="true">
+              <svg viewBox="0 0 320 144" fill="none">
+                <defs>
+                  <pattern id="grid" width="12" height="12" patternUnits="userSpaceOnUse">
+                    <rect x=".5" y=".5" width="9" height="9" rx="1" fill="#2b2b2b" />
+                  </pattern>
+                  <pattern id="green" width="12" height="12" patternUnits="userSpaceOnUse">
+                    <rect x=".5" y=".5" width="9" height="9" rx="1" fill="currentColor" />
+                  </pattern>
+                </defs>
+                <path fill="url(#grid)" d="M36 24H132V120H36Z" />
+                <path d="M149 71H189M181 63L189 71L181 79" stroke="#888" />
+                <path d="M216 48H264V96H216Z" fill="url(#green)" />
+                <path d="M205 53V38H220M256 38H272V53M272 89V104H256M220 104H205V89" stroke="#646464" />
+              </svg>
+            </div>
+            <h3 class="heading-5">Pack weights once</h3>
+            <p class="body-3">
+              HX4 packs four-bit weights into 32&nbsp;×&nbsp;32 tiles. HVX vector workers unpack one panel while HMX multiplies the previous one.
+            </p>
+          </article>
+          <article class="reveal">
+            <div class="schematic" aria-hidden="true">
+              <svg viewBox="0 0 320 144" fill="none" stroke="#414141" stroke-width="1.5">
+                <path
+                  d="M28 72H289M77 72L114 16H208L245 72M77 72L114 128H208L245 72M77 72L110 38H212L245 72M77 72L110 106H212L245 72M77 72L108 60H214L245 72M77 72L108 84H214L245 72"
+                />
+                <g fill="currentColor" stroke="none">
+                  <rect x="170" y="12" width="9" height="9" rx="1" />
+                  <rect x="125" y="34" width="9" height="9" rx="1" />
+                  <rect x="154" y="56" width="9" height="9" rx="1" />
+                  <rect x="192" y="80" width="9" height="9" rx="1" />
+                  <rect x="145" y="102" width="9" height="9" rx="1" />
+                  <rect x="181" y="124" width="9" height="9" rx="1" />
+                </g>
+                <path stroke="#181818" stroke-width="4" d="M95 72H228" />
+                <circle cx="40" cy="72" r="8" fill="#181818" />
+                <circle cx="280" cy="72" r="8" fill="#181818" stroke="currentColor" />
+              </svg>
+            </div>
+            <h3 class="heading-5">Verify several tokens at once</h3>
+            <p class="body-3">
+              DFlash2 proposes a tree of possible next tokens. LFM3 checks them in parallel and decides which tokens to keep.
+            </p>
+          </article>
+          <article class="reveal">
+            <div class="schematic" aria-hidden="true">
+              <svg viewBox="0 0 320 144" fill="none" stroke="#555" stroke-width="1.5">
+                <rect x="53" y="20" width="214" height="104" rx="9" />
+                <path d="M53 46H267" />
+                <g stroke="none" fill="#777">
+                  <circle cx="68" cy="33" r="2.5" />
+                  <circle cx="78" cy="33" r="2.5" />
+                  <circle cx="88" cy="33" r="2.5" />
+                </g>
+                <path d="M76 69L83 76L76 83 M92 83H103" stroke="currentColor" stroke-width="3" />
+                <path stroke-width="10" stroke-linecap="round" d="M124 76H161 M180 76H211 M80 99H121" />
+                <path stroke="currentColor" stroke-width="10" stroke-linecap="round" d="M140 99H168" />
+                <path stroke="currentColor" d="M181 91V107" />
+              </svg>
+            </div>
+            <h3 class="heading-5">Use your existing client</h3>
+            <p class="body-3">
+              Connect a coding tool to the local chat endpoint. Stream tokens and tool calls through the
+              familiar OpenAI API format.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <section id="tagline" class="wrap">
+        <h2 class="heading-2">
+          <span>Keep the model on your phone.</span> <span>Keep your prompts there too.</span>
+        </h2>
+      </section>
+
+      <section class="wrap section reveal" id="workflow" aria-labelledby="work-title">
+        <div class="eyebrow caption-3">
+          <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#terminal-window" /></svg>Developer
+          workflow
+        </div>
+        <h2 class="heading-2" id="work-title">From weights to a local API.</h2>
+        <p class="body-3 lead">
+          These commands show how we ran Hexrex on the Fold8. They require the engine checkout,
+          which is separate from this public website and currently private.
+        </p>
+        <div class="steps">
+          <div class="step-controls" aria-label="Setup steps" role="tablist" aria-orientation="vertical">
+            <button id="s1" type="button" role="tab" aria-selected="true" aria-controls="stage1">
+              <span class="caption-1">01</span><span class="title-2">Check the NPU</span
+              ><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#arrow-right" /></svg>
+            </button>
+            <button
+              id="s2"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="stage2"
+              tabindex="-1"
+            >
+              <span class="caption-1">02</span><span class="title-2">Start the server</span
+              ><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#arrow-right" /></svg>
+            </button>
+            <button
+              id="s3"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="stage3"
+              tabindex="-1"
+            >
+              <span class="caption-1">03</span><span class="title-2">Send a message</span
+              ><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#arrow-right" /></svg>
+            </button>
+          </div>
+          <div class="command">
+            <div class="command-top">
+              <span class="caption-1">Shell</span>
+              <button id="copy" class="button-sm" type="button">
+                <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#copy" /></svg
+                ><span>Copy</span>
+              </button>
+            </div>
+            <div id="stage1" role="tabpanel" aria-labelledby="s1" tabindex="0">
+              <pre class="body-6"><code>adb devices -l
+./fold8.sh probe</code></pre>
+              <p class="body-6">
+                Connect the Fold8 over USB and approve debugging. Run the probe from the repository root.
+                Check for DSP architecture 0x81, active HMX and 8 MiB of VTCM.
+              </p>
+            </div>
+            <div id="stage2" role="tabpanel" aria-labelledby="s2" tabindex="0" hidden>
+              <pre class="body-6"><code>export HEXREX_MODEL_DIR="$PWD/build/fold8_models"
+uv run --with huggingface_hub ./fold8.sh \
+  --fast --adaptive-tree --download --serve-only</code></pre>
+              <p class="body-6">
+                The launcher fetches LFM3 and DFlash2, converts their weights to HX4, copies them to the phone
+                and forwards port 8080. Keep this terminal open.
+              </p>
+            </div>
+            <div id="stage3" role="tabpanel" aria-labelledby="s3" tabindex="0" hidden>
+              <pre class="body-6"><code>curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"lfm3-1.7b-hx4","messages":[{"role":"user","content":"Hello!"}],"temperature":0}'</code></pre>
+              <p class="body-6">
+                Run this in a second terminal or open <code>http://127.0.0.1:8080/</code> in your browser.
+                The API has no authentication. Keep it on loopback.
+              </p>
+            </div>
+            <p id="copy-feedback" role="status" class="caption-2"></p>
+          </div>
+        </div>
+        <p class="requirements caption-2">
+          Use ADB, uv, Make and a C compiler. Building the device binaries from source also requires the Android NDK and Hexagon SDK 6.7.
+        </p>
+      </section>
+
+      <section class="wrap section reveal" id="benchmarks" aria-labelledby="bench-title">
+        <div class="eyebrow caption-3">
+          <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#chart-bar" /></svg>Benchmarks
+        </div>
+        <h2 class="heading-2" id="bench-title">Japanese chat on the Fold8.</h2>
+        <p class="body-3 lead">
+          The phone answered a question about weekend activities, then a follow-up asking for a free option.
+          The follow-up included 17 seconds of cooling. A separate request used 4,694 tokens of documentation.
+        </p>
+        <table class="device-results body-3" aria-label="Fold8 W4A8 throughput in tokens per second">
+          <thead>
+            <tr>
+              <th scope="col">Request</th>
+              <th scope="col">Decode<br />tok/s</th>
+              <th scope="col">Answer<br />tok/s</th>
+              <th scope="col">Slowest 32<br />tok/s</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">First turn</th><td>106.41</td><td>210.86</td><td>110.28</td></tr>
+            <tr><th scope="row">Follow-up</th><td>50.44</td><td>72.06</td><td>42.38</td></tr>
+            <tr><th scope="row">Documents</th><td>66.36</td><td>58.09</td><td>44.63</td></tr>
+          </tbody>
+        </table>
+        <p class="body-6 device-note">
+          One run each on SM-F976Q with the experimental W4A8 target, DFlash2 and a Japanese draft vocabulary.
+          Decode includes reasoning. Answer counts visible text. Slowest 32 measures the slowest window of
+          32 answer tokens. All 5,530 generated token IDs matched sequential greedy W4A8 decoding.
+        </p>
+        <h3 class="heading-3 sim-title">One worker versus six in simulation.</h3>
+        <p class="body-3 lead">
+          Compare the cycle count for the same workload in the Hexagon v81 simulator. Fewer cycles mean the
+          kernel finishes sooner.
+        </p>
+        <div class="bench">
+          <div class="kernel-picker" role="group" aria-label="Select a kernel">
+            <button class="button-sm" type="button" aria-pressed="true" data-kernel="0">GEMV</button>
+            <button class="button-sm" type="button" aria-pressed="false" data-kernel="1">MoE</button>
+            <button class="button-sm" type="button" aria-pressed="false" data-kernel="2">Attention</button>
+            <button class="button-sm" type="button" aria-pressed="false" data-kernel="3">DeltaNet</button>
+          </div>
+          <div class="bench-content" aria-live="polite" aria-atomic="true">
+            <div>
+              <h3 class="title-3" id="kernel-name">Matrix vector multiplication</h3>
+              <p class="body-6" id="shape">512 × 256</p>
+              <div class="heading-1" id="speed">3.12×</div>
+              <p class="caption-2">Simulated kernel speedup</p>
+            </div>
+            <div class="bars">
+              <div>
+                <p class="caption-1">1 HVX worker <span id="one">31,314 cycles</span></p>
+                <div class="bar"><div></div></div>
+              </div>
+              <div>
+                <p class="caption-1">6 HVX workers <span id="six">10,026 cycles</span></p>
+                <div class="bar"><div id="measured"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <aside class="source caption-2">
+          <p>Hexagon v81 simulator, SDK 6.7. These cycle counts cover individual kernels.</p>
+        </aside>
+      </section>
+
+      <section class="wrap section reveal faq" id="faq" aria-labelledby="faq-title">
+        <div>
+          <div class="eyebrow caption-3">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#question" /></svg>FAQ
+          </div>
+          <h2 class="heading-2" id="faq-title">About the engine.</h2>
+        </div>
+        <div class="answers">
+          <details>
+            <summary class="title-2">Which hardware does HEXREX target?</summary>
+            <p class="body-3">
+              Hexrex has run on a Galaxy Z Fold8 Ultra (SM-F976Q) with Snapdragon 8 Elite Gen 5, Android 17 and 12 GB RAM. Other phones and firmware versions may behave differently.
+            </p>
+          </details>
+          <details>
+            <summary class="title-2">Do I need root access?</summary>
+            <p class="body-3">
+              The Android path uses FastRPC with an unsigned process domain and is designed to work without
+              root. Use the probe to check whether your device firmware allows access.
+            </p>
+          </details>
+          <details>
+            <summary class="title-2">Which models can I use?</summary>
+            <p class="body-3">
+              The tested path uses LFM3-1.7B with optional DFlash2 drafting. The launcher downloads the weights and tokenizer separately. Qwen4 support is experimental.
+            </p>
+          </details>
+          <details>
+            <summary class="title-2">Does it depend on QNN or llama.cpp?</summary>
+            <p class="body-3">
+              The engine uses C11 and calls Hexagon directly through FastRPC. You need the Qualcomm Hexagon
+              SDK and the Android NDK for the device build.
+            </p>
+          </details>
+          <details>
+            <summary class="title-2">Why does chat speed vary?</summary>
+            <p class="body-3">
+              The model accepts different numbers of draft tokens per step. Longer conversations also require more attention work. When Android reports severe heat, Hexrex pauses by default. The device measurements include that time.
+            </p>
+          </details>
+          <details>
+            <summary class="title-2">Can I connect an existing coding tool?</summary>
+            <p class="body-3">
+              Yes, if it accepts a custom OpenAI API base URL. The local server supports chat completions,
+              streaming and tool calls. It listens on <code>127.0.0.1:8080</code> by default.
+            </p>
+          </details>
+        </div>
+      </section>
+      <section class="wrap section reveal close" aria-labelledby="close-title">
+        <img src="./assets/rex.svg" alt="" width="72" height="72" />
+        <h2 class="heading-2" id="close-title">How we measured speed.</h2>
+        <p class="body-3">Read the test conditions, token counts and cooling times for all three requests.</p>
+        <a
+          class="primary button-md"
+          href="https://github.com/upamune/hexrex-site#device-measurements"
+          target="_blank"
+          rel="noopener noreferrer"
+          ><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#github-logo" /></svg>View test notes<svg class="icon ext" aria-hidden="true"><use href="./assets/icons.svg#arrow-up-right" /></svg
+        ></a>
+        <small class="caption-2">The public repository contains the website and measurement notes.</small>
+      </section>
+    </main>
+    <footer class="wrap">
+      <a class="brand" href="#overview" aria-label="HEXREX home"
+        ><img src="./assets/logo.svg" alt="HEXREX" width="108" height="25"
+      /></a>
+      <div class="caption-2">
+        <a href="./privacy.html">Privacy</a><a href="./terms.html">Licenses</a
+        ><a href="#overview"
+          >Back to top <svg class="icon ext" aria-hidden="true"><use href="./assets/icons.svg#arrow-up" /></svg
+        ></a>
+      </div>
+    </footer>
+  </body>
+</html>
