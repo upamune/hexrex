@@ -25,5 +25,17 @@ Use relative URLs for page assets and links. If the project URL changes, update 
 ## Sources
 
 - The Japanese chat table uses the grouped draft and causal prefill rows in the [Fold8 measurements](../docs/FOLD8_PERFORMANCE.md#longer-dflash2-context-and-causal-prefill-on-v81). Keep the [project README](../README.md#performance) and table in sync.
-- The [simulator measurements](https://github.com/upamune/hexrex/blob/3b88d65e61cc01a7dfc6b28d165fb1b04fbe4b6e/README.md#verified-gate-results-summary) compare one and six HVX workers. The initial GEMV values in `index.html` and the selector in `app.js` use the same cycle counts.
 - The [brand assets](../docs/brand/) and chip concept rendering are local. The [font and icon notices](public/assets/licenses.txt) cover Geist, Geist Mono and Phosphor.
+
+## Simulator measurements
+
+The interactive chart compares cycle counts for individual kernels on the Hexagon v81 simulator with SDK 6.7. Each speedup divides the single-worker count by the six-worker count.
+
+| Kernel | One HVX worker | Six HVX workers |
+| --- | ---: | ---: |
+| GEMV | 31,314 | 10,026 |
+| Mixture of experts | 57,429 | 21,440 |
+| Grouped query attention | 233,736 | 55,710 |
+| Gated DeltaNet | 201,171 | 58,101 |
+
+See the [original measurements](https://github.com/upamune/hexrex/blob/17f349bff4529b6b15e80610a0f34a992165e85d/README.md#verified-gate-results-summary). Keep the initial GEMV values in `index.html` and the selector in `app.js` in sync with the table.

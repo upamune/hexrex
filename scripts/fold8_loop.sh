@@ -246,40 +246,24 @@ echo "========================================================================="
 # Step 1: Cross-compile Hexagon v81 skel + Android ARM64 binaries (or reuse)
 # ----------------------------------------------------------------------------
 HEX_SKEL="$ROOT/build/hexagon/libhexrex_dsp_skel.so"
-AND_PROBE="$ROOT/build/android/hexrex-probe"
-SDK_ROOT="${HEXAGON_SDK_ROOT:-/home/antigravity/toolchains/6.7.0.0}"
+ANDROID_BINS=(hexrex-probe hexrex-cli hexrex-server hexrex-quant hexrex-qwen4)
+SDK_ROOT="${HEXAGON_SDK_ROOT:-/opt/qualcomm/Hexagon_SDK/6.7.0.0}"
 NDK_ROOT="${ANDROID_NDK_HOME:-/opt/android-sdk/ndk/28.2.13676358}"
 
-PREBUILT_TGZ="$ROOT/prebuilt/fold8-v81/hexrex-fold8-v81-prebuilt.tar.gz"
-if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    if [[ -d "$SDK_ROOT" && -d "$NDK_ROOT" ]]; then
-        echo "[1/6] Building Hexagon v81 skel + Android ARM64 binaries (-j$(host_cpus))..."
-        make -C "$ROOT" -j"$(host_cpus)" android-all
-    elif [[ -f "$PREBUILT_TGZ" && ( ! -f "$HEX_SKEL" || ! -f "$AND_PROBE" || "$PREBUILT_TGZ" -nt "$HEX_SKEL" || "$PREBUILT_TGZ" -nt "$AND_PROBE" ) ]]; then
-        echo "[1/6] Hexagon SDK/NDK not found locally; extracting bundled Fold8 v81 binaries ($PREBUILT_TGZ)..."
-        tar -xzf "$PREBUILT_TGZ" -C "$ROOT"
-        touch "$HEX_SKEL" "$AND_PROBE"
-        echo "  Extracted prebuilt build/hexagon/libhexrex_dsp_skel.so + build/android/hexrex-* OK."
-    elif [[ -f "$HEX_SKEL" && -f "$AND_PROBE" ]]; then
-        echo "[1/6] Hexagon SDK/NDK not found locally; reusing up-to-date prebuilt binaries in build/."
-    else
-        echo "[ERROR] Hexagon SDK ($SDK_ROOT) / Android NDK ($NDK_ROOT) not found and no prebuilt binaries found."
-        echo "        Set HEXAGON_SDK_ROOT & ANDROID_NDK_HOME or run git pull to fetch prebuilt/fold8-v81/."
+if [[ "$SKIP_BUILD" -eq 0 && -d "$SDK_ROOT" && -d "$NDK_ROOT" ]]; then
+    echo "[1/6] Building Hexagon v81 skel + Android ARM64 binaries..."
+    make -C "$ROOT" android-all
+else
+    echo "[1/6] Checking local Hexagon v81 and Android ARM64 binaries..."
+fi
+for artifact in "$HEX_SKEL" "${ANDROID_BINS[@]/#/$ROOT/build/android/}"; do
+    if [[ ! -s "$artifact" ]]; then
+        echo "[ERROR] Missing $artifact." >&2
+        echo "Set HEXAGON_SDK_ROOT and ANDROID_NDK_HOME on Linux and run 'make android-all'." >&2
+        echo "For a separate build host, copy build/hexagon and build/android here and use --no-build." >&2
         exit 1
     fi
-else
-    echo "[1/6] Skipping build (--no-build); checking prebuilt binaries..."
-    if [[ ! -f "$HEX_SKEL" || ! -f "$AND_PROBE" ]]; then
-        if [[ -f "$PREBUILT_TGZ" ]]; then
-            echo "  Extracting bundled Fold8 v81 binaries from $PREBUILT_TGZ..."
-            tar -xzf "$PREBUILT_TGZ" -C "$ROOT"
-            touch "$HEX_SKEL" "$AND_PROBE"
-        else
-            echo "[ERROR] Missing prebuilt $HEX_SKEL or $AND_PROBE."
-            exit 1
-        fi
-    fi
-fi
+done
 
 # ----------------------------------------------------------------------------
 # Step 2: Check ADB & Device Connection
@@ -337,10 +321,8 @@ adb -s "$DEV" shell '
 echo "[3/6] Deploying Hexagon v81 skel + ARM64 binaries -> $REMOTE_DIR..."
 adb -s "$DEV" shell "mkdir -p $REMOTE_DIR/lib && rm -f $REMOTE_DIR/lib/libhexrex_skel.so"
 adb -s "$DEV" push "$HEX_SKEL" "$REMOTE_DIR/lib/" >/dev/null
-for bin in hexrex-probe hexrex-cli hexrex-server hexrex-quant hexrex-qwen4; do
-    if [[ -f "$ROOT/build/android/$bin" ]]; then
-        adb -s "$DEV" push "$ROOT/build/android/$bin" "$REMOTE_DIR/" >/dev/null
-    fi
+for bin in "${ANDROID_BINS[@]}"; do
+    adb -s "$DEV" push "$ROOT/build/android/$bin" "$REMOTE_DIR/" >/dev/null
 done
 adb -s "$DEV" shell "chmod +x $REMOTE_DIR/hexrex-*"
 # The ring worker is one long-running RPC. The stock 10 s watchdog
@@ -420,8 +402,6 @@ SEARCH_DIRS=(
     "$ROOT/models"
     "$HOME/models/hxr"
     "$HOME/models"
-    "/home/antigravity/models/hxr"
-    "/home/antigravity/models"
 )
 TOK_SEARCH_DIRS=(
     "${HEXREX_MODEL_DIR:+$HEXREX_MODEL_DIR/LFM3-1.7B}"
@@ -433,8 +413,6 @@ TOK_SEARCH_DIRS=(
     "$HOME/models/LFM3-1.7B"
     "$HOME/models/hxr"
     "$HOME/models"
-    "/home/antigravity/models/LFM3-1.7B"
-    "/home/antigravity/models/hxr"
 )
 
 LFM3_LOCAL="$(find_local_file "$LFM3_NAME" "${SEARCH_DIRS[@]}" || true)"

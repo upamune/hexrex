@@ -255,7 +255,8 @@
               </button>
             </div>
             <div id="stage1" role="tabpanel" aria-labelledby="s1" tabindex="0">
-              <pre class="body-6"><code>adb devices -l
+              <pre class="body-6"><code>make android-all
+adb devices -l
 ./fold8.sh probe</code></pre>
               <p class="body-6">
                 Connect the Fold8 over USB and approve debugging. Run the probe from the repository root.
@@ -284,7 +285,7 @@ uv run --with huggingface_hub ./fold8.sh \
           </div>
         </div>
         <p class="requirements caption-2">
-          Use ADB, uv, Make and a C compiler. Building the device binaries from source also requires the Android NDK and Hexagon SDK 6.7.
+          Build on Linux with Hexagon SDK 6.7 and Android NDK r28c. Set HEXAGON_SDK_ROOT and ANDROID_NDK_HOME. You also need ADB, uv, Make and a C compiler.
         </p>
       </section>
 

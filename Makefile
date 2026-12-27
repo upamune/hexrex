@@ -2,7 +2,7 @@
 # Target: Samsung Galaxy Z Fold8 Ultra (Snapdragon 8 Elite Gen 5, Hexagon v81)
 # Zero QNN, Zero llama.cpp — Direct FastRPC (Unsigned PD) + HVX-128B + HMX + 8MB VTCM + UFS Streaming
 
-HEXAGON_SDK_ROOT ?= /home/antigravity/toolchains/6.7.0.0
+HEXAGON_SDK_ROOT ?= /opt/qualcomm/Hexagon_SDK/6.7.0.0
 HEXAGON_TOOLS    ?= $(HEXAGON_SDK_ROOT)/tools/HEXAGON_Tools/21.0.04/Tools
 HEXAGON_RTOS     ?= $(HEXAGON_SDK_ROOT)/rtos/qurt/computev81
 QAIC             ?= $(HEXAGON_SDK_ROOT)/ipc/fastrpc/qaic/bin/qaic

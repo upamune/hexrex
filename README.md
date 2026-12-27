@@ -2,15 +2,23 @@
 
 Hexrex runs **LFM3-1.7B on the Hexagon v81 NPU** of a Galaxy Z Fold8 Ultra. Chat offline in the [Android app](android/README.md) or connect a browser or API client over USB. The phone handles tokenization and inference.
 
-[Run on a Fold8](#run-on-a-fold8) · [Device results](#performance) · [Chat API](#chat-api) · [Build from source](#development) · [Website](website/README.md) · [License](#license)
+[Run on a Fold8](#run-on-a-fold8) · [Device results](#performance) · [Chat API](#chat-api) · [Build from source](#development) · [Website](https://upamune.github.io/hexrex/) · [License](#license)
 
 ## Run on a Fold8
 
 Tested on an unrooted SM-F976Q with Snapdragon 8 Elite Gen 5 (SM8850), Android 17 and 12 GB RAM. Firmware determines whether Hexagon accepts unsigned DSP code. Check the probe before downloading weights.
 
-### 1. Check the NPU
+### 1. Build the engine and check the NPU
 
-From the repository root, connect the phone over USB, enable USB debugging and approve the computer. Check that only the intended device is listed as `device`. The [Fold8 archive](prebuilt/fold8-v81) contains the DSP library and five ARM64 executables for the ADB runner. To build them yourself, see [Development](#development).
+Build on Linux x86-64 with the [Hexagon SDK](https://www.qualcomm.com/developer/software/hexagon-npu-sdk) 6.7.0.0, Hexagon Tools 21.0.04 and Android NDK r28c. Set `HEXAGON_SDK_ROOT` and `ANDROID_NDK_HOME` to the respective installation directories. From the repository root, run
+
+```sh
+make android-all
+```
+
+This produces the v81 DSP library in `build/hexagon/` and five ARM64 programs in `build/android/`. For a separate ADB host, copy both directories into the same paths in its checkout and pass `--no-build` to the launcher. The repository distributes source only.
+
+Connect the Fold8 over USB, enable USB debugging and approve the computer. Check that only the intended device is listed as `device`.
 
 ```sh
 adb devices -l
@@ -106,7 +114,7 @@ uv run --with huggingface_hub ./fold8.sh --fast --adaptive-tree --download --ben
 
 The standard HX4 target keeps embeddings, K/V and convolution outputs in FP16 and defaults to 33 draft nodes. `--fast` quantizes these weights too and writes a separate `-full.hxr` file. This can change the answer. Fast mode defaults to 15 nodes. `--adaptive-tree` adjusts the node count each cycle with a cap of 31.
 
-The following single-stream measurements used full HX4 and adaptive greedy DFlash2 on the Fold8. The earlier CLI runs used revision `edb36ad`. The release check used the binaries from `bd0e151`. They measured generated tokens, including reasoning.
+The following single-stream measurements used full HX4 and adaptive greedy DFlash2 on the Fold8. The earlier CLI runs used revision `2e094e3`. The release check used binaries built from `64b410d`. They measured generated tokens, including reasoning.
 
 | Workload | Generated tokens | Runs | Decode tok/s |
 | --- | ---: | ---: | ---: |
@@ -139,6 +147,8 @@ The C11 host talks directly to the compute DSP through FastRPC. QuRT runs HMX ma
 | [host](host) | Checkpoint conversion, tokenization, LFM3, DFlash2, the HTTP server and experimental Qwen4 / UFS support |
 | [dsp](dsp) | FastRPC skeleton, QuRT workers, HMX and HVX kernels |
 | [include](include) and [idl](idl) | Shared layouts, command ABI, ring buffer and FastRPC interface |
+| [android](android/README.md) | Native offline chat app and model installer |
+| [website](website/README.md) | GitHub Pages site, preview and benchmark sources |
 | [tests](tests) and [formal](formal) | C tests, sanitizer and property tests, Quint models and Z3 checks |
 
 ```sh

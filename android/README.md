@@ -30,12 +30,12 @@ The installer checks the SHA-256 of each file and reuses matching copies from th
 To compile the APK, use JDK 21, Android platform 36, SDK build tools 36.0.0, NDK 27.1.12297006 and Hexagon SDK 6.7.0.0. Set `ANDROID_HOME`, `ANDROID_NDK_HOME` and `HEXAGON_SDK_ROOT` if the defaults in `build.sh` differ. Generate the FastRPC bindings with the SDK's qaic on a supported host. If building on a different machine, copy the generated directory and point `HEXREX_GEN` to it.
 
 ```sh
-make BUILD=build/opt build/opt/gen/hexrex_dsp.h
+make hexagon build/gen/hexrex_dsp_stub.c
 android/build.sh
 android/install.sh
 ```
 
-The build embeds the DSP from the Fold8 prebuilt archive. For a separate v81 build, set `HEXREX_SKEL` to its shared library. The output is `build/chat/Hexrex.apk`. Use `SKIP_NATIVE=1` only when the host native sources, generated bindings and NDK flags have not changed.
+The build embeds `build/hexagon/libhexrex_dsp_skel.so` and uses the bindings in `build/gen/`. For a separate v81 build, set `HEXREX_SKEL` to its shared library. The output is `build/chat/Hexrex.apk`. Use `SKIP_NATIVE=1` only when the host native sources, generated bindings and NDK flags have not changed.
 
 ## Choose the target
 

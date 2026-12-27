@@ -4,7 +4,15 @@ cd "$(dirname "$0")/.."
 sdk=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 ndk=${ANDROID_NDK_HOME:-$sdk/ndk/27.1.12297006}
 hex=${HEXAGON_SDK_ROOT:-$PWD/build/toolchain/6.7.0.0}
-gen=${HEXREX_GEN:-build/opt/gen}
+gen=${HEXREX_GEN:-build/gen}
+if [[ -z ${HEXREX_GEN:-} && ! -d "$gen" && -d build/opt/gen ]]; then
+    gen=build/opt/gen
+fi
+skel=${HEXREX_SKEL:-build/hexagon/libhexrex_dsp_skel.so}
+if [[ ! -s "$skel" ]]; then
+    echo "Missing $skel. Run 'make hexagon' or set HEXREX_SKEL to your v81 DSP library." >&2
+    exit 1
+fi
 bt="$sdk/build-tools/36.0.0"
 jar="$sdk/platforms/android-36/android.jar"
 export JAVA_HOME=${JAVA_HOME:-$(dirname "$(dirname "$(command -v javac)")")}
@@ -24,11 +32,7 @@ if [[ ! -e "$lib" || ${SKIP_NATIVE:-0} != 1 ]]; then
         host/hexrex_{server,fastrpc,hxr,tokenizer,lfm3,dflash2,ufs,qwen4}.c \
         -L"$hex/ipc/fastrpc/remote/ship/android_aarch64" -lcdsprpc -lm -ldl -llog -landroid -o "$lib"
 fi
-if [[ -n ${HEXREX_SKEL:-} ]]; then
-    cp "$HEXREX_SKEL" "$out/assets/libhexrex_dsp_skel.so"
-else
-    tar -xOf prebuilt/fold8-v81/hexrex-fold8-v81-prebuilt.tar.gz build/hexagon/libhexrex_dsp_skel.so > "$out/assets/libhexrex_dsp_skel.so"
-fi
+cp "$skel" "$out/assets/libhexrex_dsp_skel.so"
 tmp=$(mktemp -d "$out/compile.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/classes"

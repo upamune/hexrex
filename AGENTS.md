@@ -46,5 +46,5 @@ For the native app, run both [device checks](android/README.md#device-checks) an
 ## Report and ship
 
 - Record the commit, device, model variant, prompt, output length, tree setting, run count, thermal state and token agreement. Separate prefill from decode. Report timing across repeated runs and disclose any prompt used for tuning.
-- A source edit does not update the shipped Fold8 binaries. Rebuild affected ARM64 and DSP targets before device verification. Check the extracted archive against `prebuilt/fold8-v81/SHA256SUMS.txt` when publishing it. The launcher can reuse an older local build with `--no-build`.
+- Rebuild affected ARM64 and DSP targets with `make android-all` before device verification. The launcher can reuse a local build with `--no-build`.
 - Keep checkpoints, device logs, private prompts, SDKs and local paths out of commits. Keep the server on loopback unless a different binding is requested.

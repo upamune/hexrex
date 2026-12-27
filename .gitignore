@@ -11,3 +11,9 @@ __pycache__/
 *.pyc
 .hypothesis/
 .DS_Store
+prebuilt/
+models/
+*.safetensors
+*.jks
+*.keystore
+*.apk

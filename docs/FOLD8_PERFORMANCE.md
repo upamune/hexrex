@@ -50,7 +50,7 @@ At the start of a new sequence, the CDSP clears the six Conv-7 history rows befo
 
 ## Single-stream decode on the Fold8
 
-Commit `edb36ad` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
+Commit `2e094e3` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 MiB of VTCM. Each prompt ran in two separate CLI processes, each generating 128 tokens three times with the full HX4 model and adaptive greedy DFlash2 (up to 31 draft nodes). All 128 token IDs matched standalone greedy decoding with the same weights. Each six-run rate divides 762 timed tokens by total decode time.
 
 | Prompt | Tokens per verification cycle | Cycles per run | First three runs (tok/s) | Repeat (tok/s) | Six-run tok/s |
 |---|---:|---:|---|---|---:|
@@ -59,17 +59,17 @@ Commit `edb36ad` ran on an SM-F976Q (SM8850, Android 17) with HMX mode 4 and 8 M
 
 The train response quotes the problem statement, which helps the drafter predict longer spans. Both rates depend on the input. All four batches started and ended at Android thermal status 0. The C prompt averaged 255.98 tok/s in `./fold8.sh --fast --adaptive-tree --download --bench-only`.
 
-For `Write a fast C dot product function.`, all 128 tokens are part of the model's initial reasoning. This rate measures that prefix. Extending the same request to 512 tokens gave 132.82 tok/s on `edb36ad` and 129.93 tok/s on `f08aa4f` in one run each. The two versions produced identical IDs for all 512 tokens.
+For `Write a fast C dot product function.`, all 128 tokens are part of the model's initial reasoning. This rate measures that prefix. Extending the same request to 512 tokens gave 132.82 tok/s on `2e094e3` and 129.93 tok/s on `56f5bab` in one run each. The two versions produced identical IDs for all 512 tokens.
 
-With the same DSP and weights, we measured the CLI from `f08aa4f` and `edb36ad` in new, old, old, new order. On the 128-token C task the new proposal and pruning rules cut the work from 25 to 19 verification cycles and from 431 to 308 draft nodes per run. Six runs per CLI gave 192.54 and 256.19 tok/s, respectively. Mean decode time fell from 659.62 to 495.73 ms. Across eight other short C prompts, throughput fell by 2.4%. The old CLI reached 140.10 tok/s over 283 cycles and the new CLI reached 136.77 over 291 cycles. These ran once each per CLI, alternating which CLI went first. The eight prompts also helped evaluate prototypes. Greedy token IDs matched the previous CLI on every prompt.
+With the same DSP and weights, we measured the CLI from `56f5bab` and `2e094e3` in new, old, old, new order. On the 128-token C task the new proposal and pruning rules cut the work from 25 to 19 verification cycles and from 431 to 308 draft nodes per run. Six runs per CLI gave 192.54 and 256.19 tok/s, respectively. Mean decode time fell from 659.62 to 495.73 ms. Across eight other short C prompts, throughput fell by 2.4%. The old CLI reached 140.10 tok/s over 283 cycles and the new CLI reached 136.77 over 291 cycles. These ran once each per CLI, alternating which CLI went first. The eight prompts also helped evaluate prototypes. Greedy token IDs matched the previous CLI on every prompt.
 
-To measure the FFN and HX4 changes, we kept the CLI and full HX4 weights fixed and switched between the DSP libraries from `9e75a27` and `a645fa7`. We used new, old, old, new order with three runs per process. The C task rose from 169.24 to 177.11 tok/s. Mean decode time fell from 750.42 to 717.08 ms. All runs used 27 verification cycles and matched all 128 sequential greedy token IDs. Android thermal status was 0 at both ends of each process. Across eight further C prompts the new build reached 141.12 tok/s with the same IDs as the previous build (135.61 tok/s). These eight prompts ran once each in separate sessions, so device conditions may differ.
+To measure the FFN and HX4 changes, we kept the CLI and full HX4 weights fixed and switched between the DSP libraries from `b8577df` and `b930ade`. We used new, old, old, new order with three runs per process. The C task rose from 169.24 to 177.11 tok/s. Mean decode time fell from 750.42 to 717.08 ms. All runs used 27 verification cycles and matched all 128 sequential greedy token IDs. Android thermal status was 0 at both ends of each process. Across eight further C prompts the new build reached 141.12 tok/s with the same IDs as the previous build (135.61 tok/s). These eight prompts ran once each in separate sessions, so device conditions may differ.
 
-The packed draft vocabulary follows the activation buffers. Increasing the selector row stride in `f953445` moved the vocabulary off a 256-byte boundary. Padding the buffer by 128 bytes restored alignment. We ran the aligned and previous CLI in new, old, old, new order on the same DSP and weights. The standard 33-node C benchmark rose from 86.78 to 90.48 tok/s over four runs per build. Adaptive greedy on the full HX4 model rose from 167.31 to 169.81 tok/s over six runs per build. Every comparison preserved all 128 greedy token IDs within its model. On eight other C prompts, the aligned CLI reached 135.61 tok/s. We ran these once each in a separate session, so the comparison with the earlier results below also reflects differences in device conditions.
+The packed draft vocabulary follows the activation buffers. Increasing the selector row stride in `2534040` moved the vocabulary off a 256-byte boundary. Padding the buffer by 128 bytes restored alignment. We ran the aligned and previous CLI in new, old, old, new order on the same DSP and weights. The standard 33-node C benchmark rose from 86.78 to 90.48 tok/s over four runs per build. Adaptive greedy on the full HX4 model rose from 167.31 to 169.81 tok/s over six runs per build. Every comparison preserved all 128 greedy token IDs within its model. On eight other C prompts, the aligned CLI reached 135.61 tok/s. We ran these once each in a separate session, so the comparison with the earlier results below also reflects differences in device conditions.
 
-For the earlier selector change we compared the CLI from `144ea1a` with `f953445` on the C dot product prompt, using the same device, DSP library, and weights. We launched them in new, old, old, new order with three runs each. Decode increased from 153.91 to 166.41 tok/s and the C task needed 27 verification cycles instead of 32. Every run matched all 128 standalone greedy IDs. The C task was used to select the coefficients and tree limits. On eight further short C prompts excluded from coefficient selection, the old path reached 134.54 tok/s, the wider path 130.24 tok/s and the version with the eight-block check 133.45 tok/s. Each of these eight prompts ran once per mode. The first two modes alternated order and the last was tested separately.
+For the earlier selector change we compared the CLI from `5c24390` with `2534040` on the C dot product prompt, using the same device, DSP library, and weights. We launched them in new, old, old, new order with three runs each. Decode increased from 153.91 to 166.41 tok/s and the C task needed 27 verification cycles instead of 32. Every run matched all 128 standalone greedy IDs. The C task was used to select the coefficients and tree limits. On eight further short C prompts excluded from coefficient selection, the old path reached 134.54 tok/s, the wider path 130.24 tok/s and the version with the eight-block check 133.45 tok/s. Each of these eight prompts ran once per mode. The first two modes alternated order and the last was tested separately.
 
-In an earlier experiment we isolated the DSP change by switching libraries between processes in new, old, old, new order. Each process ran the C prompt three times. The Android CLI and weights were identical, and all runs took 32 verification cycles. The six-run rate increased from 145.12 tok/s on `43469b4` to 152.33 tok/s on `13682bb`. Mean decode time fell from 875.12 to 833.70 ms. All 128 token IDs matched sequential greedy decoding. Android thermal status was 0 before and after each process. Clock speeds were free to vary.
+In an earlier experiment we isolated the DSP change by switching libraries between processes in new, old, old, new order. Each process ran the C prompt three times. The Android CLI and weights were identical, and all runs took 32 verification cycles. The six-run rate increased from 145.12 tok/s on `5407511` to 152.33 tok/s on `06696ae`. Mean decode time fell from 875.12 to 833.70 ms. All 128 token IDs matched sequential greedy decoding. Android thermal status was 0 before and after each process. Clock speeds were free to vary.
 
 We measured the C prior with one instrumented CLI that can toggle the prior and the 0.85 marginal cost multiplier together. On the C prompt the rate rose from 141.50 to 144.82 tok/s (four runs each, two runs per process, off/on/on/off). The choice of coefficients used this prompt and eleven others. On eight additional C prompts, which were excluded from calibration and coefficient selection, six got faster. Each ran once per mode, alternating the order across prompts. Aggregate decode rose from 154.93 to 159.67 tok/s. All 128 token IDs agreed between modes on each prompt.
 
@@ -77,8 +77,8 @@ To compare the two preceding DSP changes, we used the same CLI, model and C prom
 
 | DSP change | Previous tok/s | Updated tok/s | Mean cycles for the affected operation |
 |---|---:|---:|---|
-| Greedy projection (`527f8ed` to `b977355`) | 130.05 | 132.63 | 6,364,690 to 5,875,773 per multi-row projection |
-| Bidirectional attention (`b977355` to `8c8b71f`) | 133.01 | 135.25 | 1,880,537 to 920,989 per joined draft block |
+| Greedy projection (`49f0e41` to `66df447`) | 130.05 | 132.63 | 6,364,690 to 5,875,773 per multi-row projection |
+| Bidirectional attention (`66df447` to `df856b6`) | 133.01 | 135.25 | 1,880,537 to 920,989 per joined draft block |
 
 Clock speed and temperature can vary between tests. The two DSP comparisons used the C prompt with 35 verification cycles per run. Prompt lookup reduced this to 33 and the C prior reduced it to 32. The bidirectional probe compared 46 cache lengths and measured a minimum cosine similarity of 0.999999848 and a maximum absolute error of 0.0005933.
 
@@ -140,7 +140,7 @@ The clock counts generated IDs before HTTP buffering. It includes the time to de
 
 The previous v81 kernel converted up to 512 cached positions to FP32 in VTCM once for all queries. Longer prefixes fell back to per-query conversion. The updated kernel stages up to 416 positions at a time and carries the online maximum, denominator and unnormalized output across blocks. Sliding-window verification expands just the needed suffix. The scratch space fits the same 2 MiB. Tree ancestors and normalization are processed once at the end.
 
-The SM-F976Q ran the same ARM64 server from `1c7b472`, full HX4 weights, tokenizer, adaptive tree capped at 31 and `--ja-draft` with two DSP libraries. The first question was `週末に家でできる気分転換を、3つ教えて。` from the development set. Each row is a fresh process starting at Android thermal status 0. Reproduce the subset with `--dialogues 1 --first-turn-only` on both sides of the comparison above. Every run matched all 705 sequential greedy IDs through natural stop, including 295 answer tokens. Acceptance stayed at 2.66 tokens per cycle.
+The SM-F976Q ran the same ARM64 server from `2e733b7`, full HX4 weights, tokenizer, adaptive tree capped at 31 and `--ja-draft` with two DSP libraries. The first question was `週末に家でできる気分転換を、3つ教えて。` from the development set. Each row is a fresh process starting at Android thermal status 0. Reproduce the subset with `--dialogues 1 --first-turn-only` on both sides of the comparison above. Every run matched all 705 sequential greedy IDs through natural stop, including 295 answer tokens. Acceptance stayed at 2.66 tokens per cycle.
 
 | DSP in run order | Decode tok/s | Answer tok/s | Last 32 tok/s | Slowest 32 tok/s |
 | --- | ---: | ---: | ---: | ---: |
@@ -159,7 +159,7 @@ These Fold8 measurements use the [calibrated W4A8 backbone](W4A8.md), HX4 tied h
 
 The same probe ran once per library. Counts are the sum of DSP cycles for that probe's cases, excluding the host and all other layers.
 
-| Kernel | `ea3917b` | Updated | Check |
+| Kernel | `89ada4e` | Updated | Check |
 | --- | ---: | ---: | --- |
 | Target, 32 rows | 106,158,191 | 104,377,508 | Exact in 8/8 cases |
 | Target, 34 rows | 649,121,783 | 110,377,704 | Exact in 8/8 cases |
@@ -173,8 +173,8 @@ The two-turn Japanese development conversation above used greedy decoding with `
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Sequential | 1 | 1,393 / 245 | 24.88 | 37.81 | 37.22 | 35.92 | 1.00 | unmeasured |
 | Sequential | 2 | 2,067 / 632 | 18.41 | 34.05 | 31.18 | 31.18 | 1.00 | unmeasured |
-| `ea3917b` | 1 | 1,393 / 245 | 90.10 | 167.52 | 153.71 | 84.18 | 3.58 | unmeasured |
-| `ea3917b` | 2 | 2,067 / 632 | 28.68 | 17.41 | 37.65 | 1.24 | 3.66 | unmeasured |
+| `89ada4e` | 1 | 1,393 / 245 | 90.10 | 167.52 | 153.71 | 84.18 | 3.58 | unmeasured |
+| `89ada4e` | 2 | 2,067 / 632 | 28.68 | 17.41 | 37.65 | 1.24 | 3.66 | unmeasured |
 | Updated | 1 | 1,393 / 245 | 48.93 | 203.66 | 180.69 | 104.07 | 3.58 | 15.01 |
 | Updated | 2 | 2,067 / 632 | 47.60 | 72.11 | 48.39 | 42.36 | 3.66 | 19.02 |
 
@@ -188,15 +188,15 @@ For the target, the online attention loop overlaps the scalar exponential polyno
 
 The Fold8 probe checked 66 bidirectional lengths including the group boundaries. The lowest cosine was 0.999999845 and the largest absolute error was 0.0005182. At 11,777 positions the direct results were bit-identical. The 256-row causal probe matched all four reference outputs bit for bit, taking 315 million cycles compared with 1,641 million for direct attention. The 32- and 34-row tree checks each matched all eight lengths.
 
-We repeated the two-turn development conversation with the same W4A8 model, greedy adaptive tree up to 31 candidates, Japanese draft vocabulary and no output truncation. We also asked where to tap for generation speed after feeding the model the README and the opening of the W4A8 guide from `4733bd6`. That test has a 4,694-token prompt. Each version ran once on SM-F976Q, starting each test at Android thermal status 1. The second turn started at 2. All 5,530 generated IDs and messages matched sequential W4A8 through EOS. The rates include cooling.
+We repeated the two-turn development conversation with the same W4A8 model, greedy adaptive tree up to 31 candidates, Japanese draft vocabulary and no output truncation. We also asked where to tap for generation speed after feeding the model the README and the opening of the W4A8 guide from `6e976ef`. That test has a 4,694-token prompt. Each version ran once on SM-F976Q, starting each test at Android thermal status 1. The second turn started at 2. All 5,530 generated IDs and messages matched sequential W4A8 through EOS. The rates include cooling.
 
 | Version | Test | Input tok/s | Generated / answer | Decode tok/s | Answer tok/s | Last 32 | Slowest 32 | Tokens per step | Cooling s |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cc4bd24` | Turn 1 | 416.79 | 1,393 / 245 | 99.58 | 192.92 | 167.41 | 99.68 | 3.58 | 0 |
+| `34c1247` | Turn 1 | 416.79 | 1,393 / 245 | 99.58 | 192.92 | 167.41 | 99.68 | 3.58 | 0 |
 | Grouped draft and causal prefill | Turn 1 | 483.96 | 1,393 / 245 | 106.41 | 210.86 | 181.52 | 110.28 | 3.58 | 0 |
-| `cc4bd24` | Turn 2 | 802.30 | 2,067 / 632 | 50.59 | 71.11 | 49.21 | 42.31 | 3.66 | 16.02 |
+| `34c1247` | Turn 2 | 802.30 | 2,067 / 632 | 50.59 | 71.11 | 49.21 | 42.31 | 3.66 | 16.02 |
 | Grouped draft and causal prefill | Turn 2 | 836.49 | 2,067 / 632 | 50.44 | 72.06 | 49.39 | 42.38 | 3.66 | 17.02 |
-| `cc4bd24` | Documents | 102.94 | 2,070 / 66 | 30.78 | 42.46 | 43.51 | 32.05 | 6.18 | 23.02 |
+| `34c1247` | Documents | 102.94 | 2,070 / 66 | 30.78 | 42.46 | 43.51 | 32.05 | 6.18 | 23.02 |
 | Grouped draft and HVX change only | Documents | 100.53 | 2,070 / 66 | 65.94 | 56.73 | 57.71 | 43.04 | 6.18 | 0 |
 | Grouped draft and causal prefill | Documents | 430.52 | 2,070 / 66 | 66.36 | 58.09 | 58.06 | 44.63 | 6.18 | 0 |
 
@@ -210,7 +210,7 @@ Below position 768 the previous history expansion is unchanged. From there, the 
 
 **Replay on the Mac.** We used the six two-turn conversations in [bench_japanese.py](../scripts/bench_japanese.py) with full HX4, the Japanese draft vocabulary and a 31-candidate limit. The fixed sequential outputs have 21,392 non-EOS tokens including 8,607 answer tokens. For each possible anchor we reconstructed the tree from saved draft logits, shortlist mass and selector projections. Each policy advanced to its own next anchor along the sequential output. The first three conversations informed the scoring rule and the 768-token cutoff. The other three were also used in earlier vocabulary and history experiments.
 
-| Count across 12 replies | History expansion at `5e63997` | Filtering after expansion |
+| Count across 12 replies | History expansion at `5a277d6` | Filtering after expansion |
 | --- | ---: | ---: |
 | Verification passes, including opening | 6,218 | 6,725 |
 | Target rows, including anchors | 83,976 | 60,140 |
@@ -224,7 +224,7 @@ These estimates cannot establish 300 tok/s. On the Fold8 compare both server bui
 
 ### Where the remaining Japanese decode time goes
 
-We also replayed the policy from `3bfcf07` on three separate W4A8 outputs with HX4 DFlash2, the Japanese shortlist, greedy selection and a cap of 31. The three prompts asked about avoiding falling back asleep, writing a short message about a delayed train and finding three things to do at home on the weekend. The weekend prompt also appears in the HX4 tuning set. The saved top-16 draft lists came from a Mac CPU pass over the fixed sequential outputs. For each answer we include every verification step that overlaps the visible text. The short message uses all 15 tokens as its window.
+We also replayed the policy from `23a87e6` on three separate W4A8 outputs with HX4 DFlash2, the Japanese shortlist, greedy selection and a cap of 31. The three prompts asked about avoiding falling back asleep, writing a short message about a delayed train and finding three things to do at home on the weekend. The weekend prompt also appears in the HX4 tuning set. The saved top-16 draft lists came from a Mac CPU pass over the fixed sequential outputs. For each answer we include every verification step that overlaps the visible text. The short message uses all 15 tokens as its window.
 
 | W4A8 task | Generated IDs including EOS | Visible tokens | Passes before → after | Target rows before → after | Estimated body time change | Estimated tail time change |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
