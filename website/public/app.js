@@ -52,7 +52,7 @@ let copyReset;
 function resetCopy() {
   clearTimeout(copyReset);
   qs('span', copyButton).textContent = 'Copy';
-  qs('use', copyButton).setAttribute('href', '/assets/icons.svg#copy');
+  qs('use', copyButton).setAttribute('href', './assets/icons.svg#copy');
   feedback.textContent = '';
 }
 function changeStep(tab) {
@@ -86,7 +86,7 @@ copyButton.addEventListener('click', async () => {
     await navigator.clipboard.writeText(block.textContent);
     if (!block.getClientRects().length) return;
     qs('span', copyButton).textContent = 'Copied';
-    qs('use', copyButton).setAttribute('href', '/assets/icons.svg#check');
+    qs('use', copyButton).setAttribute('href', './assets/icons.svg#check');
     copyReset = setTimeout(resetCopy, 2000);
   } catch {
     const range = document.createRange();

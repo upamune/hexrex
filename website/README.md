@@ -1,18 +1,29 @@
-# HEXREX landing page
+# Hexrex website
 
-From the repository root, run the preview with Node.js 20 or later.
+The project site is static HTML, CSS and JavaScript. GitHub Pages serves the contents of [public/](public/) plus a copy of the [MIT license](../LICENSE) at the project path `/hexrex/`. The site displays recorded results. It does not run inference.
+
+## Preview locally
+
+From the repository root with Node.js 20 or later, run
 
 ```sh
 node website/server.mjs
 ```
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000). The server serves only `website/public/` and needs no package installation or build step. To use another port, set `PORT`. Only set `HOST=0.0.0.0` on a trusted network or behind an authenticated proxy. The server has no login of its own.
+Open [127.0.0.1:3000/hexrex/](http://127.0.0.1:3000/hexrex/). The preview uses the same project path and license file as Pages. Set `PORT` to choose another port. The server binds to loopback by default.
 
-## Content and assets
+Check the workflow tabs, copy button, benchmark selector, mobile navigation and footer. Visit `/hexrex/missing/page` to test the nested 404 page.
 
-- The four kernel comparisons come from the [Hexagon v81 simulator results](https://github.com/upamune/hexrex/blob/3b88d65e61cc01a7dfc6b28d165fb1b04fbe4b6e/README.md#verified-gate-results-summary). When updating them, check the initial GEMV values in the HTML, the selector in `public/app.js` and the source link. The site runs no inference or benchmarks.
-- The setup examples use locally supplied LFM3 weights. Device deployment requires the Android and Hexagon tools listed in the [project README](../README.md).
-- The [brand assets](../docs/brand/) are bundled locally. Keep `logo.svg`, `favicon.svg` and `tokens.css` in `public/assets/` in sync with `hexrex-dark.svg`, `avatar.svg` and `tokens.css` in the brand directory. The chip artwork is a concept rendering.
-- [Geist and Phosphor licenses](public/assets/licenses.txt) accompany the fonts and icons.
+## Publish with GitHub Pages
 
-The preview uses `noindex` and links to a private repository. No deployment workflow is configured here.
+In **Settings → Pages → Build and deployment**, set the source to **GitHub Actions**. The [Pages workflow](../.github/workflows/pages.yml) publishes the site when `main` changes the public assets, license or workflow in a public repository. Use **Actions → GitHub Pages → Run workflow** on `main` for an initial deployment or after a visibility change. The deployment environment reports the live URL.
+
+Private repositories require [a plan that supports Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages). Automatic publishing stays off while the repository is private. The workflow only uploads `website/public/` after copying the license there. Keep models, binaries, credentials and device logs outside that directory.
+
+Use relative URLs for page assets and links. If the project URL changes, update the canonical URL and Open Graph metadata in `public/index.html`, the base URL in `public/404.html` and the preview path in `server.mjs`.
+
+## Sources
+
+- The Japanese chat table uses the grouped draft and causal prefill rows in the [Fold8 measurements](../docs/FOLD8_PERFORMANCE.md#longer-dflash2-context-and-causal-prefill-on-v81). Keep the [project README](../README.md#performance) and table in sync.
+- The [simulator measurements](https://github.com/upamune/hexrex/blob/3b88d65e61cc01a7dfc6b28d165fb1b04fbe4b6e/README.md#verified-gate-results-summary) compare one and six HVX workers. The initial GEMV values in `index.html` and the selector in `app.js` use the same cycle counts.
+- The [brand assets](../docs/brand/) and chip concept rendering are local. The [font and icon notices](public/assets/licenses.txt) cover Geist, Geist Mono and Phosphor.
